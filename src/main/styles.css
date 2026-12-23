@@ -542,32 +542,22 @@ select {
 .lyric-orig {
   font-size: 19px;
   font-weight: 600;
-  line-height: 1.95;
+  line-height: 2.05;
   display: block;
-  padding-top: 2px;
+  padding-top: 4px;
   word-break: break-word;
-}
-
-.lyric-orig > span {
-  line-height: 1.3;
   white-space: pre-wrap;
+  ruby-position: over;
+  ruby-align: center;
 }
 
 .studio-ruby {
-  display: inline-flex;
-  flex-direction: column-reverse;
-  align-items: center;
-  vertical-align: baseline;
-  margin: 0;
+  ruby-position: over;
+  ruby-align: center;
   padding: 0 1px;
   border-radius: 4px;
   cursor: pointer;
-  line-height: 1.3;
   transition: background-color 120ms ease;
-}
-
-.studio-ruby > span:first-child {
-  line-height: 1.3;
 }
 
 .studio-ruby:hover {
@@ -577,8 +567,9 @@ select {
 .studio-rt {
   font-size: 10px;
   color: var(--accent);
-  line-height: 1.1;
+  line-height: 1.15;
   font-weight: 600;
+  user-select: none;
 }
 
 .studio-roma {

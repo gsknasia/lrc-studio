@@ -1052,7 +1052,7 @@ export default function App() {
                                   );
                                 }
                                 return (
-                                  <span
+                                  <ruby
                                     key={si}
                                     className="studio-ruby"
                                     title="点击修改该词读音"
@@ -1065,11 +1065,11 @@ export default function App() {
                                       })
                                     }
                                   >
-                                    <span>{seg.ruby.base}</span>
-                                    <span className="studio-rt">
+                                    {seg.ruby.base}
+                                    <rt className="studio-rt">
                                       {seg.reading}
-                                    </span>
-                                  </span>
+                                    </rt>
+                                  </ruby>
                                 );
                               })}
                             </div>
