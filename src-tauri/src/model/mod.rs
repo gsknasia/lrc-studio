@@ -229,6 +229,10 @@ fn default_ui_font_family() -> String {
     "'Microsoft YaHei UI', 'Segoe UI', 'Yu Gothic UI', sans-serif".to_string()
 }
 
+fn default_close_action() -> String {
+    "tray".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub lyrics_dir: String,
@@ -241,5 +245,7 @@ pub struct AppSettings {
     pub ui_scale: f64,
     #[serde(default = "default_ui_font_family")]
     pub ui_font_family: String,
+    #[serde(default = "default_close_action")]
+    pub close_action: String,
     pub overlay: OverlaySettings,
 }

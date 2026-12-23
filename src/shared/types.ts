@@ -126,6 +126,7 @@ export interface AppSettings {
   toggle_lock_shortcut: string;
   ui_scale: number;
   ui_font_family: string;
+  close_action: "tray" | "exit" | string;
   overlay: OverlaySettings;
 }
 

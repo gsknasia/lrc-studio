@@ -1849,6 +1849,39 @@ export default function App() {
 
                   <div className="setting-row">
                     <div className="setting-row-info">
+                      <span className="setting-row-title">关闭主面板时</span>
+                      <span className="setting-row-desc">
+                        最小化到托盘后桌面歌词继续运行，点击右下角系统托盘图标可重新打开主界面
+                      </span>
+                    </div>
+                    <div className="segmented">
+                      <button
+                        type="button"
+                        className={`seg-btn ${
+                          (settings.close_action || "tray") === "tray" ? "active" : ""
+                        }`}
+                        onClick={() =>
+                          saveSettings({ ...settings, close_action: "tray" })
+                        }
+                      >
+                        最小化到托盘
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${
+                          settings.close_action === "exit" ? "active" : ""
+                        }`}
+                        onClick={() =>
+                          saveSettings({ ...settings, close_action: "exit" })
+                        }
+                      >
+                        退出程序
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="setting-row">
+                    <div className="setting-row-info">
                       <span className="setting-row-title">SMTC 捕获目标</span>
                       <span className="setting-row-desc">
                         自动识别优先监听音乐播放器（QQ / 网易云 / Apple Music），避免被浏览器抢占；Apple Music 跨区英文/音译歌名自动反查原名

@@ -94,7 +94,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             let app = window.app_handle();
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { .. } = event {
+                if let WindowEvent::CloseRequested { api, .. } = event {
                     let state = app.state::<AppState>();
                     let snapshot = {
                         let mut guard = state.settings.lock().unwrap();
@@ -102,7 +102,12 @@ pub fn run() {
                         guard.clone()
                     };
                     let _ = storage::save_settings(&state.data_root, &snapshot);
-                    app.exit(0);
+                    if snapshot.close_action == "tray" {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        app.exit(0);
+                    }
                 }
             } else if window.label() == "overlay" {
                 match event {
