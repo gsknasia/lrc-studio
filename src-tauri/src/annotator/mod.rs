@@ -458,6 +458,7 @@ pub fn generate_line_romaji(line: &str, rubies: &[RubySpan]) -> String {
     // falling back to direct ruby substitution.
     let mut kana_line = String::new();
     let mut cursor = 0usize;
+    let mut prev_ruby_end: Option<usize> = None;
     for r in &sorted {
         if r.char_start < cursor || r.char_end > chars.len() {
             continue;
@@ -467,11 +468,19 @@ pub fn generate_line_romaji(line: &str, rubies: &[RubySpan]) -> String {
                 kana_line.push(c);
             }
         }
-        if !kana_line.is_empty() && !kana_line.ends_with(' ') {
+        // Only insert a word separator before a new ruby span if it is NOT immediately
+        // adjacent to the previous kanji span (preserves compound words like `普段着` -> `fudangi`
+        // and `世界` -> `sekai` instead of `fu dan gi` / `se kai`).
+        let adjacent_to_prev_kanji = prev_ruby_end == Some(r.char_start);
+        if !adjacent_to_prev_kanji
+            && !kana_line.is_empty()
+            && !kana_line.ends_with(|c: char| c.is_whitespace())
+        {
             kana_line.push(' ');
         }
         kana_line.push_str(&r.reading);
         cursor = r.char_end;
+        prev_ruby_end = Some(r.char_end);
     }
     if cursor < chars.len() {
         for &c in &chars[cursor..] {
@@ -518,6 +527,18 @@ mod tests {
         assert!(bases.contains(&"聴"), "missing 聴: {:?}", bases);
         assert!(bases.contains(&"誰"), "missing 誰 after space: {:?}", bases);
         assert!(bases.contains(&"呼"), "missing 呼 after space: {:?}", bases);
+
+        // Regression test for multi-space lines (e.g. `invisible`) & compound word romaji
+        let l1 = "普段着で心を隠そう あなたに見えないから ああ リセットしよう";
+        let s1 = annotate_line(l1, &empty).expect("annotate l1");
+        let r1 = generate_line_romaji(l1, &s1);
+        assert!(!contains_kanji(&r1), "romaji must not leak raw kanji: {r1}");
+        assert!(r1.contains("fudangi"), "compound 普段着 should not split: {r1}");
+
+        let l2 = "醒めない夢 冷たいけど きっと終わらないもの";
+        let s2 = annotate_line(l2, &empty).expect("annotate l2");
+        let r2 = generate_line_romaji(l2, &s2);
+        assert!(!contains_kanji(&r2), "romaji must not leak raw kanji: {r2}");
     }
 
     #[test]

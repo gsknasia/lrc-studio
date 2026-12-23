@@ -466,17 +466,28 @@ pub fn regenerate_ruby(
         .ok_or_else(|| "当前未加载任何歌曲".to_string())?;
 
     let custom_readings = load_custom_readings(&lyrics_dir);
+    let sync_roma = settings.auto_generate_romaji
+        || song.lines.iter().any(|l| {
+            l.romaji
+                .as_deref()
+                .map(crate::annotator::romaji::contains_kanji)
+                .unwrap_or(false)
+        });
+
     annotate_song_lines(
         &mut song.lines,
         &custom_readings,
         force_japanese,
         true,
-        false,
-        false,
+        sync_roma,
+        sync_roma,
     )?;
 
     let folder = PathBuf::from(&song.folder_path);
     save_ruby_file(&folder, &song.lines)?;
+    if sync_roma {
+        save_roma_file(&folder, &song.lines)?;
+    }
     let reloaded = load_song_from_folder(&folder)?;
     broadcast_library_and_song(&app, &state, Some(reloaded.clone()));
     Ok(reloaded)

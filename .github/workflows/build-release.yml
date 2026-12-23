@@ -38,8 +38,13 @@ jobs:
       - name: Build frontend & typecheck
         run: npm run build
 
-      - name: Run Rust unit tests
+      - name: Run Rust unit tests (debug on branch CI)
+        if: "!startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'"
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: Run Rust unit tests (release on tag/manual builds to avoid dual-compiling deps)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: cargo test --release --manifest-path src-tauri/Cargo.toml --lib
 
       - name: Build Windows Release executable (MSVC static WebView2Loader + embedded dist)
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'

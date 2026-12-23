@@ -867,9 +867,66 @@ pub async fn auto_fetch_best_with_app(
         };
     }
 
-    let mut best_line_fallback: Option<(FetchedLyrics, f64)> = None;
+    let has_meaningful_translation = |lines: &[LyricLine]| -> bool {
+        lines
+            .iter()
+            .filter(|l| {
+                l.translation
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            })
+            .count()
+            >= 2
+    };
 
-    // 1. Prefer top QQ Music candidates (highest priority for QRC verbatim with valid timeline!)
+    let try_merge_translation = |target: &mut FetchedLyrics, donor: &FetchedLyrics| -> usize {
+        if has_meaningful_translation(&target.lines) || !has_meaningful_translation(&donor.lines) {
+            return 0;
+        }
+        let pairs: Vec<(u64, String)> = donor
+            .lines
+            .iter()
+            .filter_map(|l| {
+                let t = l.translation.as_deref()?.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some((l.start_ms, t.to_string()))
+                }
+            })
+            .collect();
+        if pairs.is_empty() {
+            return 0;
+        }
+        let mut trial = target.lines.clone();
+        crate::model::lrc::merge_companion_lines(&mut trial, &pairs, true);
+        let non_empty = trial
+            .iter()
+            .filter(|l| !l.text.trim().is_empty())
+            .count()
+            .max(1);
+        let matched = trial
+            .iter()
+            .filter(|l| {
+                l.translation
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            })
+            .count();
+        if matched >= 3 && (matched as f64) / (non_empty as f64) >= 0.35 {
+            target.lines = trial;
+            matched
+        } else {
+            0
+        }
+    };
+
+    let mut qq_best: Option<(FetchedLyrics, f64)> = None;
+    let mut ncm_best: Option<(FetchedLyrics, f64)> = None;
+
+    // 1. Try top QQ Music candidates (if Verbatim + Translation is found immediately, return at once!)
     for cand in verified.iter().filter(|c| c.source == "qqmusic").take(2) {
         if let Ok(fetched) = fetch_candidate(client, cand).await {
             if !has_valid_timeline(&fetched.lines) || fetched.lyric_type == LyricType::Plain {
@@ -879,9 +936,10 @@ pub async fn auto_fetch_best_with_app(
                 ));
                 continue;
             }
-            if fetched.lyric_type == LyricType::Verbatim {
+            let has_trans = has_meaningful_translation(&fetched.lines);
+            if fetched.lyric_type == LyricType::Verbatim && has_trans {
                 log.push_str(&format!(
-                    "Selected: [qqmusic-qrc VERBATIM] {} ({}) score={:.1}\n",
+                    "Selected: [qqmusic-qrc VERBATIM+TRANS] {} ({}) score={:.1}\n",
                     cand.title, cand.source_id, cand.score
                 ));
                 return AutoFetchOutcome {
@@ -889,17 +947,34 @@ pub async fn auto_fetch_best_with_app(
                     diagnostic_log: log,
                 };
             }
-            if best_line_fallback
-                .as_ref()
-                .map_or(true, |(_, s)| cand.score > *s)
-            {
-                best_line_fallback = Some((fetched, cand.score));
+            let replace = match &qq_best {
+                None => true,
+                Some((prev, prev_sc)) => {
+                    let cur_tier = (
+                        fetched.lyric_type == LyricType::Verbatim,
+                        has_trans,
+                    );
+                    let prev_tier = (
+                        prev.lyric_type == LyricType::Verbatim,
+                        has_meaningful_translation(&prev.lines),
+                    );
+                    cur_tier > prev_tier || (cur_tier == prev_tier && cand.score > *prev_sc)
+                }
+            };
+            if replace {
+                qq_best = Some((fetched, cand.score));
             }
-            break;
+            if qq_best
+                .as_ref()
+                .map(|(f, _)| f.lyric_type == LyricType::Verbatim)
+                .unwrap_or(false)
+            {
+                break;
+            }
         }
     }
 
-    // 2. Try top NetEase candidates (prefer YRC verbatim, or valid synced LRC if QQ had no timeline!)
+    // 2. Try top NetEase candidates (for YRC verbatim, translated LRC, or cross-source translation!)
     for cand in verified.iter().filter(|c| c.source == "netease").take(2) {
         if let Ok(fetched) = fetch_candidate(client, cand).await {
             if !has_valid_timeline(&fetched.lines) || fetched.lyric_type == LyricType::Plain {
@@ -909,33 +984,94 @@ pub async fn auto_fetch_best_with_app(
                 ));
                 continue;
             }
-            if fetched.lyric_type == LyricType::Verbatim {
-                log.push_str(&format!(
-                    "Selected: [netease-yrc VERBATIM] {} ({}) score={:.1}\n",
-                    cand.title, cand.source_id, cand.score
-                ));
-                return AutoFetchOutcome {
-                    result: Ok(fetched),
-                    diagnostic_log: log,
-                };
+            let has_trans = has_meaningful_translation(&fetched.lines);
+            let replace = match &ncm_best {
+                None => true,
+                Some((prev, prev_sc)) => {
+                    let cur_tier = (
+                        fetched.lyric_type == LyricType::Verbatim,
+                        has_trans,
+                    );
+                    let prev_tier = (
+                        prev.lyric_type == LyricType::Verbatim,
+                        has_meaningful_translation(&prev.lines),
+                    );
+                    cur_tier > prev_tier || (cur_tier == prev_tier && cand.score > *prev_sc)
+                }
+            };
+            if replace {
+                ncm_best = Some((fetched, cand.score));
             }
-            if best_line_fallback
+            if ncm_best
                 .as_ref()
-                .map_or(true, |(_, s)| cand.score > *s)
+                .map(|(f, _)| f.lyric_type == LyricType::Verbatim && has_meaningful_translation(&f.lines))
+                .unwrap_or(false)
             {
-                best_line_fallback = Some((fetched, cand.score));
+                break;
             }
-            break;
         }
     }
 
-    if let Some((fallback, sc)) = best_line_fallback {
+    // 3. Cross-source enrichment: if one source has Verbatim without translation and the other
+    //    has aligned translation on the same song, merge the translation onto the verbatim lines!
+    if let (Some((ref mut qq, _)), Some((ref mut ncm, _))) = (&mut qq_best, &mut ncm_best) {
+        if qq.lyric_type == LyricType::Verbatim && !has_meaningful_translation(&qq.lines) {
+            let merged = try_merge_translation(qq, ncm);
+            if merged > 0 {
+                log.push_str(&format!(
+                    "Enriched: merged {} translated lines from [{}] onto [{}]\n",
+                    merged, ncm.source, qq.source
+                ));
+            }
+        } else if ncm.lyric_type == LyricType::Verbatim && !has_meaningful_translation(&ncm.lines) {
+            let merged = try_merge_translation(ncm, qq);
+            if merged > 0 {
+                log.push_str(&format!(
+                    "Enriched: merged {} translated lines from [{}] onto [{}]\n",
+                    merged, qq.source, ncm.source
+                ));
+            }
+        }
+    }
+
+    // 4. Final selection priority:
+    //    Verbatim+Trans > Verbatim > Line+Trans > Line (tie-break by match score)
+    let rank = |f: &FetchedLyrics, sc: f64| -> (u8, u8, i64) {
+        let is_v = u8::from(f.lyric_type == LyricType::Verbatim);
+        let has_t = u8::from(has_meaningful_translation(&f.lines));
+        (is_v, has_t, (sc * 10.0) as i64)
+    };
+
+    let chosen = match (qq_best, ncm_best) {
+        (Some((q, qs)), Some((n, ns))) => {
+            if rank(&n, ns) > rank(&q, qs) {
+                Some((n, ns))
+            } else {
+                Some((q, qs))
+            }
+        }
+        (Some(q), None) => Some(q),
+        (None, Some(n)) => Some(n),
+        (None, None) => None,
+    };
+
+    if let Some((best, sc)) = chosen {
+        let mode = if best.lyric_type == LyricType::Verbatim {
+            "VERBATIM"
+        } else {
+            "LINE"
+        };
+        let trans_tag = if has_meaningful_translation(&best.lines) {
+            "+TRANS"
+        } else {
+            ""
+        };
         log.push_str(&format!(
-            "Selected: [{} LINE] {} ({}) score={:.1}\n",
-            fallback.source, fallback.title, fallback.source_id, sc
+            "Selected: [{} {}{}] {} ({}) score={:.1}\n",
+            best.source, mode, trans_tag, best.title, best.source_id, sc
         ));
         return AutoFetchOutcome {
-            result: Ok(fallback),
+            result: Ok(best),
             diagnostic_log: log,
         };
     }
