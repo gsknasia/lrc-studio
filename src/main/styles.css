@@ -536,16 +536,17 @@ select {
 .lyric-body {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 3px;
 }
 
 .lyric-orig {
   font-size: 19px;
   font-weight: 600;
-  line-height: 2.35;
+  line-height: 1.75;
   letter-spacing: 0.02em;
   display: block;
-  padding-top: 6px;
+  padding-top: 8px;
+  margin-bottom: -3px;
   word-break: break-word;
   white-space: pre-wrap;
   ruby-position: over;
@@ -579,12 +580,16 @@ select {
 
 .studio-roma {
   font-size: 12px;
+  line-height: 1.35;
   color: #93c5fd;
 }
 
 .studio-trans {
-  font-size: 13px;
-  color: #cbd5e1;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: #e2e8f0;
+  margin-top: 1px;
 }
 
 .mismatch-detail {
