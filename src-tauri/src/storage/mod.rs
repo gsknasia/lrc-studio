@@ -91,6 +91,7 @@ pub fn load_settings(data_root: &Path) -> AppSettings {
     AppSettings {
         lyrics_dir: lyrics_dir.to_string_lossy().to_string(),
         preferred_player: "auto".to_string(),
+        preferred_lyric_source: "netease".to_string(),
         global_offset_ms: 0,
         auto_generate_ruby: true,
         auto_generate_romaji: true,

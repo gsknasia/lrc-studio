@@ -1914,6 +1914,41 @@ export default function App() {
 
                   <div className="setting-row">
                     <div className="setting-row-info">
+                      <span className="setting-row-title">歌词优先源</span>
+                      <span className="setting-row-desc">
+                        默认优先使用网易云音乐歌词与翻译；若无有效时间轴则自动由 QQ 音乐补位
+                      </span>
+                    </div>
+                    <div className="segmented">
+                      <button
+                        type="button"
+                        className={`seg-btn ${
+                          (settings.preferred_lyric_source || "netease") === "netease"
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          saveSettings({ ...settings, preferred_lyric_source: "netease" })
+                        }
+                      >
+                        网易云音乐 (推荐)
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${
+                          settings.preferred_lyric_source === "qqmusic" ? "active" : ""
+                        }`}
+                        onClick={() =>
+                          saveSettings({ ...settings, preferred_lyric_source: "qqmusic" })
+                        }
+                      >
+                        QQ 音乐
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="setting-row">
+                    <div className="setting-row-info">
                       <span className="setting-row-title">全局时间轴偏移</span>
                       <span className="setting-row-desc">
                         正值提前、负值延后，叠加于每首歌独立偏移之上

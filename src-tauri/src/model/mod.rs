@@ -233,10 +233,16 @@ fn default_close_action() -> String {
     "tray".to_string()
 }
 
+fn default_preferred_lyric_source() -> String {
+    "netease".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub lyrics_dir: String,
     pub preferred_player: String,
+    #[serde(default = "default_preferred_lyric_source")]
+    pub preferred_lyric_source: String,
     pub global_offset_ms: i64,
     pub auto_generate_ruby: bool,
     pub auto_generate_romaji: bool,

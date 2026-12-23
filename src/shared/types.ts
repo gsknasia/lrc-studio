@@ -120,6 +120,7 @@ export interface OverlaySettings {
 export interface AppSettings {
   lyrics_dir: string;
   preferred_player: string;
+  preferred_lyric_source: "netease" | "qqmusic" | string;
   global_offset_ms: number;
   auto_generate_ruby: boolean;
   auto_generate_romaji: boolean;

@@ -915,13 +915,14 @@ pub async fn handle_track_changed(
     *state.fetch_status.lock().unwrap() = "loading".to_string();
     let _ = app.emit("song-status", "loading");
 
-    let outcome = sources::auto_fetch_best_with_app(
+    let outcome = sources::auto_fetch_best_with_options(
         &state.http,
         &title,
         &artist,
         &album,
         duration_ms,
         &source_app_id,
+        &settings.preferred_lyric_source,
     )
     .await;
     append_search_log(&state.data_root, &outcome.diagnostic_log);
