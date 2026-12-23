@@ -1,0 +1,459 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+
+use crate::model::lrc::{
+    apply_ruby_lrc_strict, merge_companion_lines, parse_companion_lrc, parse_lrc,
+    serialize_companion_lrc, serialize_elrc, serialize_ruby_lrc,
+};
+use crate::model::{
+    AppSettings, LoadedSong, LyricLine, LyricType, OverlaySettings, RawFilesPresent,
+    RubyValidationStatus, SongMeta,
+};
+
+pub const LYRIC_FILE: &str = "lyric.lrc";
+pub const TRANS_FILE: &str = "trans.lrc";
+pub const RUBY_FILE: &str = "ruby.lrc";
+pub const ROMA_FILE: &str = "roma.lrc";
+pub const META_FILE: &str = "meta.json";
+pub const CUSTOM_READINGS_FILE: &str = "custom_readings.toml";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct CustomReadingsFile {
+    #[serde(default)]
+    pub readings: BTreeMap<String, String>,
+}
+
+/// Sanitize song artist & title into a safe Windows folder name.
+pub fn sanitize_folder_name(artist: &str, title: &str) -> String {
+    let raw = if artist.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        format!("{} - {}", artist.trim(), title.trim())
+    };
+    let mut clean: String = raw
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    clean = clean.trim().trim_end_matches(['.', ' ']).to_string();
+    if clean.is_empty() {
+        clean = "Unknown Song".to_string();
+    }
+    // Truncate safely on char boundaries
+    if clean.chars().count() > 100 {
+        clean = clean.chars().take(100).collect();
+    }
+    clean
+}
+
+fn normalize_match_key(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '—' | '–' | '/' | '\\' | '(' | ')' | '（' | '）'))
+        .collect()
+}
+
+pub fn default_data_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // In dev mode under `src-tauri/target/debug`, place `lyrics/` in project root for easy access
+            let dir_str = dir.to_string_lossy().to_lowercase();
+            if dir_str.contains("target\\debug") || dir_str.contains("target/debug") {
+                if let Some(proj) = dir
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                {
+                    return proj.join("data");
+                }
+            }
+            return dir.join("data");
+        }
+    }
+    PathBuf::from("data")
+}
+
+pub fn load_settings(data_root: &Path) -> AppSettings {
+    let settings_path = data_root.join("settings.json");
+    if let Ok(text) = fs::read_to_string(&settings_path) {
+        if let Ok(parsed) = serde_json::from_str::<AppSettings>(&text) {
+            return parsed;
+        }
+    }
+    let lyrics_dir = data_root.join("lyrics");
+    let _ = fs::create_dir_all(&lyrics_dir);
+    AppSettings {
+        lyrics_dir: lyrics_dir.to_string_lossy().to_string(),
+        preferred_player: "auto".to_string(),
+        global_offset_ms: 0,
+        auto_generate_ruby: true,
+        auto_generate_romaji: true,
+        toggle_lock_shortcut: "Ctrl+Shift+L".to_string(),
+        ui_scale: 1.0,
+        ui_font_family: "'Microsoft YaHei UI', 'Segoe UI', 'Yu Gothic UI', sans-serif".to_string(),
+        overlay: OverlaySettings::default(),
+    }
+}
+
+pub fn save_settings(data_root: &Path, settings: &AppSettings) -> Result<(), String> {
+    fs::create_dir_all(data_root).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let settings_path = data_root.join("settings.json");
+    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    fs::write(&settings_path, json).map_err(|e| format!("写入 settings.json 失败: {e}"))?;
+    let _ = fs::create_dir_all(&settings.lyrics_dir);
+    Ok(())
+}
+
+pub fn load_custom_readings(lyrics_dir: &Path) -> BTreeMap<String, String> {
+    let path = lyrics_dir.join(CUSTOM_READINGS_FILE);
+    if !path.exists() {
+        let mut defaults = BTreeMap::new();
+        defaults.insert("明日".to_string(), "あした".to_string());
+        defaults.insert("今日".to_string(), "きょう".to_string());
+        defaults.insert("昨日".to_string(), "きのう".to_string());
+        defaults.insert("大人".to_string(), "おとな".to_string());
+        defaults.insert("一人".to_string(), "ひとり".to_string());
+        defaults.insert("二人".to_string(), "ふたり".to_string());
+        let header = "# LrcStudio 全局日语自定义读音词典（优先级高于自动分词）\n\
+                      # 适合配置 J-Pop / 二次元歌曲常见的特殊读法（当て字），如：\n\
+                      # \"宇宙\" = \"そら\"\n\
+                      # \"運命\" = \"さだめ\"\n\
+                      # \"本気\" = \"マジ\"\n\n";
+        let file = CustomReadingsFile {
+            readings: defaults.clone(),
+        };
+        if let Ok(body) = toml::to_string_pretty(&file) {
+            let _ = fs::create_dir_all(lyrics_dir);
+            let _ = fs::write(&path, format!("{}{}", header, body));
+        }
+        return defaults;
+    }
+
+    if let Ok(content) = fs::read_to_string(&path) {
+        if let Ok(parsed) = toml::from_str::<CustomReadingsFile>(&content) {
+            return parsed.readings;
+        }
+    }
+    BTreeMap::new()
+}
+
+pub fn upsert_custom_reading(lyrics_dir: &Path, surface: &str, reading: &str) -> Result<(), String> {
+    let mut map = load_custom_readings(lyrics_dir);
+    map.insert(surface.to_string(), reading.to_string());
+    let path = lyrics_dir.join(CUSTOM_READINGS_FILE);
+    let header = "# LrcStudio 全局日语自定义读音词典（优先级高于自动分词）\n\n";
+    let body = toml::to_string_pretty(&CustomReadingsFile { readings: map })
+        .map_err(|e| e.to_string())?;
+    fs::create_dir_all(lyrics_dir).map_err(|e| e.to_string())?;
+    fs::write(path, format!("{}{}", header, body)).map_err(|e| e.to_string())
+}
+
+/// Find an existing song folder inside `lyrics_dir` matching `(artist, title)`.
+pub fn find_local_song_folder(lyrics_dir: &Path, artist: &str, title: &str) -> Option<PathBuf> {
+    let direct = lyrics_dir.join(sanitize_folder_name(artist, title));
+    if direct.join(LYRIC_FILE).exists() {
+        return Some(direct);
+    }
+
+    let target_title = normalize_match_key(title);
+    let target_artist = normalize_match_key(artist);
+    if target_title.is_empty() {
+        return None;
+    }
+
+    let entries = fs::read_dir(lyrics_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !path.join(LYRIC_FILE).exists() {
+            continue;
+        }
+        if let Ok(meta_text) = fs::read_to_string(path.join(META_FILE)) {
+            if let Ok(meta) = serde_json::from_str::<SongMeta>(&meta_text) {
+                let mt = normalize_match_key(&meta.title);
+                let ma = normalize_match_key(&meta.artist);
+                if mt == target_title && (target_artist.is_empty() || ma == target_artist || ma.contains(&target_artist) || target_artist.contains(&ma)) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// List all locally saved songs in `lyrics_dir`.
+pub fn list_local_songs(lyrics_dir: &Path) -> Vec<SongMeta> {
+    let mut list = Vec::new();
+    let Ok(entries) = fs::read_dir(lyrics_dir) else {
+        return list;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !path.join(LYRIC_FILE).exists() {
+            continue;
+        }
+        if let Ok(meta_text) = fs::read_to_string(path.join(META_FILE)) {
+            if let Ok(meta) = serde_json::from_str::<SongMeta>(&meta_text) {
+                list.push(meta);
+                continue;
+            }
+        }
+        let folder_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        list.push(SongMeta {
+            title: folder_name.clone(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 0,
+            source: "local".to_string(),
+            source_id: None,
+            offset_ms: 0,
+            lyric_type: LyricType::Line,
+            folder_name,
+            updated_at: String::new(),
+            cover_url: None,
+        });
+    }
+    list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    list
+}
+
+/// Load a complete song from its local folder (`lyric.lrc`, `trans.lrc`, `ruby.lrc`, `roma.lrc`, `meta.json`),
+/// strictly validating `ruby.lrc` against `lyric.lrc` so zero characters can ever be mis-annotated.
+pub fn load_song_from_folder(folder: &Path) -> Result<LoadedSong, String> {
+    let lyric_path = folder.join(LYRIC_FILE);
+    let raw_lyric = fs::read_to_string(&lyric_path)
+        .map_err(|e| format!("读取 {} 失败: {e}", lyric_path.display()))?;
+
+    let parsed = parse_lrc(&raw_lyric);
+    let mut lines = parsed.lines;
+    let folder_name = folder
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let mut meta = fs::read_to_string(folder.join(META_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str::<SongMeta>(&s).ok())
+        .unwrap_or_else(|| SongMeta {
+            title: parsed.title.clone().unwrap_or_else(|| folder_name.clone()),
+            artist: parsed.artist.clone().unwrap_or_default(),
+            album: parsed.album.clone().unwrap_or_default(),
+            duration_ms: 0,
+            source: parsed.by.clone().unwrap_or_else(|| "local".to_string()),
+            source_id: None,
+            offset_ms: parsed.offset_ms,
+            lyric_type: parsed.lyric_type.unwrap_or(LyricType::Line),
+            folder_name: folder_name.clone(),
+            updated_at: Utc::now().to_rfc3339(),
+            cover_url: None,
+        });
+
+    meta.lyric_type = parsed.lyric_type.unwrap_or(meta.lyric_type);
+    meta.folder_name = folder_name;
+
+    let trans_path = folder.join(TRANS_FILE);
+    let ruby_path = folder.join(RUBY_FILE);
+    let roma_path = folder.join(ROMA_FILE);
+
+    if let Ok(trans_text) = fs::read_to_string(&trans_path) {
+        let pairs = parse_companion_lrc(&trans_text);
+        merge_companion_lines(&mut lines, &pairs, true);
+    }
+
+    if let Ok(roma_text) = fs::read_to_string(&roma_path) {
+        let pairs = parse_companion_lrc(&roma_text);
+        merge_companion_lines(&mut lines, &pairs, false);
+    }
+
+    if let Ok(ruby_text) = fs::read_to_string(&ruby_path) {
+        apply_ruby_lrc_strict(&mut lines, &ruby_text);
+    }
+
+    let has_ruby_warnings = lines
+        .iter()
+        .any(|l| matches!(l.ruby_status, RubyValidationStatus::Mismatch { .. }));
+
+    Ok(LoadedSong {
+        meta,
+        folder_path: folder.to_string_lossy().to_string(),
+        lines,
+        has_ruby_warnings,
+        raw_files_present: RawFilesPresent {
+            lyric: lyric_path.exists(),
+            trans: trans_path.exists(),
+            ruby: ruby_path.exists(),
+            roma: roma_path.exists(),
+        },
+    })
+}
+
+/// Save a song bundle to disk (`meta.json`, `lyric.lrc`, and companion `trans.lrc` / `ruby.lrc` / `roma.lrc`).
+/// When `overwrite_companions` is false, existing user-edited `trans.lrc` / `ruby.lrc` / `roma.lrc` files are preserved.
+pub fn save_song_bundle(
+    lyrics_dir: &Path,
+    meta: &mut SongMeta,
+    lines: &[LyricLine],
+    overwrite_companions: bool,
+) -> Result<PathBuf, String> {
+    let folder_name = if meta.folder_name.is_empty() {
+        sanitize_folder_name(&meta.artist, &meta.title)
+    } else {
+        meta.folder_name.clone()
+    };
+    meta.folder_name = folder_name.clone();
+    meta.updated_at = Utc::now().to_rfc3339();
+
+    let folder = lyrics_dir.join(&folder_name);
+    fs::create_dir_all(&folder).map_err(|e| format!("创建歌曲目录失败: {e}"))?;
+
+    // 1. Write meta.json
+    let meta_json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
+    fs::write(folder.join(META_FILE), meta_json).map_err(|e| e.to_string())?;
+
+    // 2. Write lyric.lrc (standard Enhanced LRC / LRC)
+    let lyric_content = serialize_elrc(meta, lines);
+    fs::write(folder.join(LYRIC_FILE), lyric_content).map_err(|e| e.to_string())?;
+
+    // 3. Write trans.lrc (clean line-level LRC for AI translation)
+    let trans_path = folder.join(TRANS_FILE);
+    let has_any_trans = lines
+        .iter()
+        .any(|l| l.translation.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false));
+    if has_any_trans && (overwrite_companions || !trans_path.exists()) {
+        let trans_content = serialize_companion_lrc(
+            "LrcStudio 歌词翻译文件 (纯净逐行时间戳，可直接交由 AI 翻译或润色，不影响原逐字时间轴)",
+            lines,
+            |l| l.translation.as_deref(),
+        );
+        fs::write(&trans_path, trans_content).map_err(|e| e.to_string())?;
+    } else if !trans_path.exists() {
+        // Create an empty ready-to-translate template so user can hand it straight to AI!
+        let template = serialize_companion_lrc(
+            "LrcStudio 歌词翻译模板 — 可直接将本文件连同 lyric.lrc 交由 AI 翻译，保留 [mm:ss.xxx] 时间戳即可",
+            lines,
+            |l| {
+                if l.text.trim().is_empty() {
+                    None
+                } else {
+                    Some("")
+                }
+            },
+        );
+        // Only write template header comment + blank file if no trans yet
+        let _ = template;
+    }
+
+    // 4. Write ruby.lrc (inline `{漢字|かんじ}` format)
+    let ruby_path = folder.join(RUBY_FILE);
+    let has_any_ruby = lines.iter().any(|l| !l.rubies.is_empty());
+    if has_any_ruby && (overwrite_companions || !ruby_path.exists()) {
+        let ruby_content = serialize_ruby_lrc(lines);
+        fs::write(&ruby_path, ruby_content).map_err(|e| e.to_string())?;
+    }
+
+    // 5. Write roma.lrc (transliteration / romaji)
+    let roma_path = folder.join(ROMA_FILE);
+    let has_any_roma = lines
+        .iter()
+        .any(|l| l.romaji.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false));
+    if has_any_roma && (overwrite_companions || !roma_path.exists()) {
+        let roma_content = serialize_companion_lrc(
+            "LrcStudio 音译 / 罗马音文件 (可直接修改，保存后自动热重载)",
+            lines,
+            |l| l.romaji.as_deref(),
+        );
+        fs::write(&roma_path, roma_content).map_err(|e| e.to_string())?;
+    }
+
+    Ok(folder)
+}
+
+/// Write only `ruby.lrc` for a song folder.
+pub fn save_ruby_file(folder: &Path, lines: &[LyricLine]) -> Result<(), String> {
+    let content = serialize_ruby_lrc(lines);
+    fs::write(folder.join(RUBY_FILE), content).map_err(|e| format!("写入 ruby.lrc 失败: {e}"))
+}
+
+/// Write only `roma.lrc` for a song folder.
+pub fn save_roma_file(folder: &Path, lines: &[LyricLine]) -> Result<(), String> {
+    let content = serialize_companion_lrc(
+        "LrcStudio 音译 / 罗马音文件 (可直接修改，保存后自动热重载)",
+        lines,
+        |l| l.romaji.as_deref(),
+    );
+    fs::write(folder.join(ROMA_FILE), content).map_err(|e| format!("写入 roma.lrc 失败: {e}"))
+}
+
+/// Write an AI-ready translation scaffold (`trans.lrc`) containing song context, prompt rules,
+/// original lyrics in `# 原文:` comments, and exact `[mm:ss.xxx]` timestamps so the user can
+/// hand it directly to any LLM to translate line-by-line!
+pub fn export_ai_translation_template(
+    folder: &Path,
+    meta: &SongMeta,
+    lines: &[LyricLine],
+) -> Result<(PathBuf, String), String> {
+    let path = folder.join(TRANS_FILE);
+    let mut out = format!(
+        "# LrcStudio AI 翻译模板\n\
+         # 歌曲: {} - {}\n\
+         # 任务: 请将每行 `# 原文:` 翻译为自然流畅的中文，直接写在紧随其后的 `[mm:ss.xxx]` 后面。\n\
+         # 规则: 1) 严格保留所有 `[mm:ss.xxx]` 时间戳不变；2) 不要合并行、不要省略重复副歌；3) 直接输出完整 LRC 内容即可，无需额外解释。\n",
+        meta.title,
+        if meta.artist.is_empty() { "未知歌手" } else { &meta.artist }
+    );
+    for line in lines {
+        if line.text.trim().is_empty() {
+            continue;
+        }
+        let ts = crate::model::lrc::format_timestamp_ms(line.start_ms);
+        out.push_str(&format!("# 原文: {}\n", line.text));
+        let existing = line.translation.as_deref().unwrap_or("").trim();
+        out.push_str(&format!("[{}]{}\n", ts, existing));
+    }
+    fs::write(&path, &out).map_err(|e| format!("导出翻译模板失败: {e}"))?;
+    Ok((path, out))
+}
+
+pub fn update_song_offset(folder: &Path, offset_ms: i64) -> Result<(), String> {
+    let meta_path = folder.join(META_FILE);
+    if let Ok(text) = fs::read_to_string(&meta_path) {
+        if let Ok(mut meta) = serde_json::from_str::<SongMeta>(&text) {
+            meta.offset_ms = offset_ms;
+            meta.updated_at = Utc::now().to_rfc3339();
+            let json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+            fs::write(meta_path, json).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn search_log_path(data_root: &Path) -> PathBuf {
+    data_root.join("logs").join("search.log")
+}
+
+/// Append a timestamped diagnostic entry to `data/logs/search.log` (rotates if > 2MB).
+pub fn append_search_log(data_root: &Path, entry: &str) {
+    use std::io::Write;
+    let path = search_log_path(data_root);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 2 * 1024 * 1024 {
+            let backup = path.with_extension("log.old");
+            let _ = fs::rename(&path, backup);
+        }
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
+        let _ = writeln!(f, "[{}]\n{}\n", ts, entry.trim_end());
+    }
+}

@@ -1,0 +1,58 @@
+[package]
+name = "lrc-studio"
+version = "0.1.0"
+description = "Windows desktop verbatim lyrics & Japanese furigana studio for QQ Music, NetEase Cloud Music, and Apple Music"
+authors = ["LrcStudio"]
+edition = "2021"
+
+[lib]
+name = "lrc_studio_lib"
+crate-type = ["rlib"]
+
+[features]
+# Embeds `dist/` static frontend assets into the binary for standalone Release builds.
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "gzip", "deflate"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
+base64 = "0.22"
+regex = "1"
+notify = "7"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+lindera = { version = "7", features = ["embed-ipadic"] }
+jmdict-furigana = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Media_Control",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+] }
+
+# Compile heavy dependencies (lindera, jmdict-furigana, zip, serde_json, flate2) with
+# optimizations and stripped debuginfo even in dev builds so startup is fast and target/ stays compact.
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true

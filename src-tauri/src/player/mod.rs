@@ -1,0 +1,520 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::model::PlayerSnapshot;
+
+/// Internal clock state used to smoothly interpolate playback position at 60fps
+/// between coarse Windows SMTC timeline updates.
+#[derive(Debug, Clone)]
+struct ClockAnchor {
+    connected: bool,
+    app_id: String,
+    title: String,
+    artist: String,
+    album: String,
+    is_playing: bool,
+    base_position_ms: u64,
+    duration_ms: u64,
+    has_timeline: bool,
+    anchor_instant: Instant,
+    last_smtc_position_ms: u64,
+    last_smtc_updated_ticks: i64,
+    thumbnail_data_url: Option<String>,
+    smtc_sessions: Vec<String>,
+    preferred_filter: String,
+}
+
+impl Default for ClockAnchor {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            app_id: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            is_playing: false,
+            base_position_ms: 0,
+            duration_ms: 0,
+            has_timeline: false,
+            anchor_instant: Instant::now(),
+            last_smtc_position_ms: 0,
+            last_smtc_updated_ticks: 0,
+            thumbnail_data_url: None,
+            smtc_sessions: Vec::new(),
+            preferred_filter: "auto".to_string(),
+        }
+    }
+}
+
+pub struct PlayerMonitor {
+    anchor: Arc<Mutex<ClockAnchor>>,
+}
+
+impl PlayerMonitor {
+    pub fn new(preferred_filter: String) -> Self {
+        let mut init = ClockAnchor::default();
+        init.preferred_filter = preferred_filter;
+        let anchor = Arc::new(Mutex::new(init));
+        let worker_anchor = Arc::clone(&anchor);
+
+        #[cfg(windows)]
+        std::thread::Builder::new()
+            .name("smtc-monitor".to_string())
+            .spawn(move || {
+                smtc_worker_loop(worker_anchor);
+            })
+            .expect("failed to spawn smtc-monitor thread");
+
+        Self { anchor }
+    }
+
+    pub fn set_preferred_filter(&self, filter: String) {
+        if let Ok(mut guard) = self.anchor.lock() {
+            guard.preferred_filter = filter;
+        }
+    }
+
+    /// Return the current player snapshot with high-precision locally interpolated `position_ms`.
+    pub fn snapshot(&self) -> PlayerSnapshot {
+        let guard = self.anchor.lock().unwrap();
+        let mut pos = guard.base_position_ms;
+        if guard.connected && guard.is_playing {
+            let elapsed = guard.anchor_instant.elapsed().as_millis() as u64;
+            pos = pos.saturating_add(elapsed);
+            if guard.duration_ms > 0 && pos > guard.duration_ms {
+                pos = guard.duration_ms;
+            }
+        }
+        PlayerSnapshot {
+            connected: guard.connected,
+            app_id: guard.app_id.clone(),
+            title: guard.title.clone(),
+            artist: guard.artist.clone(),
+            album: guard.album.clone(),
+            is_playing: guard.is_playing,
+            position_ms: pos,
+            duration_ms: guard.duration_ms,
+            has_timeline: guard.has_timeline,
+            thumbnail_data_url: guard.thumbnail_data_url.clone(),
+            smtc_sessions: guard.smtc_sessions.clone(),
+            active_session_filter: guard.preferred_filter.clone(),
+        }
+    }
+
+    /// Manual fallback seek (useful if a player version fails to report SMTC timeline).
+    pub fn manual_sync_position(&self, position_ms: u64) {
+        if let Ok(mut guard) = self.anchor.lock() {
+            guard.base_position_ms = position_ms;
+            guard.anchor_instant = Instant::now();
+        }
+    }
+}
+
+/// Convert `SystemTime::now()` to Windows FILETIME ticks (100ns since 1601-01-01 UTC).
+fn now_windows_ticks() -> i64 {
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = unix.as_secs() + EPOCH_DIFF_SECS;
+    (total_secs as i64) * 10_000_000 + (unix.subsec_nanos() as i64) / 100
+}
+
+#[cfg(windows)]
+fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
+    use base64::engine::general_purpose::STANDARD;
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSession,
+        GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    };
+
+    let mut last_track_key = String::new();
+    let mut cached_thumb: Option<String> = None;
+
+    loop {
+        let manager_res = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .and_then(|op| op.get());
+
+        let manager = match manager_res {
+            Ok(m) => m,
+            Err(_) => {
+                if let Ok(mut g) = anchor.lock() {
+                    g.connected = false;
+                }
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            }
+        };
+
+        // Inner polling loop once manager is acquired (fast ~200ms poll for instant seek/track reaction)
+        for _ in 0..150 {
+            let filter = anchor
+                .lock()
+                .map(|g| g.preferred_filter.clone())
+                .unwrap_or_else(|_| "auto".to_string());
+
+            let sessions_vec: Vec<GlobalSystemMediaTransportControlsSession> = manager
+                .GetSessions()
+                .map(|list| {
+                    let count = list.Size().unwrap_or(0);
+                    (0..count).filter_map(|i| list.GetAt(i).ok()).collect()
+                })
+                .unwrap_or_default();
+
+            let session_ids: Vec<String> = sessions_vec
+                .iter()
+                .filter_map(|s| s.SourceAppUserModelId().ok().map(|h| h.to_string_lossy()))
+                .collect();
+
+            let chosen = choose_session(&manager, &sessions_vec, &filter);
+
+            if let Some(session) = chosen {
+                let app_id = session
+                    .SourceAppUserModelId()
+                    .map(|h| h.to_string_lossy())
+                    .unwrap_or_default();
+
+                let is_playing = session
+                    .GetPlaybackInfo()
+                    .and_then(|info| info.PlaybackStatus())
+                    .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    .unwrap_or(false);
+
+                let (title, artist, album, thumb_ref) = session
+                    .TryGetMediaPropertiesAsync()
+                    .and_then(|op| op.get())
+                    .map(|props| {
+                        let t = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
+                        let a = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
+                        let al = props
+                            .AlbumTitle()
+                            .map(|h| h.to_string_lossy())
+                            .unwrap_or_default();
+                        let th = props.Thumbnail().ok();
+                        (t, a, al, th)
+                    })
+                    .unwrap_or_default();
+
+                let track_key = format!("{}|{}|{}", app_id, title, artist);
+                if track_key != last_track_key {
+                    last_track_key = track_key.clone();
+                    cached_thumb = None;
+                }
+                // Retry reading SMTC thumbnail if it arrived slightly after Title/Artist
+                if cached_thumb.is_none() {
+                    if let Some(tref) = thumb_ref {
+                        cached_thumb = read_smtc_thumbnail(&tref, &STANDARD);
+                    }
+                }
+
+                let (smtc_pos_ms, end_ms, updated_ticks, has_timeline) = session
+                    .GetTimelineProperties()
+                    .map(|tl| {
+                        let pos = tl.Position().map(|ts| ts.Duration).unwrap_or(0);
+                        let end = tl.EndTime().map(|ts| ts.Duration).unwrap_or(0);
+                        let upd = tl.LastUpdatedTime().map(|dt| dt.UniversalTime).unwrap_or(0);
+                        let pos_ms = (pos.max(0) / 10_000) as u64;
+                        let end_ms = (end.max(0) / 10_000) as u64;
+                        let valid = end_ms > 0 || pos_ms > 0;
+                        (pos_ms, end_ms, upd, valid)
+                    })
+                    .unwrap_or((0, 0, 0, false));
+
+                let now_inst = Instant::now();
+                let now_ticks = now_windows_ticks();
+
+                if let Ok(mut g) = anchor.lock() {
+                    let track_changed = g.title != title || g.artist != artist || g.app_id != app_id;
+                    let play_state_changed = g.is_playing != is_playing;
+                    let smtc_timeline_updated = smtc_pos_ms != g.last_smtc_position_ms
+                        || updated_ticks != g.last_smtc_updated_ticks;
+
+                    g.connected = true;
+                    g.app_id = app_id;
+                    g.title = title;
+                    g.artist = artist;
+                    g.album = album;
+                    g.duration_ms = end_ms;
+                    g.has_timeline = has_timeline;
+                    g.thumbnail_data_url = cached_thumb.clone();
+                    g.smtc_sessions = session_ids;
+
+                    if track_changed {
+                        let extrapolated = extrapolate_from_ticks(
+                            smtc_pos_ms,
+                            updated_ticks,
+                            now_ticks,
+                            is_playing,
+                            end_ms,
+                        );
+                        g.base_position_ms = extrapolated;
+                        g.anchor_instant = now_inst;
+                        g.last_smtc_position_ms = smtc_pos_ms;
+                        g.last_smtc_updated_ticks = updated_ticks;
+                    } else if has_timeline && smtc_timeline_updated {
+                        let extrapolated = extrapolate_from_ticks(
+                            smtc_pos_ms,
+                            updated_ticks,
+                            now_ticks,
+                            is_playing,
+                            end_ms,
+                        );
+                        g.base_position_ms = extrapolated;
+                        g.anchor_instant = now_inst;
+                        g.last_smtc_position_ms = smtc_pos_ms;
+                        g.last_smtc_updated_ticks = updated_ticks;
+                    } else if play_state_changed {
+                        if !is_playing {
+                            // Freeze interpolated position on pause
+                            let elapsed = g.anchor_instant.elapsed().as_millis() as u64;
+                            g.base_position_ms = g.base_position_ms.saturating_add(elapsed);
+                            if end_ms > 0 && g.base_position_ms > end_ms {
+                                g.base_position_ms = end_ms;
+                            }
+                            g.anchor_instant = now_inst;
+                        } else {
+                            // Resume from frozen position (or fresh SMTC pos if available)
+                            if has_timeline {
+                                g.base_position_ms = extrapolate_from_ticks(
+                                    smtc_pos_ms,
+                                    updated_ticks,
+                                    now_ticks,
+                                    true,
+                                    end_ms,
+                                );
+                            }
+                            g.anchor_instant = now_inst;
+                        }
+                    }
+
+                    g.is_playing = is_playing;
+                }
+            } else if let Ok(mut g) = anchor.lock() {
+                g.connected = false;
+                g.is_playing = false;
+                g.smtc_sessions = session_ids;
+            }
+
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+fn extrapolate_from_ticks(
+    smtc_pos_ms: u64,
+    updated_ticks: i64,
+    now_ticks: i64,
+    is_playing: bool,
+    end_ms: u64,
+) -> u64 {
+    if !is_playing || updated_ticks <= 0 || now_ticks < updated_ticks {
+        return smtc_pos_ms;
+    }
+    let delta_ms = ((now_ticks - updated_ticks) / 10_000) as u64;
+    // Guard against stale/bogus LastUpdatedTime values (> 10 minutes)
+    if delta_ms > 600_000 {
+        return smtc_pos_ms;
+    }
+    let mut est = smtc_pos_ms.saturating_add(delta_ms);
+    if end_ms > 0 && est > end_ms {
+        est = end_ms;
+    }
+    est
+}
+
+#[cfg(windows)]
+fn read_smtc_thumbnail(
+    tref: &windows::Storage::Streams::IRandomAccessStreamReference,
+    b64: &base64::engine::GeneralPurpose,
+) -> Option<String> {
+    use base64::Engine as _;
+    use windows::Storage::Streams::DataReader;
+
+    let stream = tref.OpenReadAsync().ok()?.get().ok()?;
+    let _ = stream.Seek(0);
+    let total_size = stream.Size().ok()? as usize;
+    if total_size == 0 || total_size > 6 * 1024 * 1024 {
+        return None;
+    }
+
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let mut buf = Vec::with_capacity(total_size);
+    while buf.len() < total_size {
+        let remaining = (total_size - buf.len()).min(65536) as u32;
+        let loaded = reader.LoadAsync(remaining).ok()?.get().ok()? as usize;
+        if loaded == 0 {
+            break;
+        }
+        let mut chunk = vec![0u8; loaded];
+        reader.ReadBytes(&mut chunk).ok()?;
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.is_empty() {
+        return None;
+    }
+
+    // Always sniff magic bytes FIRST! Windows SMTC for QQ Music returns a comma-separated
+    // ContentType like "image/jpeg,image/jpe,image/jpg", which breaks RFC 2397 data: URLs
+    // if inserted verbatim before `;base64,`.
+    let mime = if buf.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg".to_string()
+    } else if buf.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        "image/png".to_string()
+    } else if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        "image/webp".to_string()
+    } else if buf.starts_with(b"GIF8") {
+        "image/gif".to_string()
+    } else if buf.starts_with(b"BM") {
+        "image/bmp".to_string()
+    } else {
+        let raw_mime = stream
+            .ContentType()
+            .map(|h| h.to_string_lossy())
+            .unwrap_or_default();
+        let first = raw_mime
+            .split([',', ';'])
+            .next()
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if first.starts_with("image/") {
+            first.to_string()
+        } else {
+            "image/jpeg".to_string()
+        }
+    };
+
+    Some(format!("data:{};base64,{}", mime, b64.encode(&buf)))
+}
+
+#[cfg(windows)]
+fn is_known_music_player_id(app_id_lower: &str) -> bool {
+    const KNOWN_MUSIC_PLAYERS: &[&str] = &[
+        "qqmusic",
+        "cloudmusic",
+        "netease",
+        "applemusic",
+        "appleinc.applemusic",
+        "itunes",
+        "spotify",
+        "foobar2000",
+        "musicbee",
+        "kugou",
+        "kuwo",
+        "lx-music",
+        "yesplaymusic",
+        "cider",
+        "aimp",
+        "potplayer",
+    ];
+    KNOWN_MUSIC_PLAYERS.iter().any(|k| app_id_lower.contains(k))
+}
+
+#[cfg(windows)]
+fn session_matches_filter(app_id_lower: &str, fl: &str) -> bool {
+    match fl {
+        "qqmusic" => app_id_lower.contains("qqmusic"),
+        "cloudmusic" | "netease" => {
+            app_id_lower.contains("cloudmusic") || app_id_lower.contains("netease")
+        }
+        "applemusic" | "apple" => {
+            app_id_lower.contains("applemusic")
+                || app_id_lower.contains("appleinc.applemusic")
+                || app_id_lower.contains("itunes")
+        }
+        _ => app_id_lower.contains(fl),
+    }
+}
+
+#[cfg(windows)]
+fn session_is_playing(
+    s: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+) -> bool {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus;
+    s.GetPlaybackInfo()
+        .and_then(|info| info.PlaybackStatus())
+        .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn choose_session(
+    manager: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager,
+    sessions: &[windows::Media::Control::GlobalSystemMediaTransportControlsSession],
+    filter: &str,
+) -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
+    let fl = filter.trim().to_ascii_lowercase();
+    if fl.is_empty() || fl == "auto" {
+        let current = manager.GetCurrentSession().ok();
+        let current_id = current
+            .as_ref()
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .map(|h| h.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        // 1. If Windows' current active session is a known music player and is playing, pick it.
+        if let Some(ref cur) = current {
+            if is_known_music_player_id(&current_id) && session_is_playing(cur) {
+                return Some(cur.clone());
+            }
+        }
+
+        // 2. Otherwise pick any currently PLAYING known music player (QQ / NetEase / Apple Music / etc.)
+        //    so background browser tabs don't hijack lyrics while a music app is playing.
+        for s in sessions {
+            if let Ok(id) = s.SourceAppUserModelId() {
+                let lower = id.to_string_lossy().to_ascii_lowercase();
+                if is_known_music_player_id(&lower) && session_is_playing(s) {
+                    return Some(s.clone());
+                }
+            }
+        }
+
+        // 3. If paused, still prefer Windows' current session if it is a known music player.
+        if let Some(ref cur) = current {
+            if is_known_music_player_id(&current_id) {
+                return Some(cur.clone());
+            }
+        }
+
+        // 4. Otherwise keep any open known music player session before falling back to generic SMTC.
+        for s in sessions {
+            if let Ok(id) = s.SourceAppUserModelId() {
+                let lower = id.to_string_lossy().to_ascii_lowercase();
+                if is_known_music_player_id(&lower) {
+                    return Some(s.clone());
+                }
+            }
+        }
+
+        return current.or_else(|| sessions.first().cloned());
+    }
+
+    if fl == "any" {
+        return manager.GetCurrentSession().ok().or_else(|| sessions.first().cloned());
+    }
+
+    // Match explicit preferred player filter (`qqmusic`, `cloudmusic`, `applemusic`, or custom ID)
+    let mut paused_fallback = None;
+    for s in sessions {
+        if let Ok(id) = s.SourceAppUserModelId() {
+            let lower = id.to_string_lossy().to_ascii_lowercase();
+            if session_matches_filter(&lower, &fl) {
+                if session_is_playing(s) {
+                    return Some(s.clone());
+                }
+                if paused_fallback.is_none() {
+                    paused_fallback = Some(s.clone());
+                }
+            }
+        }
+    }
+    if paused_fallback.is_some() {
+        return paused_fallback;
+    }
+
+    if fl == "qqmusic_or_auto" {
+        return manager.GetCurrentSession().ok();
+    }
+    None
+}

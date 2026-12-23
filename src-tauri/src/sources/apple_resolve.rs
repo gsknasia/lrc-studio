@@ -1,0 +1,325 @@
+use std::time::Duration;
+
+use reqwest::Client;
+use serde_json::Value;
+
+use super::{clean_title_for_search, extract_artist_tokens, normalize_key, title_similarity};
+
+/// Canonical original-region track metadata resolved via Apple's public iTunes Search/Lookup API.
+/// Used when Apple Music (outside the track's origin region, e.g. US/CN storefront) emits an
+/// English-translated or romaji-transliterated title/artist via Windows SMTC, while QQ Music &
+/// NetEase Cloud Music index the song under its original CJK/Japanese title & artist.
+#[derive(Debug, Clone)]
+pub struct ResolvedCanonical {
+    pub title: String,
+    pub cjk_core_title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+    pub storefront: String,
+}
+
+#[derive(Debug, Clone)]
+struct ItunesTrack {
+    track_id: u64,
+    title: String,
+    artist: String,
+    album: String,
+    duration_ms: u64,
+}
+
+pub fn has_non_ascii_script(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3040..=0x30FF // Hiragana & Katakana
+                | 0x3400..=0x9FFF // CJK Unified Ideographs
+                | 0xAC00..=0xD7AF // Hangul
+                | 0xF900..=0xFAFF
+        )
+    })
+}
+
+pub fn looks_latin_only(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let has_ascii_alpha = trimmed.chars().any(|c| c.is_ascii_alphabetic());
+    has_ascii_alpha && !has_non_ascii_script(trimmed)
+}
+
+/// If an iTunes JP track title is bilingual like `"地球儀 - Spinning Globe"` or
+/// `"紅蓮華 / Gurenge"`, extract the leading original CJK/Japanese part (`"地球儀"`).
+pub fn extract_cjk_core(title: &str) -> String {
+    let trimmed = title.trim();
+    for sep in [" - ", " / ", " – ", " — "] {
+        if let Some((left, right)) = trimmed.split_once(sep) {
+            let l = left.trim();
+            let r = right.trim();
+            if has_non_ascii_script(l) && !has_non_ascii_script(r) && l.chars().count() >= 1 {
+                return l.to_string();
+            }
+            if has_non_ascii_script(r) && !has_non_ascii_script(l) && r.chars().count() >= 1 {
+                return r.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn is_apple_music_app(app_id: &str) -> bool {
+    let l = app_id.to_ascii_lowercase();
+    l.contains("applemusic") || l.contains("appleinc.applemusic") || l.contains("itunes")
+}
+
+fn parse_itunes_results(val: &Value) -> Vec<ItunesTrack> {
+    val.get("results")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let track_id = item.get("trackId").and_then(|v| v.as_u64())?;
+                    let title = item
+                        .get("trackName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let artist = item
+                        .get("artistName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let album = item
+                        .get("collectionName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let duration_ms = item
+                        .get("trackTimeMillis")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if title.is_empty() {
+                        return None;
+                    }
+                    Some(ItunesTrack {
+                        track_id,
+                        title,
+                        artist,
+                        album,
+                        duration_ms,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn itunes_search(client: &Client, term: &str, country: &str) -> Vec<ItunesTrack> {
+    let res = client
+        .get("https://itunes.apple.com/search")
+        .timeout(Duration::from_millis(2200))
+        .query(&[
+            ("term", term),
+            ("entity", "song"),
+            ("limit", "6"),
+            ("country", country),
+        ])
+        .send()
+        .await;
+    let Ok(resp) = res else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    parse_itunes_results(&val)
+}
+
+async fn itunes_lookup(client: &Client, track_id: u64, country: &str) -> Option<ItunesTrack> {
+    let id_str = track_id.to_string();
+    let res = client
+        .get("https://itunes.apple.com/lookup")
+        .timeout(Duration::from_millis(2000))
+        .query(&[("id", id_str.as_str()), ("country", country)])
+        .send()
+        .await;
+    let Ok(resp) = res else {
+        return None;
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return None;
+    };
+    parse_itunes_results(&val).into_iter().next()
+}
+
+fn duration_compatible(expected_ms: u64, cand_ms: u64) -> bool {
+    if expected_ms == 0 || cand_ms == 0 {
+        return true;
+    }
+    expected_ms.abs_diff(cand_ms) <= 3500
+}
+
+fn is_meaningful_resolution(
+    input_title: &str,
+    input_artist: &str,
+    cand: &ItunesTrack,
+) -> bool {
+    let title_changed = normalize_key(&cand.title) != normalize_key(input_title)
+        && has_non_ascii_script(&cand.title);
+    let artist_changed = normalize_key(&cand.artist) != normalize_key(input_artist)
+        && has_non_ascii_script(&cand.artist);
+    title_changed || artist_changed
+}
+
+fn is_unwanted_cover_or_alt(input_title: &str, cand_title: &str) -> bool {
+    let lc = cand_title.to_lowercase();
+    let le = input_title.to_lowercase();
+    for bad in [
+        "karaoke",
+        "instrumental",
+        "piano version",
+        "music box",
+        "オルゴール",
+        "cover",
+        "lullaby",
+        "8-bit",
+        "remix",
+        "live",
+        "tribute",
+    ] {
+        if lc.contains(bad) && !le.contains(bad) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve a potentially English-translated or romaji-transliterated Apple Music track
+/// back to its original JP/CN/KR canonical title and artist via Apple's iTunes Search/Lookup API.
+pub async fn resolve_original_metadata(
+    client: &Client,
+    title: &str,
+    artist: &str,
+    _album: &str,
+    duration_ms: u64,
+) -> Option<ResolvedCanonical> {
+    let clean_t = clean_title_for_search(title);
+    let primary_artist = extract_artist_tokens(artist, title)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let term = if primary_artist.is_empty() {
+        clean_t.clone()
+    } else {
+        format!("{} {}", clean_t, primary_artist)
+    };
+    if term.trim().is_empty() {
+        return None;
+    }
+
+    // Step 1: Search US & JP iTunes catalogs concurrently (~400ms total)
+    let (us_list, jp_list) = tokio::join!(
+        itunes_search(client, &term, "us"),
+        itunes_search(client, &term, "jp"),
+    );
+
+    // Step 2: Find best matching US trackId (matching input title + duration) and look up its exact
+    // same trackId on JP and CN storefronts! This handles pure translations like `Show` -> `唱`,
+    // `Idol` -> `アイドル`, `Gurenge` -> `紅蓮華`, `KICK BACK / Kenshi Yonezu` -> `米津玄師`.
+    let matched_us_id = us_list
+        .iter()
+        .filter(|t| {
+            !is_unwanted_cover_or_alt(title, &t.title)
+                && duration_compatible(duration_ms, t.duration_ms)
+                && title_similarity(title, &t.title) >= 0.55
+        })
+        .min_by_key(|t| {
+            if duration_ms > 0 && t.duration_ms > 0 {
+                duration_ms.abs_diff(t.duration_ms)
+            } else {
+                0
+            }
+        })
+        .map(|t| t.track_id);
+
+    if let Some(tid) = matched_us_id {
+        let (lk_jp, lk_cn) = tokio::join!(
+            itunes_lookup(client, tid, "jp"),
+            itunes_lookup(client, tid, "cn"),
+        );
+
+        for (sf, opt) in [("jp-lookup", lk_jp), ("cn-lookup", lk_cn)] {
+            if let Some(t) = opt {
+                if duration_compatible(duration_ms, t.duration_ms)
+                    && is_meaningful_resolution(title, artist, &t)
+                {
+                    let cjk_core = extract_cjk_core(&t.title);
+                    return Some(ResolvedCanonical {
+                        title: t.title,
+                        cjk_core_title: cjk_core,
+                        artist: t.artist,
+                        album: t.album,
+                        duration_ms: t.duration_ms,
+                        storefront: sf.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Step 3: Fallback to direct JP catalog search results when Sony/regional labels assign
+    // different trackIds across US & JP (e.g. `Spinning Globe` -> `地球儀 - Spinning Globe` / `米津玄師`).
+    // Require strict duration match when duration_ms is known so we never pick an unrelated song!
+    let best_jp = jp_list
+        .into_iter()
+        .filter(|t| {
+            !is_unwanted_cover_or_alt(title, &t.title)
+                && is_meaningful_resolution(title, artist, t)
+                && if duration_ms > 0 && t.duration_ms > 0 {
+                    duration_ms.abs_diff(t.duration_ms) <= 2500
+                } else {
+                    title_similarity(title, &t.title) >= 0.45
+                }
+        })
+        .min_by_key(|t| {
+            if duration_ms > 0 && t.duration_ms > 0 {
+                duration_ms.abs_diff(t.duration_ms)
+            } else {
+                0
+            }
+        });
+
+    if let Some(t) = best_jp {
+        let cjk_core = extract_cjk_core(&t.title);
+        return Some(ResolvedCanonical {
+            title: t.title,
+            cjk_core_title: cjk_core,
+            artist: t.artist,
+            album: t.album,
+            duration_ms: t.duration_ms,
+            storefront: "jp-search".to_string(),
+        });
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_cjk_core_and_latin_detection() {
+        assert!(looks_latin_only("Spinning Globe"));
+        assert!(looks_latin_only("Kenshi Yonezu"));
+        assert!(!looks_latin_only("地球儀 - Spinning Globe"));
+        assert!(!looks_latin_only("夜に駆ける"));
+        assert_eq!(extract_cjk_core("地球儀 - Spinning Globe"), "地球儀");
+        assert_eq!(extract_cjk_core("Gurenge / 紅蓮華"), "紅蓮華");
+        assert_eq!(extract_cjk_core("アイドル"), "アイドル");
+    }
+}

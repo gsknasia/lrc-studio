@@ -1,0 +1,438 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { GripHorizontal, Lock, Minus, Plus, SlidersHorizontal } from "lucide-react";
+
+import {
+  buildRenderSegments,
+  computeSweepProgress,
+  findActiveLineIndex,
+  formatCssFontFamily,
+  type TimedCharChunk,
+} from "../shared/lyricRender";
+import type {
+  AppSettings,
+  InitialStatePayload,
+  LoadedSong,
+  OverlaySettings,
+  PlayerTickPayload,
+} from "../shared/types";
+
+const DEFAULT_OVERLAY: OverlaySettings = {
+  visible: true,
+  locked: false,
+  font_size: 32,
+  ruby_font_size: 13,
+  sub_font_size: 17,
+  romaji_font_size: 14,
+  translation_font_size: 17,
+  next_line_font_size: 20,
+  show_ruby: true,
+  show_romaji: false,
+  show_translation: true,
+  dual_line: false,
+  active_color: "#38f9d7",
+  inactive_color: "#f1f5f9",
+  stroke_color: "#090d16",
+  bg_opacity: 0.28,
+  font_family: "'Yu Gothic UI', 'Hiragino Sans', 'Microsoft YaHei UI', sans-serif",
+  ruby_font_family: "'Yu Gothic UI', 'Hiragino Sans', 'Meiryo', sans-serif",
+  romaji_font_family: "'Segoe UI', 'Inter', 'Helvetica Neue', sans-serif",
+  translation_font_family: "'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', sans-serif",
+  position_mode: "custom",
+  bottom_margin: 14,
+};
+
+interface ClockRef {
+  basePosMs: number;
+  basePerfMs: number;
+  isPlaying: boolean;
+  effectiveOffsetMs: number;
+  durationMs: number;
+}
+
+export default function OverlayApp() {
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [song, setSong] = useState<LoadedSong | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [trackHint, setTrackHint] = useState("");
+  const [displayPosMs, setDisplayPosMs] = useState(0);
+
+  const clockRef = useRef<ClockRef>({
+    basePosMs: 0,
+    basePerfMs: performance.now(),
+    isPlaying: false,
+    effectiveOffsetMs: 0,
+    durationMs: 0,
+  });
+
+  const overlay = settings?.overlay ?? DEFAULT_OVERLAY;
+
+  useEffect(() => {
+    let mounted = true;
+
+    invoke<InitialStatePayload>("get_initial_state")
+      .then((init) => {
+        if (!mounted) return;
+        setSettings(init.settings);
+        setSong(init.current_song);
+        setConnected(init.player.connected);
+        setTrackHint(
+          init.player.title
+            ? `${init.player.title}${init.player.artist ? ` - ${init.player.artist}` : ""}`
+            : "",
+        );
+        const effOff =
+          init.settings.global_offset_ms + (init.current_song?.meta.offset_ms ?? 0);
+        clockRef.current = {
+          basePosMs: init.player.position_ms,
+          basePerfMs: performance.now(),
+          isPlaying: init.player.is_playing,
+          effectiveOffsetMs: effOff,
+          durationMs: init.player.duration_ms,
+        };
+        setDisplayPosMs(Math.max(0, init.player.position_ms + effOff));
+      })
+      .catch(() => {});
+
+    const unlistenTick = listen<PlayerTickPayload>("player-tick", (ev) => {
+      const p = ev.payload;
+      setConnected(p.connected);
+      setTrackHint(p.title ? `${p.title}${p.artist ? ` - ${p.artist}` : ""}` : "");
+      clockRef.current = {
+        basePosMs: p.position_ms,
+        basePerfMs: performance.now(),
+        isPlaying: p.is_playing,
+        effectiveOffsetMs: p.effective_offset_ms,
+        durationMs: p.duration_ms,
+      };
+    });
+
+    const unlistenSong = listen<LoadedSong | null>("song-loaded", (ev) => {
+      setSong(ev.payload);
+    });
+
+    const unlistenSettings = listen<AppSettings>("settings-updated", (ev) => {
+      setSettings(ev.payload);
+    });
+
+    let rafId = 0;
+    const loop = (now: number) => {
+      const c = clockRef.current;
+      let pos = c.basePosMs;
+      if (c.isPlaying) {
+        pos += now - c.basePerfMs;
+        if (c.durationMs > 0 && pos > c.durationMs) {
+          pos = c.durationMs;
+        }
+      }
+      setDisplayPosMs(Math.max(0, pos + c.effectiveOffsetMs));
+      rafId = requestAnimationFrame(loop);
+    };
+    rafId = requestAnimationFrame(loop);
+
+    return () => {
+      mounted = false;
+      cancelAnimationFrame(rafId);
+      unlistenTick.then((f) => f());
+      unlistenSong.then((f) => f());
+      unlistenSettings.then((f) => f());
+    };
+  }, []);
+
+  const lines = song?.lines ?? [];
+  const activeIdx = useMemo(
+    () => findActiveLineIndex(lines, displayPosMs),
+    [lines, displayPosMs],
+  );
+  const currentLine = activeIdx >= 0 ? lines[activeIdx] : lines[0] ?? null;
+  const nextLine =
+    activeIdx >= 0 && activeIdx + 1 < lines.length ? lines[activeIdx + 1] : null;
+
+  const segments = useMemo(() => {
+    if (!currentLine) return [];
+    return buildRenderSegments(currentLine, overlay.show_ruby);
+  }, [currentLine, overlay.show_ruby]);
+
+  const shadowFilter = `drop-shadow(0 0 2px ${overlay.stroke_color}) drop-shadow(0 2px 5px ${overlay.stroke_color})`;
+
+  const patchOverlay = async (patch: Partial<OverlaySettings>) => {
+    if (!settings) return;
+    const updated: AppSettings = {
+      ...settings,
+      overlay: { ...settings.overlay, ...patch },
+    };
+    setSettings(updated);
+    await invoke("update_settings", { newSettings: updated }).catch(() => {});
+  };
+
+  const nudgeOffset = async (delta: number) => {
+    if (!song) return;
+    await invoke("set_song_offset", {
+      offsetMs: song.meta.offset_ms + delta,
+    }).catch(() => {});
+  };
+
+  const handleToggleLock = async () => {
+    await invoke("toggle_overlay_lock").catch(() => {});
+  };
+
+  const handleShowMain = async () => {
+    await invoke("show_main_window").catch(() => {});
+  };
+
+  const isPinned =
+    overlay.position_mode === "bottom_center" ||
+    overlay.position_mode === "top_center";
+
+  const handleStartDrag = () => {
+    if (!overlay.locked && !isPinned) {
+      getCurrentWindow().startDragging().catch(() => {});
+    }
+  };
+
+  const renderChunk = (chunk: TimedCharChunk, key: string, forceFull: boolean) => {
+    const prog = forceFull
+      ? 1
+      : chunk.isVerbatim
+        ? computeSweepProgress(chunk.startMs, chunk.endMs, displayPosMs)
+        : activeIdx >= 0
+          ? 1
+          : 0;
+    const pct = (prog * 100).toFixed(2);
+    return (
+      <span
+        key={key}
+        className="karaoke-chunk"
+        style={{
+          backgroundImage: `linear-gradient(90deg, ${overlay.active_color} ${pct}%, ${overlay.inactive_color} ${pct}%)`,
+        }}
+      >
+        {chunk.text}
+      </span>
+    );
+  };
+
+  return (
+    <div
+      className={`overlay-shell ${overlay.locked ? "locked" : "unlocked"}`}
+      style={{
+        fontFamily: formatCssFontFamily(overlay.font_family),
+        backgroundColor: overlay.locked
+          ? "transparent"
+          : `rgba(10, 14, 24, ${overlay.bg_opacity})`,
+      }}
+      onMouseDown={(e) => {
+        if (!overlay.locked && (e.target as HTMLElement).closest(".overlay-toolbar") === null) {
+          handleStartDrag();
+        }
+      }}
+    >
+      {!overlay.locked && (
+        <div className="overlay-toolbar">
+          {!isPinned ? (
+            <span className="tb-drag" data-tauri-drag-region>
+              <GripHorizontal size={13} /> 拖动
+            </span>
+          ) : (
+            <button
+              className="tb-btn active"
+              title="点击切回自由拖动"
+              onClick={() => patchOverlay({ position_mode: "custom" })}
+            >
+              {overlay.position_mode === "bottom_center" ? "已吸底" : "已吸顶"}
+            </button>
+          )}
+          <button
+            className={`tb-btn ${overlay.position_mode === "bottom_center" ? "active" : ""}`}
+            title="固定在屏幕中下方（任务栏上方居中）"
+            onClick={() =>
+              patchOverlay({
+                position_mode:
+                  overlay.position_mode === "bottom_center"
+                    ? "custom"
+                    : "bottom_center",
+              })
+            }
+          >
+            中下固定
+          </button>
+          <span className="tb-sep" />
+          <button
+            className="tb-btn"
+            title="歌词提前 100ms"
+            onClick={() => nudgeOffset(100)}
+          >
+            +0.1s
+          </button>
+          <button
+            className="tb-btn"
+            title="歌词延后 100ms"
+            onClick={() => nudgeOffset(-100)}
+          >
+            -0.1s
+          </button>
+          <span className="tb-sep" />
+          <button
+            className={`tb-btn ${overlay.show_ruby ? "active" : ""}`}
+            onClick={() => patchOverlay({ show_ruby: !overlay.show_ruby })}
+          >
+            注音
+          </button>
+          <button
+            className={`tb-btn ${overlay.show_romaji ? "active" : ""}`}
+            onClick={() => patchOverlay({ show_romaji: !overlay.show_romaji })}
+          >
+            音译
+          </button>
+          <button
+            className={`tb-btn ${overlay.show_translation ? "active" : ""}`}
+            onClick={() =>
+              patchOverlay({ show_translation: !overlay.show_translation })
+            }
+          >
+            翻译
+          </button>
+          <button
+            className={`tb-btn ${overlay.dual_line ? "active" : ""}`}
+            onClick={() => patchOverlay({ dual_line: !overlay.dual_line })}
+          >
+            双行
+          </button>
+          <span className="tb-sep" />
+          <button
+            className="tb-btn"
+            title="缩小字体"
+            onClick={() =>
+              patchOverlay({ font_size: Math.max(18, overlay.font_size - 2) })
+            }
+          >
+            <Minus size={12} />
+          </button>
+          <button
+            className="tb-btn"
+            title="放大字体"
+            onClick={() =>
+              patchOverlay({ font_size: Math.min(64, overlay.font_size + 2) })
+            }
+          >
+            <Plus size={12} />
+          </button>
+          <span className="tb-sep" />
+          <button className="tb-btn" title="打开主窗口" onClick={handleShowMain}>
+            <SlidersHorizontal size={12} />
+          </button>
+          <button
+            className="tb-btn lock-btn"
+            title="锁定鼠标穿透 (Ctrl+Shift+L 解锁)"
+            onClick={handleToggleLock}
+          >
+            <Lock size={11} /> 锁定
+          </button>
+        </div>
+      )}
+
+      <div className="lyric-stage" style={{ filter: shadowFilter }}>
+        {currentLine ? (
+          <>
+            <div
+              className="lyric-main-line"
+              style={{
+                fontSize: `${overlay.font_size}px`,
+                fontFamily: formatCssFontFamily(overlay.font_family),
+              }}
+            >
+              {segments.map((seg, idx) => {
+                if (seg.kind === "plain") {
+                  return (
+                    <React.Fragment key={`p-${idx}`}>
+                      {seg.chunks.map((c, ci) =>
+                        renderChunk(c, `p-${idx}-${ci}`, false),
+                      )}
+                    </React.Fragment>
+                  );
+                }
+
+                const rtProg = seg.isVerbatim
+                  ? computeSweepProgress(seg.startMs, seg.endMs, displayPosMs)
+                  : activeIdx >= 0
+                    ? 1
+                    : 0;
+                const rtPct = (rtProg * 100).toFixed(2);
+                return (
+                  <span key={`r-${idx}`} className="lyric-ruby">
+                    <span className="lyric-ruby-base">
+                      {seg.chunks.map((c, ci) =>
+                        renderChunk(c, `r-${idx}-${ci}`, false),
+                      )}
+                    </span>
+                    <span
+                      className="lyric-rt karaoke-chunk"
+                      style={{
+                        fontSize: `${overlay.ruby_font_size}px`,
+                        fontFamily: formatCssFontFamily(
+                          overlay.ruby_font_family || overlay.font_family,
+                        ),
+                        backgroundImage: `linear-gradient(90deg, ${overlay.active_color} ${rtPct}%, ${overlay.inactive_color} ${rtPct}%)`,
+                      }}
+                    >
+                      {seg.reading}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+
+            {overlay.show_romaji && currentLine.romaji && (
+              <div
+                className="lyric-sub-line lyric-roma-line"
+                style={{
+                  fontSize: `${overlay.romaji_font_size ?? Math.max(12, overlay.sub_font_size - 2)}px`,
+                  fontFamily: formatCssFontFamily(
+                    overlay.romaji_font_family || overlay.font_family,
+                  ),
+                }}
+              >
+                {currentLine.romaji}
+              </div>
+            )}
+
+            {overlay.show_translation && currentLine.translation && (
+              <div
+                className="lyric-sub-line lyric-trans-line"
+                style={{
+                  fontSize: `${overlay.translation_font_size ?? overlay.sub_font_size}px`,
+                  fontFamily: formatCssFontFamily(
+                    overlay.translation_font_family || overlay.font_family,
+                  ),
+                }}
+              >
+                {currentLine.translation}
+              </div>
+            )}
+
+            {overlay.dual_line && nextLine && (
+              <div
+                className="lyric-next-line"
+                style={{
+                  fontSize: `${overlay.next_line_font_size ?? Math.max(16, Math.round(overlay.font_size * 0.62))}px`,
+                  fontFamily: formatCssFontFamily(overlay.font_family),
+                  color: overlay.inactive_color,
+                }}
+              >
+                {nextLine.text}
+              </div>
+            )}
+          </>
+        ) : !overlay.locked ? (
+          <div className="lyric-idle">
+            {connected && trackHint
+              ? `♪ ${trackHint}（暂无歌词）`
+              : "LrcStudio · 等待 QQ 音乐播放中..."}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}

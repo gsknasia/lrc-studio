@@ -1,0 +1,442 @@
+pub mod annotator;
+pub mod commands;
+pub mod model;
+pub mod player;
+pub mod sources;
+pub mod storage;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use notify::{EventKind, RecursiveMode, Watcher};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, WindowEvent};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+use crate::commands::{
+    apply_main_window_zoom, apply_overlay_window_state, broadcast_library_and_song,
+    capture_overlay_geometry, handle_track_changed, restore_overlay_geometry, AppState,
+    PlayerTickPayload,
+};
+use crate::player::PlayerMonitor;
+use crate::storage::{default_data_root, load_settings, load_song_from_folder};
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let data_root = default_data_root();
+    let settings = load_settings(&data_root);
+    let _ = std::fs::create_dir_all(&settings.lyrics_dir);
+
+    let player = Arc::new(PlayerMonitor::new(settings.preferred_player.clone()));
+    let http = sources::build_http_client();
+
+    let app_state = AppState {
+        data_root,
+        settings: Mutex::new(settings.clone()),
+        player,
+        http,
+        current_song: Mutex::new(None),
+        last_loaded_track_key: Mutex::new(String::new()),
+        fetch_status: Mutex::new("idle".to_string()),
+    };
+
+    let lock_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
+
+    tauri::Builder::default()
+        .manage(app_state)
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, shortcut, event| {
+                    if event.state == ShortcutState::Pressed && shortcut == &lock_shortcut {
+                        let state = app.state::<AppState>();
+                        let updated = {
+                            let mut guard = state.settings.lock().unwrap();
+                            capture_overlay_geometry(app, &mut guard);
+                            guard.overlay.locked = !guard.overlay.locked;
+                            guard.clone()
+                        };
+                        let _ = storage::save_settings(&state.data_root, &updated);
+                        apply_overlay_window_state(app, &updated);
+                        let _ = app.emit("settings-updated", &updated);
+                    }
+                })
+                .build(),
+        )
+        .invoke_handler(tauri::generate_handler![
+            commands::get_initial_state,
+            commands::get_player_snapshot,
+            commands::update_settings,
+            commands::toggle_overlay_lock,
+            commands::toggle_overlay_visible,
+            commands::show_main_window,
+            commands::search_lyrics_online,
+            commands::apply_search_candidate,
+            commands::import_local_lrc,
+            commands::load_local_song,
+            commands::list_local_library,
+            commands::regenerate_ruby,
+            commands::regenerate_single_line_ruby,
+            commands::regenerate_romaji,
+            commands::update_ruby_span,
+            commands::export_translation_template,
+            commands::set_song_offset,
+            commands::manual_sync_position,
+            commands::open_path_in_explorer,
+            commands::open_search_log,
+            commands::list_system_fonts,
+            commands::read_raw_companion_file,
+            commands::save_raw_companion_file,
+        ])
+        .on_window_event(|window, event| {
+            let app = window.app_handle();
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { .. } = event {
+                    let state = app.state::<AppState>();
+                    let snapshot = {
+                        let mut guard = state.settings.lock().unwrap();
+                        capture_overlay_geometry(app, &mut guard);
+                        guard.clone()
+                    };
+                    let _ = storage::save_settings(&state.data_root, &snapshot);
+                    app.exit(0);
+                }
+            } else if window.label() == "overlay" {
+                match event {
+                    WindowEvent::Resized(_) => {
+                        let state = app.state::<AppState>();
+                        let snapshot = {
+                            let mut guard = state.settings.lock().unwrap();
+                            if matches!(
+                                guard.overlay.position_mode.as_str(),
+                                "bottom_center" | "top_center"
+                            ) {
+                                if let Some(ov) = app.get_webview_window("overlay") {
+                                    commands::apply_pinned_position(
+                                        &ov,
+                                        &guard.overlay.position_mode,
+                                        guard.overlay.bottom_margin,
+                                    );
+                                }
+                            }
+                            capture_overlay_geometry(app, &mut guard);
+                            guard.clone()
+                        };
+                        let _ = storage::save_settings(&state.data_root, &snapshot);
+                    }
+                    WindowEvent::Moved(_) => {
+                        let state = app.state::<AppState>();
+                        let snapshot = {
+                            let mut guard = state.settings.lock().unwrap();
+                            capture_overlay_geometry(app, &mut guard);
+                            guard.clone()
+                        };
+                        let _ = storage::save_settings(&state.data_root, &snapshot);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            // 1. Restore saved main window zoom & overlay window position/size/state
+            {
+                let state = handle.state::<AppState>();
+                let current_settings = state.settings.lock().unwrap().clone();
+                apply_main_window_zoom(&handle, &current_settings);
+                restore_overlay_geometry(&handle, &current_settings);
+                apply_overlay_window_state(&handle, &current_settings);
+            }
+
+            // 2. Register global shortcut Ctrl+Shift+L for toggling overlay click-through lock
+            let _ = app.global_shortcut().register(lock_shortcut);
+
+            // 3. Build System Tray
+            let show_main = MenuItem::with_id(app, "show_main", "显示主窗口", true, None::<&str>)?;
+            let toggle_overlay =
+                MenuItem::with_id(app, "toggle_overlay", "显示 / 隐藏桌面歌词", true, None::<&str>)?;
+            let toggle_lock = MenuItem::with_id(
+                app,
+                "toggle_lock",
+                "锁定 / 解锁桌面歌词 (Ctrl+Shift+L)",
+                true,
+                None::<&str>,
+            )?;
+            let open_dir =
+                MenuItem::with_id(app, "open_dir", "打开本地歌词目录", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出 LrcStudio", true, None::<&str>)?;
+            let menu = Menu::with_items(
+                app,
+                &[&show_main, &toggle_overlay, &toggle_lock, &open_dir, &quit],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("lrc-studio-tray")
+                .tooltip("LrcStudio — 桌面逐字歌词与注音工具")
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show_main" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "toggle_overlay" => {
+                        let state = app.state::<AppState>();
+                        let updated = {
+                            let mut guard = state.settings.lock().unwrap();
+                            capture_overlay_geometry(app, &mut guard);
+                            guard.overlay.visible = !guard.overlay.visible;
+                            guard.clone()
+                        };
+                        let _ = storage::save_settings(&state.data_root, &updated);
+                        apply_overlay_window_state(app, &updated);
+                        if updated.overlay.visible {
+                            restore_overlay_geometry(app, &updated);
+                        }
+                        let _ = app.emit("settings-updated", &updated);
+                    }
+                    "toggle_lock" => {
+                        let state = app.state::<AppState>();
+                        let updated = {
+                            let mut guard = state.settings.lock().unwrap();
+                            capture_overlay_geometry(app, &mut guard);
+                            guard.overlay.locked = !guard.overlay.locked;
+                            guard.clone()
+                        };
+                        let _ = storage::save_settings(&state.data_root, &updated);
+                        apply_overlay_window_state(app, &updated);
+                        let _ = app.emit("settings-updated", &updated);
+                    }
+                    "open_dir" => {
+                        let state = app.state::<AppState>();
+                        let dir = state.settings.lock().unwrap().lyrics_dir.clone();
+                        let _ = commands::open_path_in_explorer(dir);
+                    }
+                    "quit" => {
+                        let state = app.state::<AppState>();
+                        let snapshot = {
+                            let mut guard = state.settings.lock().unwrap();
+                            capture_overlay_geometry(app, &mut guard);
+                            guard.clone()
+                        };
+                        let _ = storage::save_settings(&state.data_root, &snapshot);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _tray = tray_builder.build(app)?;
+
+            // 4. Warm up Japanese annotator (JMdictFurigana + Lindera IPADIC) on a delayed
+            // background thread so main & overlay windows + SMTC appear instantaneously!
+            std::thread::Builder::new()
+                .name("annotator-warmup".to_string())
+                .spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    tauri::async_runtime::block_on(annotator::init_annotator_async());
+                })
+                .ok();
+
+            // 5. Spawn 50ms SMTC sync & auto-track-change lyric loader loop
+            // Includes a brief 250ms debounce on track switch so SMTC EndTime (duration)
+            // finishes updating before searching online.
+            let tick_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_meta_sig = String::new();
+                let mut pending_track: Option<(String, String, String, String, String, u64, Instant)> =
+                    None;
+                let mut prev_track_duration_ms: u64 = 0;
+
+                loop {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let state = tick_handle.state::<AppState>();
+                    let snap = state.player.snapshot();
+                    let global_off = state.settings.lock().unwrap().global_offset_ms;
+                    let song_off = state
+                        .current_song
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|s| s.meta.offset_ms)
+                        .unwrap_or(0);
+
+                    let tick = PlayerTickPayload {
+                        connected: snap.connected,
+                        app_id: snap.app_id.clone(),
+                        title: snap.title.clone(),
+                        artist: snap.artist.clone(),
+                        album: snap.album.clone(),
+                        is_playing: snap.is_playing,
+                        position_ms: snap.position_ms,
+                        duration_ms: snap.duration_ms,
+                        has_timeline: snap.has_timeline,
+                        effective_offset_ms: global_off + song_off,
+                    };
+                    let _ = tick_handle.emit("player-tick", &tick);
+
+                    let meta_sig = format!(
+                        "{}|{}|{}|{}|{}|{}",
+                        snap.connected,
+                        snap.app_id,
+                        snap.title,
+                        snap.artist,
+                        snap.smtc_sessions.join(","),
+                        snap.thumbnail_data_url.as_ref().map(|s| s.len()).unwrap_or(0)
+                    );
+                    if meta_sig != last_meta_sig {
+                        last_meta_sig = meta_sig;
+                        let _ = tick_handle.emit("player-meta-updated", &snap);
+                    }
+
+                    if snap.connected && !snap.title.trim().is_empty() {
+                        let track_key = format!("{}|{}", snap.title.trim(), snap.artist.trim());
+                        let already_loaded = {
+                            let last = state.last_loaded_track_key.lock().unwrap();
+                            *last == track_key
+                        };
+
+                        if !already_loaded {
+                            match &mut pending_track {
+                                Some((pk, papp, pt, pa, pal, pd, since)) if *pk == track_key => {
+                                    // Refresh latest album & duration as SMTC finishes settling
+                                    *papp = snap.app_id.clone();
+                                    *pt = snap.title.clone();
+                                    *pa = snap.artist.clone();
+                                    *pal = snap.album.clone();
+                                    *pd = snap.duration_ms;
+
+                                    let dur_settled = snap.duration_ms > 0
+                                        && snap.duration_ms != prev_track_duration_ms;
+                                    let timed_out = since.elapsed() >= Duration::from_millis(550);
+                                    if (dur_settled && since.elapsed() >= Duration::from_millis(120))
+                                        || timed_out
+                                    {
+                                        let (_, app_id, t, a, al, raw_d, _) = pending_track.take().unwrap();
+                                        // If SMTC still reports the previous track's stale duration, pass 0
+                                        // so scoring won't falsely penalize the new song!
+                                        let safe_d = if !dur_settled && raw_d == prev_track_duration_ms {
+                                            0
+                                        } else {
+                                            prev_track_duration_ms = raw_d;
+                                            raw_d
+                                        };
+                                        *state.last_loaded_track_key.lock().unwrap() = track_key;
+                                        let h = tick_handle.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            handle_track_changed(&h, app_id, t, a, al, safe_d).await;
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    pending_track = Some((
+                                        track_key,
+                                        snap.app_id.clone(),
+                                        snap.title.clone(),
+                                        snap.artist.clone(),
+                                        snap.album.clone(),
+                                        snap.duration_ms,
+                                        Instant::now(),
+                                    ));
+                                }
+                            }
+                        } else {
+                            if snap.duration_ms > 0 {
+                                prev_track_duration_ms = snap.duration_ms;
+                            }
+                            pending_track = None;
+                        }
+                    }
+                }
+            });
+
+            // 6. Spawn local lyrics folder watcher for instant hot-reload when user/AI edits files
+            let watch_handle = handle.clone();
+            let watch_dir = {
+                let state = handle.state::<AppState>();
+                let dir = state.settings.lock().unwrap().lyrics_dir.clone();
+                PathBuf::from(dir)
+            };
+            std::thread::Builder::new()
+                .name("lyrics-file-watcher".to_string())
+                .spawn(move || {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let Ok(mut watcher) = notify::recommended_watcher(move |res| {
+                        let _ = tx.send(res);
+                    }) else {
+                        return;
+                    };
+                    let _ = std::fs::create_dir_all(&watch_dir);
+                    if watcher.watch(&watch_dir, RecursiveMode::Recursive).is_err() {
+                        return;
+                    }
+
+                    let mut last_reload = Instant::now() - Duration::from_secs(5);
+                    for res in rx {
+                        let Ok(ev) = res else { continue };
+                        let interesting = matches!(
+                            ev.kind,
+                            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                        ) && ev.paths.iter().any(|p| {
+                            matches!(
+                                p.extension().and_then(|e| e.to_str()),
+                                Some("lrc" | "json" | "toml")
+                            )
+                        });
+                        if !interesting {
+                            continue;
+                        }
+                        if last_reload.elapsed() < Duration::from_millis(250) {
+                            continue;
+                        }
+                        last_reload = Instant::now();
+                        std::thread::sleep(Duration::from_millis(120));
+
+                        let state = watch_handle.state::<AppState>();
+                        let current_folder = state
+                            .current_song
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|s| PathBuf::from(&s.folder_path));
+
+                        if let Some(folder) = current_folder {
+                            if let Ok(reloaded) = load_song_from_folder(&folder) {
+                                broadcast_library_and_song(&watch_handle, &state, Some(reloaded));
+                                continue;
+                            }
+                        }
+                        let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+                        let lib = storage::list_local_songs(&lyrics_dir);
+                        let _ = watch_handle.emit("library-updated", &lib);
+                    }
+                })
+                .ok();
+
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
