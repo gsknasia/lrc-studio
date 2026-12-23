@@ -18,6 +18,7 @@ import {
   Upload,
 } from "lucide-react";
 
+import { fmt, getMessages, type Messages } from "../shared/i18n";
 import {
   buildRenderSegments,
   findActiveLineIndex,
@@ -52,6 +53,7 @@ interface FontSizeControlProps {
   max: number;
   unit?: string;
   inline?: boolean;
+  inputTitle?: string;
   onCommit: (next: number) => void;
 }
 
@@ -62,6 +64,7 @@ function FontSizeControl({
   max,
   unit = "px",
   inline = false,
+  inputTitle,
   onCommit,
 }: FontSizeControlProps) {
   const [draft, setDraft] = useState(String(value));
@@ -91,7 +94,7 @@ function FontSizeControl({
         min={min}
         max={max}
         value={draft}
-        title={`输入 ${min}~${max} 后按回车确认`}
+        title={inputTitle ?? `${min}~${max}`}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
@@ -163,10 +166,11 @@ interface FontPickerProps {
   label?: string;
   value: string;
   fonts: string[];
+  t: Messages;
   onChange: (next: string) => void;
 }
 
-function FontPicker({ label, value, fonts, onChange }: FontPickerProps) {
+function FontPicker({ label, value, fonts, t, onChange }: FontPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -215,7 +219,7 @@ function FontPicker({ label, value, fonts, onChange }: FontPickerProps) {
           <input
             className="input"
             autoFocus
-            placeholder={`搜索本机 ${fonts.length} 款字体（如：萝莉、雅黑、Gothic），回车也可直接套用...`}
+            placeholder={fmt(t.fontSearchPlaceholder, { count: fonts.length })}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -238,7 +242,7 @@ function FontPicker({ label, value, fonts, onChange }: FontPickerProps) {
                   setOpen(false);
                 }}
               >
-                直接应用自定义字体名：{query}
+                {fmt(t.fontCustomApply, { query })}
               </button>
             ) : (
               filtered.map((f) => {
@@ -261,7 +265,7 @@ function FontPicker({ label, value, fonts, onChange }: FontPickerProps) {
                         color: "var(--muted)",
                       }}
                     >
-                      夜に駆ける 歌词
+                      {t.fontPreviewSample}
                     </span>
                   </button>
                 );
@@ -412,6 +416,15 @@ export default function App() {
   }, []);
 
   // Apply custom UI font dynamically to main window
+  const { locale, t } = useMemo(
+    () => getMessages(settings?.language),
+    [settings?.language],
+  );
+
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
+
   useEffect(() => {
     if (settings?.ui_font_family) {
       document.documentElement.style.setProperty(
@@ -457,7 +470,7 @@ export default function App() {
     try {
       await invoke("update_settings", { newSettings: next });
     } catch (e) {
-      showToast(`保存设置失败: ${e}`);
+      showToast(fmt(t.toastSaveSettingsFailed, { err: String(e) }));
     }
   };
 
@@ -516,9 +529,9 @@ export default function App() {
         query: searchQuery.trim(),
       });
       setCandidates(res);
-      if (res.length === 0) showToast("未搜索到相关歌曲，可尝试简化关键词");
+      if (res.length === 0) showToast(t.toastNoSearchResults);
     } catch (e) {
-      showToast(`搜索失败: ${e}`);
+      showToast(fmt(t.toastSearchFailed, { err: String(e) }));
     } finally {
       setSearching(false);
     }
@@ -531,10 +544,10 @@ export default function App() {
         candidate: cand,
         bindToCurrentTrack: Boolean(player?.connected && player?.title),
       });
-      showToast(`已切换并保存歌词 (${cand.source})`);
+      showToast(fmt(t.toastSwitchedSource, { source: cand.source }));
       setTab("lyrics");
     } catch (e) {
-      showToast(`拉取歌词失败: ${e}`);
+      showToast(fmt(t.toastFetchFailed, { err: String(e) }));
     } finally {
       setApplyingId(null);
     }
@@ -542,10 +555,10 @@ export default function App() {
 
   const handleImportLrc = async () => {
     if (!importText.trim()) {
-      showToast("请先粘贴 LRC / QRC 歌词内容或选择本地文件");
+      showToast(t.toastPasteLrcFirst);
       return;
     }
-    const title = importTitle.trim() || player?.title || "手动导入歌曲";
+    const title = importTitle.trim() || player?.title || t.manualImportDefaultTitle;
     const artist = importArtist.trim() || player?.artist || "";
     try {
       await invoke("import_local_lrc", {
@@ -554,10 +567,10 @@ export default function App() {
         artist,
       });
       setImportText("");
-      showToast("已导入并保存到本地歌词库");
+      showToast(t.toastImported);
       setTab("lyrics");
     } catch (e) {
-      showToast(`导入失败: ${e}`);
+      showToast(fmt(t.toastImportFailed, { err: String(e) }));
     }
   };
 
@@ -582,36 +595,36 @@ export default function App() {
         fileKind: rawKind,
         content: rawContent,
       });
-      showToast(`已保存 ${rawKind}.lrc 并严格校验热重载`);
+      showToast(fmt(t.toastSavedRaw, { kind: rawKind }));
     } catch (e) {
-      showToast(`保存失败: ${e}`);
+      showToast(fmt(t.toastSaveFailed, { err: String(e) }));
     }
   };
 
   const handleRegenerateRuby = async (forceJapanese: boolean) => {
     try {
       await invoke("regenerate_ruby", { forceJapanese });
-      showToast("已重新生成日语汉字注音 (ruby.lrc)");
+      showToast(t.toastRegeneratedRuby);
     } catch (e) {
-      showToast(`生成注音失败: ${e}`);
+      showToast(fmt(t.toastRegenerateRubyFailed, { err: String(e) }));
     }
   };
 
   const handleRegenerateRomaji = async () => {
     try {
       await invoke("regenerate_romaji");
-      showToast("已基于当前注音重新生成音译 (roma.lrc)");
+      showToast(t.toastRegeneratedRomaji);
     } catch (e) {
-      showToast(`生成音译失败: ${e}`);
+      showToast(fmt(t.toastRegenerateRomajiFailed, { err: String(e) }));
     }
   };
 
   const handleFixMismatchLine = async (lineIndex: number) => {
     try {
       await invoke("regenerate_single_line_ruby", { lineIndex });
-      showToast(`已修复第 ${lineIndex + 1} 行注音对齐`);
+      showToast(fmt(t.toastFixedLineRuby, { line: lineIndex + 1 }));
     } catch (e) {
-      showToast(`修复失败: ${e}`);
+      showToast(fmt(t.toastFixFailed, { err: String(e) }));
     }
   };
 
@@ -626,9 +639,9 @@ export default function App() {
         saveToGlobalDict: editingRuby.saveGlobal,
       });
       setEditingRuby(null);
-      showToast("已更新注音并写入 ruby.lrc");
+      showToast(t.toastUpdatedRuby);
     } catch (e) {
-      showToast(`更新注音失败: ${e}`);
+      showToast(fmt(t.toastUpdateRubyFailed, { err: String(e) }));
     }
   };
 
@@ -649,24 +662,24 @@ export default function App() {
       }
       showToast(
         copied
-          ? "已生成 AI 翻译模板 (trans.lrc) 并复制到剪贴板，可直接粘贴给 AI！"
-          : `已生成 AI 翻译模板: ${res.path}`,
+          ? t.toastExportedAndCopied
+          : fmt(t.toastExportedPath, { path: res.path }),
       );
     } catch (e) {
-      showToast(`生成失败: ${e}`);
+      showToast(fmt(t.toastExportFailed, { err: String(e) }));
     }
   };
 
   const handleCopyRawContent = async () => {
     if (!rawContent.trim()) {
-      showToast("当前文件为空，无法复制");
+      showToast(t.toastEmptyCannotCopy);
       return;
     }
     try {
       await navigator.clipboard.writeText(rawContent);
-      showToast(`已复制 ${rawKind}.lrc 全部内容到剪贴板`);
+      showToast(fmt(t.toastCopiedRaw, { kind: rawKind }));
     } catch (e) {
-      showToast(`复制失败: ${e}`);
+      showToast(fmt(t.toastCopyFailed, { err: String(e) }));
     }
   };
 
@@ -675,7 +688,7 @@ export default function App() {
     try {
       await invoke("set_song_offset", { offsetMs: song.meta.offset_ms + delta });
     } catch (e) {
-      showToast(`调整偏移失败: ${e}`);
+      showToast(fmt(t.toastOffsetFailed, { err: String(e) }));
     }
   };
 
@@ -715,20 +728,20 @@ export default function App() {
               <div className="np-title">
                 {player?.connected && player.title
                   ? player.title
-                  : "等待播放音乐..."}
+                  : t.waitingPlayback}
               </div>
               <div className="np-artist">
                 {player?.connected && player.artist
                   ? player.artist
-                  : "请打开 QQ 音乐播放歌曲"}
+                  : t.openPlayerHint}
               </div>
               <div className="np-badges">
                 <span className={`badge ${player?.connected ? "ok" : "warn"}`}>
                   {player?.connected
                     ? player.is_playing
-                      ? "● 播放中"
-                      : "❚❚ 已暂停"
-                    : "未检测到 SMTC"}
+                      ? t.statusPlaying
+                      : t.statusPaused
+                    : t.statusNoSmtc}
                 </span>
                 {song && (
                   <span
@@ -737,10 +750,10 @@ export default function App() {
                     }`}
                   >
                     {song.meta.lyric_type === "verbatim"
-                      ? "逐字"
+                      ? t.lyricTypeVerbatim
                       : song.meta.lyric_type === "line"
-                        ? "逐行"
-                        : "纯文本"}
+                        ? t.lyricTypeLine
+                        : t.lyricTypePlain}
                   </span>
                 )}
               </div>
@@ -766,7 +779,14 @@ export default function App() {
 
           {song && (
             <div className="offset-row">
-              <span>时间轴偏移: {song.meta.offset_ms >= 0 ? `+${song.meta.offset_ms}` : song.meta.offset_ms}ms</span>
+              <span>
+                {fmt(t.offsetLabel, {
+                  offset:
+                    song.meta.offset_ms >= 0
+                      ? `+${song.meta.offset_ms}`
+                      : song.meta.offset_ms,
+                })}
+              </span>
               <div style={{ display: "flex", gap: 4 }}>
                 <button
                   className="btn sm"
@@ -786,8 +806,7 @@ export default function App() {
 
           {!player?.connected && (
             <div className="smtc-hint">
-              若 QQ 音乐正在播放却未连接，请确认在 QQ 音乐「设置 → 常规设置」中开启了
-              <b>“显示系统媒体传输控件 (SMTC)”</b>，或在设置中切换监听模式。
+              {t.smtcHintPrefix} <b>{t.smtcHintBold}</b> {t.smtcHintSuffix}
             </div>
           )}
         </div>
@@ -798,35 +817,35 @@ export default function App() {
             className={`nav-btn ${tab === "lyrics" ? "active" : ""}`}
             onClick={() => setTab("lyrics")}
           >
-            <Languages size={14} /> 歌词注音
+            <Languages size={14} /> {t.navLyrics}
           </button>
           <button
             className={`nav-btn ${tab === "search" ? "active" : ""}`}
             onClick={() => setTab("search")}
           >
-            <Search size={14} /> 搜词换源
+            <Search size={14} /> {t.navSearch}
           </button>
           <button
             className={`nav-btn ${tab === "files" ? "active" : ""}`}
             onClick={() => setTab("files")}
           >
-            <FileCode2 size={14} /> 文件导入
+            <FileCode2 size={14} /> {t.navFiles}
           </button>
           <button
             className={`nav-btn ${tab === "settings" ? "active" : ""}`}
             onClick={() => setTab("settings")}
           >
-            <Settings size={14} /> 桌面设置
+            <Settings size={14} /> {t.navSettings}
           </button>
         </div>
 
         {/* Local Library */}
         <div className="library-section">
           <div className="section-header">
-            <span>本地已保存歌词 ({localSongs.length})</span>
+            <span>{fmt(t.libraryTitle, { count: localSongs.length })}</span>
             <button
               className="btn sm"
-              title="打开本地歌词根目录"
+              title={t.openLyricsRootTitle}
               onClick={() =>
                 settings &&
                 invoke("open_path_in_explorer", { path: settings.lyrics_dir })
@@ -838,7 +857,7 @@ export default function App() {
           <div className="library-list">
             {localSongs.length === 0 ? (
               <div style={{ color: "var(--muted)", fontSize: 12, padding: 8 }}>
-                暂无本地缓存，播放歌曲或手动导入后将自动保存到本地。
+                {t.libraryEmpty}
               </div>
             ) : (
               localSongs.map((item) => (
@@ -850,14 +869,18 @@ export default function App() {
                   onClick={() =>
                     invoke("load_local_song", { folderName: item.folder_name })
                       .then(() => setTab("lyrics"))
-                      .catch((e) => showToast(`加载失败: ${e}`))
+                      .catch((e) =>
+                        showToast(fmt(t.toastLoadSongFailed, { err: String(e) })),
+                      )
                   }
                 >
                   <div className="lib-item-title">{item.title}</div>
                   <div className="lib-item-sub">
-                    <span>{item.artist || "未知歌手"}</span>
+                    <span>{item.artist || t.unknownArtist}</span>
                     <span>
-                      {item.lyric_type === "verbatim" ? "逐字" : "逐行"}
+                      {item.lyric_type === "verbatim"
+                        ? t.lyricTypeVerbatim
+                        : t.lyricTypeLine}
                     </span>
                   </div>
                 </button>
@@ -872,16 +895,16 @@ export default function App() {
         <header className="topbar">
           <div className="topbar-left">
             <span className="topbar-title">
-              {song ? song.meta.title : "未加载歌词"}
+              {song ? song.meta.title : t.noLyricsLoaded}
             </span>
             {song && <span className="badge info">{song.meta.source}</span>}
             {song?.has_ruby_warnings && (
               <span className="badge err">
-                <AlertTriangle size={11} /> 注音待校准
+                <AlertTriangle size={11} /> {t.rubyNeedsFixBadge}
               </span>
             )}
             {fetchStatus === "loading" && (
-              <span className="badge warn">匹配中...</span>
+              <span className="badge warn">{t.matchingBadge}</span>
             )}
           </div>
 
@@ -889,20 +912,17 @@ export default function App() {
             {song && (
               <button
                 className="btn sm"
-                title="打开本曲本地文件夹（方便拖给 AI 翻译或修改）"
+                title={t.openSongFolderTitle}
                 onClick={() =>
                   invoke("open_path_in_explorer", { path: song.folder_path })
                 }
               >
-                <FolderOpen size={13} /> 歌词目录
+                <FolderOpen size={13} /> {t.lyricsFolderBtn}
               </button>
             )}
             {settings && (
               <>
-                <div
-                  className="pill-group"
-                  title="缩放主界面（支持 Ctrl+滚轮 或 Ctrl+± / Ctrl+0）"
-                >
+                <div className="pill-group" title={t.uiZoomTooltip}>
                   <button
                     className="btn"
                     onClick={() =>
@@ -914,7 +934,7 @@ export default function App() {
                   <button
                     className="btn"
                     style={{ minWidth: 42, justifyContent: "center" }}
-                    title="点击重置 100%"
+                    title={t.uiZoomResetTooltip}
                     onClick={() => setUiScalePct(100)}
                   >
                     {Math.round((settings.ui_scale || 1) * 100)}%
@@ -932,19 +952,19 @@ export default function App() {
                 <div className="pill-group">
                   <button
                     className={`btn ${settings.overlay.visible ? "primary" : ""}`}
-                    title="显示 / 隐藏桌面歌词"
+                    title={t.overlayToggleTitle}
                     onClick={() => invoke("toggle_overlay_visible")}
                   >
                     {settings.overlay.visible ? <Eye size={13} /> : <EyeOff size={13} />}
-                    桌面歌词
+                    {t.overlayBtn}
                   </button>
                   <button
                     className={`btn ${settings.overlay.locked ? "primary" : ""}`}
-                    title="锁定 / 解锁鼠标穿透 (Ctrl+Shift+L)"
+                    title={t.overlayLockTitle}
                     onClick={() => invoke("toggle_overlay_lock")}
                   >
                     {settings.overlay.locked ? <Lock size={13} /> : <Unlock size={13} />}
-                    {settings.overlay.locked ? "已锁定" : "穿透锁定"}
+                    {settings.overlay.locked ? t.lockedBtn : t.lockBtn}
                   </button>
                 </div>
               </>
@@ -959,20 +979,19 @@ export default function App() {
               {!song ? (
                 <div className="empty-state">
                   <Music2 size={40} opacity={0.5} />
-                  <h3>等待加载歌词</h3>
+                  <h3>{t.emptyLyricsTitle}</h3>
                   <p style={{ maxWidth: 440, lineHeight: 1.6 }}>
-                    在 QQ 音乐、网易云音乐、Apple Music 等播放器播放歌曲后将自动优先匹配本地歌词库，其次抓取逐字歌词并保存到本地（支持 Apple Music 非原曲地区英文/音译歌名自动反查）。
-                    你也可以前往「搜词换源」手动搜索，或在「文件导入」中粘贴自定义 LRC。
+                    {t.emptyLyricsDesc}
                   </p>
                   <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
                     <button
                       className="btn primary"
                       onClick={() => setTab("search")}
                     >
-                      <Search size={14} /> 手动搜索歌词
+                      <Search size={14} /> {t.manualSearchBtn}
                     </button>
                     <button className="btn" onClick={() => setTab("files")}>
-                      <Upload size={14} /> 导入本地 LRC
+                      <Upload size={14} /> {t.importLocalLrcBtn}
                     </button>
                   </div>
                 </div>
@@ -980,26 +999,26 @@ export default function App() {
                 <>
                   <div className="lyric-subbar">
                     <span style={{ color: "var(--muted)", fontSize: 12 }}>
-                      点任意汉字词可微调注音 · 外部保存 <code>.lrc</code> 自动热重载
+                      {t.lyricSubbarHint}
                     </span>
                     <div className="pill-group">
                       <button
                         className="btn"
                         onClick={() => handleRegenerateRuby(true)}
                       >
-                        <Sparkles size={12} /> 刷新注音
+                        <Sparkles size={12} /> {t.refreshRubyBtn}
                       </button>
                       <button
                         className="btn"
                         onClick={handleRegenerateRomaji}
                       >
-                        <RefreshCw size={12} /> 同步音译
+                        <RefreshCw size={12} /> {t.syncRomajiBtn}
                       </button>
                       <button
                         className="btn primary"
                         onClick={handleExportTransTemplate}
                       >
-                        <FileCode2 size={12} /> AI 翻译模板
+                        <FileCode2 size={12} /> {t.aiTemplateBtn}
                       </button>
                     </div>
                   </div>
@@ -1011,15 +1030,13 @@ export default function App() {
                           size={14}
                           style={{ verticalAlign: "middle", marginRight: 6 }}
                         />
-                        检测到 <code>ruby.lrc</code>{" "}
-                        中部分行的原文字符与 <code>lyric.lrc</code>{" "}
-                        不完全一致。为防止标错字符，已自动拦截失配行，请点击下方单行修复或重新生成注音。
+                        {t.rubyWarningText}
                       </span>
                       <button
                         className="btn sm"
                         onClick={() => handleRegenerateRuby(true)}
                       >
-                        全部重新生成
+                        {t.regenerateAllRubyBtn}
                       </button>
                     </div>
                   )}
@@ -1055,7 +1072,7 @@ export default function App() {
                                   <ruby
                                     key={si}
                                     className="studio-ruby"
-                                    title="点击修改该词读音"
+                                    title={t.clickToEditRubyTitle}
                                     onClick={() =>
                                       setEditingRuby({
                                         lineIndex: line.index,
@@ -1087,11 +1104,12 @@ export default function App() {
                               <div className="mismatch-detail">
                                 <div>
                                   <div>
-                                    <b>防错标已拦截</b> — 期望原文：
+                                    <b>{t.mismatchIntercepted}</b> — {t.mismatchExpected}
                                     {line.ruby_status.expected}
                                   </div>
                                   <div>
-                                    实际 ruby.lrc：{line.ruby_status.actual}
+                                    {t.mismatchActual}
+                                    {line.ruby_status.actual}
                                   </div>
                                 </div>
                                 <button
@@ -1100,7 +1118,7 @@ export default function App() {
                                     handleFixMismatchLine(line.index)
                                   }
                                 >
-                                  重新生成此行注音
+                                  {t.fixLineRubyBtn}
                                 </button>
                               </div>
                             )}
@@ -1118,12 +1136,12 @@ export default function App() {
           {tab === "search" && (
             <div className="card">
               <div className="card-title">
-                <span>多源在线歌词搜索（QQ 音乐 QRC 逐字 / 网易云 YRC / LRCLIB）</span>
+                <span>{t.searchCardTitle}</span>
               </div>
               <div className="search-bar">
                 <input
                   className="input"
-                  placeholder="输入歌名 + 歌手，如：夜に駆ける YOASOBI"
+                  placeholder={t.searchPlaceholder}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && handleSearch()}
@@ -1133,7 +1151,7 @@ export default function App() {
                   disabled={searching}
                   onClick={handleSearch}
                 >
-                  <Search size={14} /> {searching ? "搜索中..." : "搜索"}
+                  <Search size={14} /> {searching ? t.searching : t.search}
                 </button>
               </div>
 
@@ -1169,17 +1187,18 @@ export default function App() {
                             }`}
                           >
                             {c.source === "qqmusic"
-                              ? "QQ 音乐"
+                              ? t.sourceQQ
                               : c.source === "netease"
-                                ? "网易云"
-                                : "LRCLIB"}
+                                ? t.sourceNetEase
+                                : t.sourceLrclib}
                           </span>
                           {c.has_verbatim_hint && (
-                            <span className="badge ok">支持逐字</span>
+                            <span className="badge ok">{t.verbatimCapableBadge}</span>
                           )}
                           {c.album && (
                             <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                              专辑：{c.album}
+                              {t.albumPrefix}
+                              {c.album}
                             </span>
                           )}
                           {c.duration_ms > 0 && (
@@ -1194,7 +1213,7 @@ export default function App() {
                         disabled={applyingId === key}
                         onClick={() => handleApplyCandidate(c)}
                       >
-                        {applyingId === key ? "拉取中..." : "选用并保存到本地"}
+                        {applyingId === key ? t.fetchingBtn : t.applyAndSaveBtn}
                       </button>
                     </div>
                   );
@@ -1209,13 +1228,15 @@ export default function App() {
               {song && (
                 <div className="card">
                   <div className="card-title">
-                    <span>本地歌词与伴随文件直编（{song.meta.folder_name}）</span>
+                    <span>
+                      {fmt(t.filesCardTitle, { folder: song.meta.folder_name })}
+                    </span>
                     <div style={{ display: "flex", gap: 6 }}>
                       <button
                         className="btn sm"
                         onClick={handleExportTransTemplate}
                       >
-                        生成 AI 翻译模板
+                        {t.generateAiTemplateBtn}
                       </button>
                       <button
                         className="btn sm"
@@ -1225,7 +1246,7 @@ export default function App() {
                           })
                         }
                       >
-                        <FolderOpen size={12} /> 打开文件夹
+                        <FolderOpen size={12} /> {t.openFolderBtn}
                       </button>
                     </div>
                   </div>
@@ -1233,10 +1254,10 @@ export default function App() {
                   <div className="file-tabs">
                     {(
                       [
-                        ["lyric", "lyric.lrc (原文/逐字)"],
-                        ["trans", "trans.lrc (翻译 · AI友好)"],
-                        ["ruby", "ruby.lrc (汉字注音 · 严格校验)"],
-                        ["roma", "roma.lrc (音译/罗马音)"],
+                        ["lyric", t.fileTabLyric],
+                        ["trans", t.fileTabTrans],
+                        ["ruby", t.fileTabRuby],
+                        ["roma", t.fileTabRoma],
                       ] as [RawFileKind, string][]
                     ).map(([kind, label]) => (
                       <button
@@ -1254,7 +1275,7 @@ export default function App() {
                     rows={12}
                     value={rawContent}
                     onChange={(e) => setRawContent(e.target.value)}
-                    placeholder="该伴随文件暂未创建，输入内容并点击保存即可生成..."
+                    placeholder={t.rawTextareaPlaceholder}
                   />
 
                   <div
@@ -1267,17 +1288,17 @@ export default function App() {
                   >
                     <span style={{ fontSize: 11, color: "var(--muted)" }}>
                       {rawKind === "ruby"
-                        ? "格式：{汉字|读音}。保存后将逐字符校验，若原文字符不匹配会自动拦截不错标。"
+                        ? t.rawHintRuby
                         : rawKind === "trans"
-                          ? "纯净逐行时间戳，推荐直接把本文件发给 AI 翻译后粘贴回这里或直接覆盖原文件。"
-                          : "修改并保存后会立即刷新主界面与桌面歌词。"}
+                          ? t.rawHintTrans
+                          : t.rawHintDefault}
                     </span>
                     <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
                       <button className="btn" onClick={handleCopyRawContent}>
-                        复制全文
+                        {t.copyAllBtn}
                       </button>
                       <button className="btn primary" onClick={handleSaveRawFile}>
-                        保存并热重载
+                        {t.saveAndReloadBtn}
                       </button>
                     </div>
                   </div>
@@ -1286,9 +1307,9 @@ export default function App() {
 
               <div className="card">
                 <div className="card-title">
-                  <span>手动添加 / 导入本地 LRC 或 QRC 歌词</span>
+                  <span>{t.importCardTitle}</span>
                   <label className="btn sm" style={{ cursor: "pointer" }}>
-                    <Upload size={12} /> 选择本地文件
+                    <Upload size={12} /> {t.pickLocalFileBtn}
                     <input
                       type="file"
                       accept=".lrc,.qrc,.txt"
@@ -1300,21 +1321,21 @@ export default function App() {
 
                 <div className="settings-grid" style={{ marginBottom: 10 }}>
                   <div className="field">
-                    <label>歌曲名（默认绑定当前播放歌曲）</label>
+                    <label>{t.importTitleLabel}</label>
                     <input
                       className="input"
                       value={importTitle}
                       onChange={(e) => setImportTitle(e.target.value)}
-                      placeholder={player?.title || "输入歌曲名"}
+                      placeholder={player?.title || t.importTitlePlaceholder}
                     />
                   </div>
                   <div className="field">
-                    <label>歌手</label>
+                    <label>{t.importArtistLabel}</label>
                     <input
                       className="input"
                       value={importArtist}
                       onChange={(e) => setImportArtist(e.target.value)}
-                      placeholder={player?.artist || "输入歌手名"}
+                      placeholder={player?.artist || t.importArtistPlaceholder}
                     />
                   </div>
                 </div>
@@ -1324,7 +1345,7 @@ export default function App() {
                   rows={8}
                   value={importText}
                   onChange={(e) => setImportText(e.target.value)}
-                  placeholder="直接粘贴标准 LRC、Enhanced LRC（逐字）或明文 QRC 歌词..."
+                  placeholder={t.importTextareaPlaceholder}
                 />
                 <div
                   style={{
@@ -1334,7 +1355,7 @@ export default function App() {
                   }}
                 >
                   <button className="btn primary" onClick={handleImportLrc}>
-                    <Upload size={14} /> 导入并保存到本地库
+                    <Upload size={14} /> {t.importAndSaveBtn}
                   </button>
                 </div>
               </div>
@@ -1351,55 +1372,51 @@ export default function App() {
                   filter: `drop-shadow(0 0 2px ${settings.overlay.stroke_color}) drop-shadow(0 2px 5px ${settings.overlay.stroke_color})`,
                 }}
               >
-                <span className="preview-tag">桌面歌词实时预览</span>
+                <span className="preview-tag">{t.previewTag}</span>
                 <div
                   style={{
                     fontSize: `${Math.min(settings.overlay.font_size, 44)}px`,
                     fontFamily: formatCssFontFamily(settings.overlay.font_family),
                     color: settings.overlay.active_color,
                     fontWeight: 700,
-                    lineHeight: 1.25,
-                    display: "inline-flex",
-                    alignItems: "flex-end",
-                    flexWrap: "wrap",
-                    justifyContent: "center",
-                    marginTop: 6,
+                    lineHeight: 1.5,
+                    display: "inline-block",
+                    marginTop: 8,
+                    rubyPosition: "over",
                   }}
                 >
-                  <span className="studio-ruby" style={{ cursor: "default", lineHeight: 1.25 }}>
-                    <span style={{ lineHeight: 1.25 }}>沈</span>
+                  <ruby style={{ rubyPosition: "over", rubyAlign: "center" }}>
+                    沈
                     {settings.overlay.show_ruby && (
-                      <span
+                      <rt
                         style={{
                           fontSize: `${settings.overlay.ruby_font_size}px`,
                           fontFamily: formatCssFontFamily(settings.overlay.ruby_font_family),
                           color: settings.overlay.active_color,
                           lineHeight: 1.1,
-                          marginBottom: 1,
                         }}
                       >
                         しず
-                      </span>
+                      </rt>
                     )}
-                  </span>
-                  <span style={{ lineHeight: 1.25 }}>むように</span>
-                  <span className="studio-ruby" style={{ cursor: "default", lineHeight: 1.25 }}>
-                    <span style={{ lineHeight: 1.25 }}>溶</span>
+                  </ruby>
+                  <span>むように</span>
+                  <ruby style={{ rubyPosition: "over", rubyAlign: "center" }}>
+                    溶
                     {settings.overlay.show_ruby && (
-                      <span
+                      <rt
                         style={{
                           fontSize: `${settings.overlay.ruby_font_size}px`,
                           fontFamily: formatCssFontFamily(settings.overlay.ruby_font_family),
                           color: settings.overlay.active_color,
                           lineHeight: 1.1,
-                          marginBottom: 1,
                         }}
                       >
                         と
-                      </span>
+                      </rt>
                     )}
-                  </span>
-                  <span style={{ lineHeight: 1.25 }}>けてゆくように</span>
+                  </ruby>
+                  <span>けてゆくように</span>
                 </div>
                 {settings.overlay.show_romaji && (
                   <div
@@ -1420,7 +1437,7 @@ export default function App() {
                       color: "rgba(248,250,252,0.94)",
                     }}
                   >
-                    像是沉溺溶化一般
+                    {t.previewTransSample}
                   </div>
                 )}
               </div>
@@ -1428,15 +1445,15 @@ export default function App() {
               {/* Section 1: Overlay Content & Position */}
               <section className="settings-card">
                 <div className="settings-card-head">
-                  <h3>桌面歌词显示与定位</h3>
-                  <span>自定义展示层级与屏幕停靠位置</span>
+                  <h3>{t.secOverlayTitle}</h3>
+                  <span>{t.secOverlaySub}</span>
                 </div>
 
                 <div className="toggle-grid">
                   <div className="toggle-card">
                     <div className="toggle-card-text">
-                      <span className="toggle-card-title">日语汉字注音 (Ruby)</span>
-                      <span className="toggle-card-desc">在汉字上方精准显示假名读音</span>
+                      <span className="toggle-card-title">{t.toggleRubyTitle}</span>
+                      <span className="toggle-card-desc">{t.toggleRubyDesc}</span>
                     </div>
                     <ToggleSwitch
                       checked={settings.overlay.show_ruby}
@@ -1450,8 +1467,8 @@ export default function App() {
                   </div>
                   <div className="toggle-card">
                     <div className="toggle-card-text">
-                      <span className="toggle-card-title">音译 / 罗马音</span>
-                      <span className="toggle-card-desc">显示官方音译或自动罗马音行</span>
+                      <span className="toggle-card-title">{t.toggleRomajiTitle}</span>
+                      <span className="toggle-card-desc">{t.toggleRomajiDesc}</span>
                     </div>
                     <ToggleSwitch
                       checked={settings.overlay.show_romaji}
@@ -1465,8 +1482,8 @@ export default function App() {
                   </div>
                   <div className="toggle-card">
                     <div className="toggle-card-text">
-                      <span className="toggle-card-title">中文翻译</span>
-                      <span className="toggle-card-desc">优先读取本地 trans.lrc 翻译</span>
+                      <span className="toggle-card-title">{t.toggleTransTitle}</span>
+                      <span className="toggle-card-desc">{t.toggleTransDesc}</span>
                     </div>
                     <ToggleSwitch
                       checked={settings.overlay.show_translation}
@@ -1480,8 +1497,8 @@ export default function App() {
                   </div>
                   <div className="toggle-card">
                     <div className="toggle-card-text">
-                      <span className="toggle-card-title">双行预览</span>
-                      <span className="toggle-card-desc">下方柔暗显示即将唱到的下一句</span>
+                      <span className="toggle-card-title">{t.toggleDualTitle}</span>
+                      <span className="toggle-card-desc">{t.toggleDualDesc}</span>
                     </div>
                     <ToggleSwitch
                       checked={settings.overlay.dual_line}
@@ -1498,17 +1515,15 @@ export default function App() {
                 <div className="setting-rows">
                   <div className="setting-row">
                     <div className="setting-row-info">
-                      <span className="setting-row-title">窗口定位模式</span>
-                      <span className="setting-row-desc">
-                        吸底模式自动避开任务栏并随高分屏缩放居中
-                      </span>
+                      <span className="setting-row-title">{t.posModeTitle}</span>
+                      <span className="setting-row-desc">{t.posModeDesc}</span>
                     </div>
                     <div className="segmented">
                       {(
                         [
-                          ["bottom_center", "任务栏上方"],
-                          ["top_center", "屏幕中上方"],
-                          ["custom", "自由拖动"],
+                          ["bottom_center", t.posBottomCenter],
+                          ["top_center", t.posTopCenter],
+                          ["custom", t.posCustom],
                         ] as const
                       ).map(([mode, label]) => (
                         <button
@@ -1535,16 +1550,15 @@ export default function App() {
                   {settings.overlay.position_mode !== "custom" && (
                     <div className="setting-row">
                       <div className="setting-row-info">
-                        <span className="setting-row-title">距边缘间距</span>
-                        <span className="setting-row-desc">
-                          调节歌词条距离任务栏或屏幕顶部的垂直留白
-                        </span>
+                        <span className="setting-row-title">{t.edgeMarginTitle}</span>
+                        <span className="setting-row-desc">{t.edgeMarginDesc}</span>
                       </div>
                       <div className="setting-row-ctrl">
                         <FontSizeControl
                           inline
                           min={0}
                           max={200}
+                          inputTitle={fmt(t.sizeInputTitle, { min: 0, max: 200 })}
                           value={settings.overlay.bottom_margin ?? 8}
                           onCommit={(v) =>
                             saveSettings({
@@ -1562,16 +1576,17 @@ export default function App() {
               {/* Section 2: Unified Typography Table */}
               <section className="settings-card">
                 <div className="settings-card-head">
-                  <h3>字体与字号排版</h3>
-                  <span>每层独立选择本机字体与字号（输入框支持回车确认）</span>
+                  <h3>{t.secTypoTitle}</h3>
+                  <span>{t.secTypoSub}</span>
                 </div>
 
                 <div className="typo-list">
                   <div className="typo-row">
-                    <span className="typo-label">主歌词</span>
+                    <span className="typo-label">{t.typoMain}</span>
                     <FontPicker
                       value={settings.overlay.font_family}
                       fonts={systemFonts}
+                      t={t}
                       onChange={(v) =>
                         saveSettings({
                           ...settings,
@@ -1583,6 +1598,7 @@ export default function App() {
                       inline
                       min={16}
                       max={96}
+                      inputTitle={fmt(t.sizeInputTitle, { min: 16, max: 96 })}
                       value={settings.overlay.font_size}
                       onCommit={(v) =>
                         saveSettings({
@@ -1594,10 +1610,11 @@ export default function App() {
                   </div>
 
                   <div className="typo-row">
-                    <span className="typo-label">日语注音</span>
+                    <span className="typo-label">{t.typoRuby}</span>
                     <FontPicker
                       value={settings.overlay.ruby_font_family}
                       fonts={systemFonts}
+                      t={t}
                       onChange={(v) =>
                         saveSettings({
                           ...settings,
@@ -1609,6 +1626,7 @@ export default function App() {
                       inline
                       min={8}
                       max={40}
+                      inputTitle={fmt(t.sizeInputTitle, { min: 8, max: 40 })}
                       value={settings.overlay.ruby_font_size}
                       onCommit={(v) =>
                         saveSettings({
@@ -1620,10 +1638,11 @@ export default function App() {
                   </div>
 
                   <div className="typo-row">
-                    <span className="typo-label">音译罗马音</span>
+                    <span className="typo-label">{t.typoRomaji}</span>
                     <FontPicker
                       value={settings.overlay.romaji_font_family}
                       fonts={systemFonts}
+                      t={t}
                       onChange={(v) =>
                         saveSettings({
                           ...settings,
@@ -1635,6 +1654,7 @@ export default function App() {
                       inline
                       min={10}
                       max={48}
+                      inputTitle={fmt(t.sizeInputTitle, { min: 10, max: 48 })}
                       value={settings.overlay.romaji_font_size}
                       onCommit={(v) =>
                         saveSettings({
@@ -1646,10 +1666,11 @@ export default function App() {
                   </div>
 
                   <div className="typo-row">
-                    <span className="typo-label">中文翻译</span>
+                    <span className="typo-label">{t.typoTrans}</span>
                     <FontPicker
                       value={settings.overlay.translation_font_family}
                       fonts={systemFonts}
+                      t={t}
                       onChange={(v) =>
                         saveSettings({
                           ...settings,
@@ -1664,6 +1685,7 @@ export default function App() {
                       inline
                       min={10}
                       max={52}
+                      inputTitle={fmt(t.sizeInputTitle, { min: 10, max: 52 })}
                       value={settings.overlay.translation_font_size}
                       onCommit={(v) =>
                         saveSettings({
@@ -1679,12 +1701,13 @@ export default function App() {
                   </div>
 
                   <div className="typo-row">
-                    <span className="typo-label">下一句预览</span>
-                    <span className="typo-muted-note">跟随主歌词字体</span>
+                    <span className="typo-label">{t.typoNext}</span>
+                    <span className="typo-muted-note">{t.followMainFont}</span>
                     <FontSizeControl
                       inline
                       min={12}
                       max={64}
+                      inputTitle={fmt(t.sizeInputTitle, { min: 12, max: 64 })}
                       value={settings.overlay.next_line_font_size}
                       onCommit={(v) =>
                         saveSettings({
@@ -1700,8 +1723,8 @@ export default function App() {
               {/* Section 3: Color & Backdrop */}
               <section className="settings-card">
                 <div className="settings-card-head">
-                  <h3>色彩与质感</h3>
-                  <span>点击色卡即可调色</span>
+                  <h3>{t.secColorTitle}</h3>
+                  <span>{t.secColorSub}</span>
                 </div>
 
                 <div className="color-grid">
@@ -1711,7 +1734,7 @@ export default function App() {
                       style={{ background: settings.overlay.active_color }}
                     />
                     <div className="color-swatch-meta">
-                      <span className="color-swatch-name">逐字高亮色</span>
+                      <span className="color-swatch-name">{t.colorActive}</span>
                       <span className="color-swatch-hex">
                         {settings.overlay.active_color}
                       </span>
@@ -1734,7 +1757,7 @@ export default function App() {
                       style={{ background: settings.overlay.inactive_color }}
                     />
                     <div className="color-swatch-meta">
-                      <span className="color-swatch-name">未唱歌词色</span>
+                      <span className="color-swatch-name">{t.colorInactive}</span>
                       <span className="color-swatch-hex">
                         {settings.overlay.inactive_color}
                       </span>
@@ -1757,7 +1780,7 @@ export default function App() {
                       style={{ background: settings.overlay.stroke_color }}
                     />
                     <div className="color-swatch-meta">
-                      <span className="color-swatch-name">描边 / 阴影色</span>
+                      <span className="color-swatch-name">{t.colorStroke}</span>
                       <span className="color-swatch-hex">
                         {settings.overlay.stroke_color}
                       </span>
@@ -1778,10 +1801,8 @@ export default function App() {
                 <div className="setting-rows">
                   <div className="setting-row">
                     <div className="setting-row-info">
-                      <span className="setting-row-title">解锁态底板透明度</span>
-                      <span className="setting-row-desc">
-                        锁定穿透后底板会自动全透明，仅保留纯文字
-                      </span>
+                      <span className="setting-row-title">{t.bgOpacityTitle}</span>
+                      <span className="setting-row-desc">{t.bgOpacityDesc}</span>
                     </div>
                     <div className="setting-row-ctrl">
                       <FontSizeControl
@@ -1789,6 +1810,7 @@ export default function App() {
                         min={0}
                         max={85}
                         unit="%"
+                        inputTitle={fmt(t.sizeInputTitle, { min: 0, max: 85 })}
                         value={Math.round(settings.overlay.bg_opacity * 100)}
                         onCommit={(pct) =>
                           saveSettings({
@@ -1805,17 +1827,46 @@ export default function App() {
               {/* Section 4: App Interface, Playback & Storage */}
               <section className="settings-card">
                 <div className="settings-card-head">
-                  <h3>主界面与系统行为</h3>
-                  <span>界面缩放、播放器捕获与本地歌词库</span>
+                  <h3>{t.secAppTitle}</h3>
+                  <span>{t.secAppSub}</span>
                 </div>
 
                 <div className="setting-rows">
                   <div className="setting-row">
                     <div className="setting-row-info">
-                      <span className="setting-row-title">主界面整体缩放</span>
-                      <span className="setting-row-desc">
-                        支持 Ctrl + 滚轮、Ctrl + ± / 0 快速调整
-                      </span>
+                      <span className="setting-row-title">{t.languageTitle}</span>
+                      <span className="setting-row-desc">{t.languageDesc}</span>
+                    </div>
+                    <div className="segmented">
+                      {(
+                        [
+                          { id: "auto", label: t.languageAuto },
+                          { id: "zh-Hans", label: "简体中文" },
+                          { id: "zh-Hant", label: "繁體中文" },
+                          { id: "ja", label: "日本語" },
+                          { id: "en", label: "English" },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`seg-btn ${
+                            (settings.language || "auto") === opt.id ? "active" : ""
+                          }`}
+                          onClick={() =>
+                            saveSettings({ ...settings, language: opt.id })
+                          }
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="setting-row">
+                    <div className="setting-row-info">
+                      <span className="setting-row-title">{t.uiScaleTitle}</span>
+                      <span className="setting-row-desc">{t.uiScaleDesc}</span>
                     </div>
                     <div className="setting-row-ctrl">
                       <FontSizeControl
@@ -1823,6 +1874,7 @@ export default function App() {
                         min={85}
                         max={180}
                         unit="%"
+                        inputTitle={fmt(t.sizeInputTitle, { min: 85, max: 180 })}
                         value={Math.round((settings.ui_scale || 1) * 100)}
                         onCommit={(pct) => setUiScalePct(pct)}
                       />
@@ -1831,15 +1883,14 @@ export default function App() {
 
                   <div className="setting-row">
                     <div className="setting-row-info">
-                      <span className="setting-row-title">主界面字体</span>
-                      <span className="setting-row-desc">
-                        自定义应用主窗口全局显示字体
-                      </span>
+                      <span className="setting-row-title">{t.uiFontTitle}</span>
+                      <span className="setting-row-desc">{t.uiFontDesc}</span>
                     </div>
                     <div className="setting-row-ctrl">
                       <FontPicker
                         value={settings.ui_font_family || "Microsoft YaHei UI"}
                         fonts={systemFonts}
+                        t={t}
                         onChange={(v) =>
                           saveSettings({ ...settings, ui_font_family: v })
                         }
@@ -1849,10 +1900,8 @@ export default function App() {
 
                   <div className="setting-row">
                     <div className="setting-row-info">
-                      <span className="setting-row-title">关闭主面板时</span>
-                      <span className="setting-row-desc">
-                        最小化到托盘后桌面歌词继续运行，点击右下角系统托盘图标可重新打开主界面
-                      </span>
+                      <span className="setting-row-title">{t.closeActionTitle}</span>
+                      <span className="setting-row-desc">{t.closeActionDesc}</span>
                     </div>
                     <div className="segmented">
                       <button
@@ -1864,7 +1913,7 @@ export default function App() {
                           saveSettings({ ...settings, close_action: "tray" })
                         }
                       >
-                        最小化到托盘
+                        {t.closeActionTray}
                       </button>
                       <button
                         type="button"
@@ -1875,25 +1924,23 @@ export default function App() {
                           saveSettings({ ...settings, close_action: "exit" })
                         }
                       >
-                        退出程序
+                        {t.closeActionExit}
                       </button>
                     </div>
                   </div>
 
                   <div className="setting-row">
                     <div className="setting-row-info">
-                      <span className="setting-row-title">SMTC 捕获目标</span>
-                      <span className="setting-row-desc">
-                        自动识别优先监听音乐播放器（QQ / 网易云 / Apple Music），避免被浏览器抢占；Apple Music 跨区英文/音译歌名自动反查原名
-                      </span>
+                      <span className="setting-row-title">{t.smtcTargetTitle}</span>
+                      <span className="setting-row-desc">{t.smtcTargetDesc}</span>
                     </div>
                     <div className="segmented">
                       {(
                         [
-                          { id: "auto", label: "自动识别" },
-                          { id: "qqmusic", label: "QQ 音乐" },
-                          { id: "cloudmusic", label: "网易云" },
-                          { id: "applemusic", label: "Apple Music" },
+                          { id: "auto", label: t.smtcAuto },
+                          { id: "qqmusic", label: t.smtcQQ },
+                          { id: "cloudmusic", label: t.smtcNetEase },
+                          { id: "applemusic", label: t.smtcApple },
                         ] as const
                       ).map((opt) => (
                         <button
@@ -1914,10 +1961,8 @@ export default function App() {
 
                   <div className="setting-row">
                     <div className="setting-row-info">
-                      <span className="setting-row-title">歌词优先源</span>
-                      <span className="setting-row-desc">
-                        默认优先使用网易云音乐歌词与翻译；若无有效时间轴则自动由 QQ 音乐补位
-                      </span>
+                      <span className="setting-row-title">{t.lyricSourceTitle}</span>
+                      <span className="setting-row-desc">{t.lyricSourceDesc}</span>
                     </div>
                     <div className="segmented">
                       <button
@@ -1931,7 +1976,7 @@ export default function App() {
                           saveSettings({ ...settings, preferred_lyric_source: "netease" })
                         }
                       >
-                        网易云音乐 (推荐)
+                        {t.lyricSourceNetEase}
                       </button>
                       <button
                         type="button"
@@ -1942,17 +1987,15 @@ export default function App() {
                           saveSettings({ ...settings, preferred_lyric_source: "qqmusic" })
                         }
                       >
-                        QQ 音乐
+                        {t.lyricSourceQQ}
                       </button>
                     </div>
                   </div>
 
                   <div className="setting-row">
                     <div className="setting-row-info">
-                      <span className="setting-row-title">全局时间轴偏移</span>
-                      <span className="setting-row-desc">
-                        正值提前、负值延后，叠加于每首歌独立偏移之上
-                      </span>
+                      <span className="setting-row-title">{t.globalOffsetTitle}</span>
+                      <span className="setting-row-desc">{t.globalOffsetDesc}</span>
                     </div>
                     <div className="size-input-wrap">
                       <input
@@ -1974,10 +2017,8 @@ export default function App() {
 
                   <div className="setting-row">
                     <div className="setting-row-info">
-                      <span className="setting-row-title">新歌自动生成日语汉字注音</span>
-                      <span className="setting-row-desc">
-                        仅对含日语假名的歌曲自动生成 ruby.lrc
-                      </span>
+                      <span className="setting-row-title">{t.autoRubyTitle}</span>
+                      <span className="setting-row-desc">{t.autoRubyDesc}</span>
                     </div>
                     <ToggleSwitch
                       checked={settings.auto_generate_ruby}
@@ -1989,10 +2030,8 @@ export default function App() {
 
                   <div className="setting-row">
                     <div className="setting-row-info">
-                      <span className="setting-row-title">自动补全罗马音音译</span>
-                      <span className="setting-row-desc">
-                        无官方音译时基于注音自动生成 roma.lrc
-                      </span>
+                      <span className="setting-row-title">{t.autoRomajiTitle}</span>
+                      <span className="setting-row-desc">{t.autoRomajiDesc}</span>
                     </div>
                     <ToggleSwitch
                       checked={settings.auto_generate_romaji}
@@ -2004,10 +2043,8 @@ export default function App() {
 
                   <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
                     <div className="setting-row-info">
-                      <span className="setting-row-title">本地歌词保存目录</span>
-                      <span className="setting-row-desc">
-                        所有下载与修改后的 lyric / trans / ruby / roma 文件均保存在此目录
-                      </span>
+                      <span className="setting-row-title">{t.lyricsDirTitle}</span>
+                      <span className="setting-row-desc">{t.lyricsDirDesc}</span>
                     </div>
                     <div style={{ display: "flex", gap: 8 }}>
                       <input
@@ -2024,19 +2061,21 @@ export default function App() {
                           invoke("open_path_in_explorer", { path: settings.lyrics_dir })
                         }
                       >
-                        打开目录
+                        {t.openDirBtn}
                       </button>
                       <button
                         className="btn"
                         style={{ flexShrink: 0 }}
-                        title="打开搜索匹配诊断日志 data/logs/search.log"
+                        title={t.searchLogTitle}
                         onClick={() =>
                           invoke<string>("open_search_log")
-                            .then((p) => showToast(`已打开日志目录 (${p})`))
-                            .catch((e) => showToast(`打开日志失败: ${e}`))
+                            .then((p) => showToast(fmt(t.toastOpenedLog, { path: p })))
+                            .catch((e) =>
+                              showToast(fmt(t.toastOpenLogFailed, { err: String(e) })),
+                            )
                         }
                       >
-                        搜索日志
+                        {t.searchLogBtn}
                       </button>
                     </div>
                   </div>
@@ -2045,13 +2084,15 @@ export default function App() {
 
               <div className="settings-footnote">
                 <span>
-                  全局快捷键：<code>Ctrl + Shift + L</code> 锁定 / 解锁桌面歌词穿透
+                  {t.footnoteShortcutPrefix}
+                  <code>Ctrl + Shift + L</code>
+                  {t.footnoteShortcutSuffix}
                 </span>
                 <span>
-                  SMTC 会话：
+                  {t.footnoteSmtcPrefix}
                   {player?.smtc_sessions?.length
                     ? player.smtc_sessions.join(" · ")
-                    : "暂无活跃会话"}
+                    : t.footnoteNoSmtc}
                 </span>
               </div>
             </div>
@@ -2066,15 +2107,21 @@ export default function App() {
           onClick={() => setEditingRuby(null)}
         >
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ fontSize: 15 }}>微调汉字注音</h3>
+            <h3 style={{ fontSize: 15 }}>{t.rubyModalTitle}</h3>
             <div style={{ fontSize: 13, color: "var(--muted)" }}>
-              原词：<strong style={{ color: "var(--text)", fontSize: 18 }}>{editingRuby.ruby.base}</strong>
+              {t.rubyModalBase}
+              <strong style={{ color: "var(--text)", fontSize: 18 }}>
+                {editingRuby.ruby.base}
+              </strong>
               <span style={{ marginLeft: 8 }}>
-                (字符范围 [{editingRuby.ruby.char_start}, {editingRuby.ruby.char_end}])
+                {fmt(t.rubyModalRange, {
+                  start: editingRuby.ruby.char_start,
+                  end: editingRuby.ruby.char_end,
+                })}
               </span>
             </div>
             <div className="field">
-              <label>假名读音（留空则移除该词注音）</label>
+              <label>{t.rubyModalInputLabel}</label>
               <input
                 className="input"
                 autoFocus
@@ -2093,14 +2140,14 @@ export default function App() {
                   setEditingRuby({ ...editingRuby, saveGlobal: e.target.checked })
                 }
               />
-              同时加入全局自定义词典 (<code>custom_readings.toml</code>)
+              {t.rubyModalGlobalCheck} (<code>custom_readings.toml</code>)
             </label>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button className="btn" onClick={() => setEditingRuby(null)}>
-                取消
+                {t.cancel}
               </button>
               <button className="btn primary" onClick={handleSaveRubyModal}>
-                保存到 ruby.lrc
+                {t.rubyModalSave}
               </button>
             </div>
           </div>

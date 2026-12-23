@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { GripHorizontal, Lock, Minus, Plus, SlidersHorizontal } from "lucide-react";
 
+import { getMessages } from "../shared/i18n";
 import {
   buildRenderSegments,
   computeSweepProgress,
@@ -68,6 +69,14 @@ export default function OverlayApp() {
   });
 
   const overlay = settings?.overlay ?? DEFAULT_OVERLAY;
+  const { locale, t } = useMemo(
+    () => getMessages(settings?.language),
+    [settings?.language],
+  );
+
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
 
   useEffect(() => {
     let mounted = true;
@@ -233,20 +242,22 @@ export default function OverlayApp() {
         <div className="overlay-toolbar">
           {!isPinned ? (
             <span className="tb-drag" data-tauri-drag-region>
-              <GripHorizontal size={13} /> 拖动
+              <GripHorizontal size={13} /> {t.overlayDrag}
             </span>
           ) : (
             <button
               className="tb-btn active"
-              title="点击切回自由拖动"
+              title={t.overlayUnpinTitle}
               onClick={() => patchOverlay({ position_mode: "custom" })}
             >
-              {overlay.position_mode === "bottom_center" ? "已吸底" : "已吸顶"}
+              {overlay.position_mode === "bottom_center"
+                ? t.overlayPinnedBottom
+                : t.overlayPinnedTop}
             </button>
           )}
           <button
             className={`tb-btn ${overlay.position_mode === "bottom_center" ? "active" : ""}`}
-            title="固定在屏幕中下方（任务栏上方居中）"
+            title={t.overlayPinBottomTitle}
             onClick={() =>
               patchOverlay({
                 position_mode:
@@ -256,19 +267,19 @@ export default function OverlayApp() {
               })
             }
           >
-            中下固定
+            {t.overlayPinBottom}
           </button>
           <span className="tb-sep" />
           <button
             className="tb-btn"
-            title="歌词提前 100ms"
+            title={t.overlayAdvance100Title}
             onClick={() => nudgeOffset(100)}
           >
             +0.1s
           </button>
           <button
             className="tb-btn"
-            title="歌词延后 100ms"
+            title={t.overlayDelay100Title}
             onClick={() => nudgeOffset(-100)}
           >
             -0.1s
@@ -278,13 +289,13 @@ export default function OverlayApp() {
             className={`tb-btn ${overlay.show_ruby ? "active" : ""}`}
             onClick={() => patchOverlay({ show_ruby: !overlay.show_ruby })}
           >
-            注音
+            {t.overlayRuby}
           </button>
           <button
             className={`tb-btn ${overlay.show_romaji ? "active" : ""}`}
             onClick={() => patchOverlay({ show_romaji: !overlay.show_romaji })}
           >
-            音译
+            {t.overlayRomaji}
           </button>
           <button
             className={`tb-btn ${overlay.show_translation ? "active" : ""}`}
@@ -292,18 +303,18 @@ export default function OverlayApp() {
               patchOverlay({ show_translation: !overlay.show_translation })
             }
           >
-            翻译
+            {t.overlayTrans}
           </button>
           <button
             className={`tb-btn ${overlay.dual_line ? "active" : ""}`}
             onClick={() => patchOverlay({ dual_line: !overlay.dual_line })}
           >
-            双行
+            {t.overlayDual}
           </button>
           <span className="tb-sep" />
           <button
             className="tb-btn"
-            title="缩小字体"
+            title={t.overlayShrinkFontTitle}
             onClick={() =>
               patchOverlay({ font_size: Math.max(18, overlay.font_size - 2) })
             }
@@ -312,7 +323,7 @@ export default function OverlayApp() {
           </button>
           <button
             className="tb-btn"
-            title="放大字体"
+            title={t.overlayGrowFontTitle}
             onClick={() =>
               patchOverlay({ font_size: Math.min(64, overlay.font_size + 2) })
             }
@@ -320,15 +331,15 @@ export default function OverlayApp() {
             <Plus size={12} />
           </button>
           <span className="tb-sep" />
-          <button className="tb-btn" title="打开主窗口" onClick={handleShowMain}>
+          <button className="tb-btn" title={t.overlayOpenMainTitle} onClick={handleShowMain}>
             <SlidersHorizontal size={12} />
           </button>
           <button
             className="tb-btn lock-btn"
-            title="锁定鼠标穿透 (Ctrl+Shift+L 解锁)"
+            title={t.overlayToolbarLockTitle}
             onClick={handleToggleLock}
           >
-            <Lock size={11} /> 锁定
+            <Lock size={11} /> {t.overlayLock}
           </button>
         </div>
       )}
@@ -428,8 +439,8 @@ export default function OverlayApp() {
         ) : !overlay.locked ? (
           <div className="lyric-idle">
             {connected && trackHint
-              ? `♪ ${trackHint}（暂无歌词）`
-              : "LrcStudio · 等待 QQ 音乐播放中..."}
+              ? `♪ ${trackHint}${t.overlayNoLyricsSuffix}`
+              : t.overlayIdleWaiting}
           </div>
         ) : null}
       </div>

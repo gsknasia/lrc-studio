@@ -148,39 +148,70 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
-            // 1. Restore saved main window zoom & overlay window position/size/state
-            {
+            // 1. Restore saved main window zoom, title & overlay window position/size/state
+            let init_lang = {
                 let state = handle.state::<AppState>();
                 let current_settings = state.settings.lock().unwrap().clone();
                 apply_main_window_zoom(&handle, &current_settings);
+                commands::apply_main_window_title(&handle, &current_settings);
                 restore_overlay_geometry(&handle, &current_settings);
                 apply_overlay_window_state(&handle, &current_settings);
-            }
+                current_settings.language.clone()
+            };
 
             // 2. Register global shortcut Ctrl+Shift+L for toggling overlay click-through lock
             let _ = app.global_shortcut().register(lock_shortcut);
 
-            // 3. Build System Tray
-            let show_main = MenuItem::with_id(app, "show_main", "显示主窗口", true, None::<&str>)?;
+            // 3. Build System Tray (localized to configured or OS UI language)
+            let (lbl_show, lbl_overlay, lbl_lock, lbl_dir, lbl_quit, lbl_tip) =
+                match commands::resolve_effective_locale(&init_lang) {
+                    "zh-Hans" => (
+                        "显示主窗口",
+                        "显示 / 隐藏桌面歌词",
+                        "锁定 / 解锁桌面歌词 (Ctrl+Shift+L)",
+                        "打开本地歌词目录",
+                        "退出 LrcStudio",
+                        "LrcStudio — 桌面逐字歌词与注音工具",
+                    ),
+                    "zh-Hant" => (
+                        "顯示主視窗",
+                        "顯示 / 隱藏桌面歌詞",
+                        "鎖定 / 解鎖桌面歌詞 (Ctrl+Shift+L)",
+                        "開啟本機歌詞目錄",
+                        "結束 LrcStudio",
+                        "LrcStudio — 桌面逐字歌詞與注音工具",
+                    ),
+                    "ja" => (
+                        "メイン画面を表示",
+                        "デスクトップ歌詞の表示 / 非表示",
+                        "クリックスルー切替 (Ctrl+Shift+L)",
+                        "歌詞フォルダを開く",
+                        "LrcStudio を終了",
+                        "LrcStudio — デスクトップ歌詞スタジオ",
+                    ),
+                    _ => (
+                        "Show Main Window",
+                        "Show / Hide Desktop Lyrics",
+                        "Toggle Click-Through Lock (Ctrl+Shift+L)",
+                        "Open Lyrics Folder",
+                        "Quit LrcStudio",
+                        "LrcStudio — Desktop Lyrics & Furigana Studio",
+                    ),
+                };
+            let show_main = MenuItem::with_id(app, "show_main", lbl_show, true, None::<&str>)?;
             let toggle_overlay =
-                MenuItem::with_id(app, "toggle_overlay", "显示 / 隐藏桌面歌词", true, None::<&str>)?;
-            let toggle_lock = MenuItem::with_id(
-                app,
-                "toggle_lock",
-                "锁定 / 解锁桌面歌词 (Ctrl+Shift+L)",
-                true,
-                None::<&str>,
-            )?;
-            let open_dir =
-                MenuItem::with_id(app, "open_dir", "打开本地歌词目录", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出 LrcStudio", true, None::<&str>)?;
+                MenuItem::with_id(app, "toggle_overlay", lbl_overlay, true, None::<&str>)?;
+            let toggle_lock =
+                MenuItem::with_id(app, "toggle_lock", lbl_lock, true, None::<&str>)?;
+            let open_dir = MenuItem::with_id(app, "open_dir", lbl_dir, true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", lbl_quit, true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
                 &[&show_main, &toggle_overlay, &toggle_lock, &open_dir, &quit],
             )?;
 
             let mut tray_builder = TrayIconBuilder::with_id("lrc-studio-tray")
-                .tooltip("LrcStudio — 桌面逐字歌词与注音工具")
+                .tooltip(lbl_tip)
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show_main" => {

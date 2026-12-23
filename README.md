@@ -1,7 +1,14 @@
 # LrcStudio
 
 <p align="center">
-  <strong>轻量级 Windows 桌面逐字歌词、日语汉字注音与本地 AI 歌词工作台</strong>
+  <strong>Lightweight Windows Desktop Verbatim Lyrics, Japanese Furigana & Local AI Lyrics Studio</strong>
+</p>
+
+<p align="center">
+  <strong>English</strong> ·
+  <a href="README.zh-Hans.md">简体中文</a> ·
+  <a href="README.zh-Hant.md">繁體中文</a> ·
+  <a href="README.ja.md">日本語</a>
 </p>
 
 <p align="center">
@@ -9,148 +16,127 @@
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d4?style=flat-square" alt="Windows" />
   <img src="https://img.shields.io/badge/Backend-Rust%20%2B%20Tauri%20v2-orange?style=flat-square" alt="Rust + Tauri v2" />
   <img src="https://img.shields.io/badge/Frontend-React%20%2B%20TypeScript-61dafb?style=flat-square" alt="React + TypeScript" />
+  <img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="MIT License" />
 </p>
 
 > [!IMPORTANT]
-> **AI 项目声明（AI-Authored Project）**
-> 本项目是一个 **由 AI 设计并编写代码的项目**，而非人工逐行编写。项目需求提出、实际运行测试与功能验收由人类维护者完成，但绝大部分架构代码、Rust 后端逻辑、前端界面与测试用例均由 AI 生成与迭代。使用或二次开发前建议自行审阅关键代码，欢迎提交 Issue 或 PR 共同改进。
+> **AI-Authored Project Notice**
+> This project was **designed and written by AI** rather than hand-coded by a human developer. Requirements, real-world testing, and acceptance were guided by a human maintainer, while the architecture, Rust backend, React frontend, and tests were generated and iterated by AI. Please review critical code before deploying or extending it; issues and pull requests are welcome.
 
 ---
 
-## 简介
+## Overview
 
-**LrcStudio** 是一款面向 Windows 平台的开源桌面歌词与本地歌词管理工具，基于 **Rust + Tauri v2 + React** 构建。它通过 Windows 原生 **SMTC（系统媒体传输控件）** 捕获 **QQ 音乐、网易云音乐、Apple Music** 等主流播放器的实时曲目与进度，优先获取**逐字时间轴歌词**并保存为结构清晰的本地文件，同时内置离线日语汉字注音（Furigana）与罗马音生成引擎，方便个人听歌展示，也方便随时将本地歌词交给 AI 进行翻译或精修。
+**LrcStudio** is an open-source Windows desktop lyrics and local lyric management studio built with **Rust + Tauri v2 + React**. It connects natively to **Windows SMTC (System Media Transport Controls)** to track playback from **NetEase Cloud Music, QQ Music, Apple Music**, and other Windows players, fetches synced/verbatim lyrics with translations into clean AI-friendly local text files, and ships with an offline **Japanese Kanji Furigana & Hepburn Romaji** engine.
 
 ---
 
-## 核心特性
+## Key Features
 
-### 1. 多播放器支持与高精度进度插值
-- **广泛兼容主流播放器**：原生通过 Windows WinRT SMTC (`windows` crate) 实时读取曲目、专辑、封面与播放进度，内置 **自动识别** 模式（优先捕获音乐播放器，避免被浏览器视频抢占），也支持手动锁定 **QQ 音乐**、**网易云音乐** 或 **Apple Music**。
-- **Apple Music 跨区歌名智能反查**：针对非原曲地区（如美区 / 国区）Apple Music 将日文或外语歌名显示为英文翻译或罗马音音译的情况（如 `Show` → `唱`、`Spinning Globe` → `地球儀`、`Gurenge` → `紅蓮華`），自动结合时长通过跨区目录反查原名并匹配高准确度逐字歌词。
-- **60fps 平滑扫光**：采用「SMTC 进度硬校准 + 本地单调时钟插值」，弥补部分播放器 SMTC 进度更新较慢的问题；支持全局及单曲毫秒级时间轴微调。
+### 1. Multi-Player SMTC Capture & 60fps Clock Interpolation
+- **Broad Windows Player Support**: Reads track title, artist, album, cover art, playback status, and timeline via native WinRT SMTC (`windows` crate). Auto-detect mode prioritizes dedicated music players (**NetEase Cloud Music, QQ Music, Apple Music**, Spotify, Foobar2000, etc.) so browser video tabs won't hijack your lyrics, or you can lock to a specific player in Settings.
+- **Apple Music Cross-Region Title Resolution**: When Apple Music outside a track's original region displays translated English or romanized titles (e.g., `Show` → `唱`, `Spinning Globe` → `地球儀`, `Gurenge` → `紅蓮華`), LrcStudio automatically resolves the canonical original title & artist via duration-verified cross-region lookup before matching lyrics.
+- **Smooth 60fps Karaoke Sweep**: Combines SMTC timeline anchoring with local monotonic clock interpolation, plus global and per-song millisecond timing offsets.
 
-### 2. 多源歌词匹配（有逐字必逐字，严格防错词）
-- **本地歌词库永远优先**：已保存的本地歌词优先加载，绝不静默覆盖用户或 AI 修改过的内容。
-- **多源瀑布流**：
-  - 内置纯 Rust **QQ 音乐 QRC** 解密器，优先获取逐字歌词、官方翻译与音译；
-  - 支持 **网易云音乐**（YRC 逐字 / LRC），同时兼容别名与译名评分；
-  - 手动搜词支持 **LRCLIB** 兜底，并支持直接粘贴或导入 `.lrc` / Enhanced LRC / `.qrc` 文件。
-- **防错词与无时间轴过滤**：按「歌手优先 → 时长校验 → 专辑加权」多维打分，自动剔除 `Various Artists` / `群星` 等合辑占位词，自动拦截无时间轴伪 LRC 与纯音乐占位文本；无高置信度匹配时保持静默，不误播旧歌歌词。
+### 2. Verbatim-First & Translation-Aware Multi-Source Fetching
+- **Local Library Always Wins**: Previously saved local lyrics are loaded first—your manual or AI edits are never silently overwritten.
+- **Configurable Source Priority**:
+  - Defaults to **NetEase Cloud Music** (`YRC` verbatim / `LRC` + community translations), switchable to **QQ Music** (pure-Rust `QRC` verbatim decryptor) in Settings;
+  - Prefers versions with translations and supports timestamp-aligned cross-source translation enrichment;
+  - Manual search also includes **LRCLIB** fallback, plus direct paste/file import for `.lrc`, Enhanced LRC, and plain `.qrc`.
+- **Anti-Mismatch Scoring**: Ranks candidates by artist priority → duration proximity → album verification, ignores compilation placeholders (`Various Artists`, `群星`, etc.), and filters out unsynced/instrumental placeholders.
 
-### 3. AI 友好的本地多文件保存规范
-每首歌保存在 `data/lyrics/<歌手 - 歌名>/` 独立文件夹下，所有文件均为纯文本格式，支持 **`notify` 文件热监听**（外部编辑器或 AI 修改保存后瞬间生效）：
+### 3. AI-Friendly Local Multi-File Storage & Hot Reload
+Every track is stored as plain text under `data/lyrics/<Artist - Title>/` with real-time **`notify` file watching** (save in any external editor or let an AI edit the file and see changes immediately):
 
 ```text
 data/lyrics/
-├── custom_readings.toml         # 全局自定义日语汉字读音词典
+├── custom_readings.toml         # Global custom Kanji furigana overrides
 └── YOASOBI - 夜に駆ける/
-    ├── lyric.lrc                # 主歌词（Enhanced LRC 逐字时间轴 / 标准 LRC）
-    ├── trans.lrc                # 纯净逐行翻译（支持一键导出带原文对照的 AI 翻译模板）
-    ├── ruby.lrc                 # 日语汉字注音（人类与 AI 一眼可读的 {漢字|かんじ} 格式）
-    ├── roma.lrc                 # 音译 / 罗马音（可基于修改后的 ruby.lrc 一键联动刷新）
-    └── meta.json                # 曲目信息、来源与单曲时间偏移
+    ├── lyric.lrc                # Primary lyrics (Enhanced LRC verbatim or standard LRC)
+    ├── trans.lrc                # Clean line-level translation (one-click AI template & clipboard copy)
+    ├── ruby.lrc                 # Japanese furigana in human/AI-readable {漢字|かんじ} syntax
+    ├── roma.lrc                 # Romaji / transliteration (auto-syncs with ruby.lrc)
+    └── meta.json                # Track metadata, source info, and per-song offset
 ```
 
-### 4. 防标错字符的离线日语汉字注音引擎
-- 内置离线 `lindera`（IPADIC）形态学分词 + `jmdict-furigana` 汉字粒度映射 + 送假名剥离算法，不把送假名包进汉字注音，不误伤纯中文歌曲。
-- **Unicode 逐字严格校验**：加载 `ruby.lrc` 时自动将 `{汉字|读音}` 还原为纯文本并与 `lyric.lrc` 逐字符比对；若人工或 AI 误删改了原文字符导致错位，绝不按偏移量错标，而是拦截告警并支持单行一键修复。
-- **可视化点改 + 全局词典**：在主界面点击任意汉字词即可修改读音，并可同步写入 `custom_readings.toml`（适配 J-Pop / ACG 常见的特殊读法，如 `{宇宙|そら}`、`{運命|さだめ}`）。
+### 4. Zero-Misalignment Offline Japanese Furigana Engine
+- Uses embedded offline `lindera` (IPADIC) morphological analysis + `jmdict-furigana` per-Kanji alignment + okurigana stripping so kana endings are never wrapped inside ruby tags and Chinese songs are not falsely annotated.
+- **Strict Unicode Alignment Check**: Loading `ruby.lrc` strips ruby tags back to plain text and compares character-by-character against `lyric.lrc`. Any text mismatch is blocked with a clear warning and one-click per-line repair rather than shifting furigana onto the wrong characters.
+- **Click-to-Edit & Global Dictionary**: Click any Kanji word in the main studio to adjust its reading and optionally save it to `custom_readings.toml` (great for J-Pop / ACG artistic readings like `{宇宙|そら}` or `{運命|さだめ}`).
 
-### 5. 高度可定制的透明置顶桌面歌词
-- 无边框全透明、始终置顶、不占任务栏，支持鼠标穿透与逐字卡拉 OK 扫光高亮。
-- 支持**固定在屏幕中下方（任务栏上方）**、屏幕中上方或自由拖动记忆位置。
-- 原文、汉字注音、翻译、音译与预览行均可**独立自定义 Windows 系统字体与字号**（支持自定义中文字体及带点号/特殊符号字体名），主界面支持 `85%–180%` 原生缩放与自定义字体。
+### 5. Customizable Desktop Overlay & Full Multilingual UI
+- **Frameless Click-Through Overlay**: Transparent, always-on-top, hidden from taskbar, with karaoke word sweep, bottom-center docking above the taskbar, top-center docking, or free dragging with remembered geometry.
+- **Per-Layer Typography & UI Scaling**: Independent Windows system fonts and sizes for main lyrics, furigana, romaji, translation, and next-line preview; main window supports `85%–180%` zoom, custom UI font, and **Minimize to System Tray / Exit on Close** behavior.
+- **4-Language UI with Auto-Detection**: Automatically matches your Windows locale and switches anytime between **English**, **简体中文**, **繁體中文**, and **日本語**.
 
 ---
 
-## 播放器设置（开启 Windows SMTC）
+## Player Setup (Enable Windows SMTC)
 
-LrcStudio 依赖 Windows 系统媒体传输控件（SMTC）获取播放信息，首次使用请确认播放器已开启对应选项：
-
-| 播放器 | 开启方式 |
+| Player | How to Enable SMTC |
 | :--- | :--- |
-| **QQ 音乐** | 设置 → 常规设置 → 勾选「开启系统媒体传输控件 (SMTC)」或「允许 Windows 系统控制媒体播放」，重启生效 |
-| **网易云音乐** | 设置 → 常规 / 播放设置 → 开启「系统媒体控制 (SMTC)」 |
-| **Apple Music (Windows)** | 默认原生支持 Windows SMTC，无需额外设置（非原曲地区英文/音译歌名会自动反查原名） |
-| **其他播放器** | Spotify、Foobar2000（配合 SMTC 插件）、MusicBee、YesPlayMusic 等均可在「自动识别」模式下直接捕获 |
+| **NetEase Cloud Music** | Settings → General / Playback → Enable **System Media Controls (SMTC)** |
+| **QQ Music** | Settings → General → Enable **System Media Transport Controls (SMTC)** and restart |
+| **Apple Music (Windows)** | Native Windows SMTC supported out of the box (cross-region titles auto-resolve) |
+| **Other Players** | Spotify, Foobar2000 (with SMTC component), MusicBee, YesPlayMusic, etc. work automatically in **Auto** mode |
 
 ---
 
-## 常用快捷键
+## Shortcuts
 
-| 快捷键 | 作用域 | 功能 |
+| Shortcut | Scope | Action |
 | :--- | :--- | :--- |
-| `Ctrl + Shift + L` | 全局 | 锁定 / 解锁桌面歌词鼠标穿透 |
-| `Ctrl + 滚轮` / `Ctrl + ±` | 主窗口 | 缩放主界面（`85%–180%`） |
-| `Ctrl + 0` | 主窗口 | 重置主界面缩放为 `100%` |
-| 系统托盘右键菜单 | 全局 | 显示主窗口、显隐桌面歌词、切换穿透锁定、打开歌词目录、退出 |
+| `Ctrl + Shift + L` | Global | Toggle desktop overlay click-through lock |
+| `Ctrl + Wheel` / `Ctrl + ±` | Main Window | Zoom main UI (`85%–180%`) |
+| `Ctrl + 0` | Main Window | Reset main UI zoom to `100%` |
+| System Tray Menu | Global | Show main window, toggle overlay, toggle lock, open lyrics folder, quit |
 
 ---
 
-## 从源码构建与使用
+## Download & Portable Usage
 
-### 环境要求
-- **操作系统**：Windows 10 / 11（64 位，系统自带 WebView2 运行时）
-- **Node.js**：v18+
-- **Rust**：Stable 工具链（1.80+）
-- **C/C++ 链接工具**：
-  - 推荐：安装 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)（勾选「使用 C++ 的桌面开发」）配合默认 `x86_64-pc-windows-msvc` 工具链；
-  - 或使用 `x86_64-pc-windows-gnu` 工具链配合本地 C 编译器 / Zig。
+1. Download **`LrcStudio-windows-x64-portable.zip`** from the [GitHub Releases](https://github.com/gsknasia/lrc-studio/releases) page (built with MSVC, statically linked, no external DLLs required).
+2. Extract to any folder (e.g., `D:\Apps\LrcStudio\`) and double-click **`lrc-studio.exe`** (Windows 10/11 includes WebView2 out of the box).
+3. All lyrics, settings, and custom readings are saved portably in the `data\` folder next to `lrc-studio.exe`.
 
-### 1. 安装前端依赖
+---
+
+## Building from Source
+
+### Prerequisites
+- **OS**: Windows 10 / 11 (64-bit)
+- **Node.js**: v18+
+- **Rust**: Stable toolchain (1.80+)
+- **C/C++ Build Tools**: Visual Studio Build Tools ("Desktop development with C++") for `x86_64-pc-windows-msvc` (recommended), or `x86_64-pc-windows-gnu` with a C compiler / Zig.
 
 ```powershell
+# Install frontend dependencies
 npm install
-```
 
-### 2. 开发模式运行
-
-```powershell
-# 方式一：使用脚本启动（Windows PowerShell）
+# Run in development mode
 .\scripts\dev.ps1
 
-# 方式二：直接通过 Tauri CLI 启动
-npm run tauri dev
-```
-
-### 3. 构建独立 Release 可执行文件
-
-```powershell
-# 一键编译前端静态资源与 Rust Release 二进制
+# Build standalone Release binary (embeds frontend dist/)
 .\scripts\build.ps1
 ```
 
-构建完成后会生成独立单文件可执行程序：
-
-```text
-src-tauri\target\release\lrc-studio.exe
-```
-
-### 4. 编译后如何直接运行（便携模式）
-1. 将 `src-tauri\target\release\lrc-studio.exe` 复制到任意你喜欢的目录（例如 `D:\Apps\LrcStudio\`）。
-   - **重要提示（`windows-gnu` 工具链构建）**：如果同目录下存在 `src-tauri\target\release\WebView2Loader.dll`，**必须将其与 `lrc-studio.exe` 一起复制到同一文件夹**，否则启动会提示缺少 `WebView2Loader.dll`。（使用 `windows-msvc` 或 GitHub Actions 构建的版本已静态链接，无需单独拷贝该 DLL。）
-2. 如之前在开发模式下已积累了本地歌词与偏好设置，可将项目根目录下的 `data\` 文件夹一并复制到 `lrc-studio.exe` 同级目录（Release 版本会自动读写 `<exe所在目录>\data\`）。
-3. **双击 `lrc-studio.exe` 即可直接运行**，无需启动终端、Node.js 或 Rust 环境。
-4. 确认可执行文件工作正常后，可安全删除源码目录中的 `src-tauri\target\` 以释放开发编译缓存占用的磁盘空间。
+Output binary: `src-tauri\target\release\lrc-studio.exe`
+*(Note: if building with `x86_64-pc-windows-gnu`, copy `src-tauri\target\release\WebView2Loader.dll` alongside `lrc-studio.exe`. MSVC builds and GitHub Releases link it statically.)*
 
 ---
 
-## 技术栈
+## Tech Stack
 
-- **桌面框架**：[Tauri v2](https://v2.tauri.app/)（系统托盘、全局快捷键、透明穿透多窗口）
-- **后端核心**：Rust · `tokio` · `reqwest` · `windows` (WinRT SMTC) · `notify` · `flate2`
-- **日语注音**：`lindera`（内嵌 IPADIC 词典）· `jmdict-furigana`
-- **前端界面**：React 19 · TypeScript · Vite · `lucide-react`
+- **Desktop Shell**: [Tauri v2](https://v2.tauri.app/)
+- **Backend**: Rust · `tokio` · `reqwest` · `windows` (WinRT SMTC) · `notify` · `flate2`
+- **Japanese NLP**: `lindera` (embedded IPADIC) · `jmdict-furigana`
+- **Frontend**: React 19 · TypeScript · Vite · `lucide-react`
 
 ---
 
-## 开源协议
+## License & Disclaimer
 
-本项目采用 [MIT License](LICENSE) 开源。
-
-## 免责声明
-
-- 本项目仅供个人学习、桌面歌词展示与本地歌词整理研究使用。
-- 歌词、翻译与专辑封面等第三方数据版权均归原版权方及对应音乐平台所有，请勿将本项目用于任何商业用途或大规模抓取行为。
-- 再次提醒：本项目主要由 **AI 生成**，代码与功能按“现状（AS-IS）”提供，不作任何形式的担保。
+- Licensed under the [MIT License](LICENSE).
+- Intended strictly for personal study, desktop lyrics display, and local lyric organization. All third-party lyrics, translations, and cover art remain the property of their respective copyright holders.
+- Reminder: This project is primarily **AI-generated** and provided "AS-IS" without warranty of any kind.

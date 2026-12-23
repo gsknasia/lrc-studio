@@ -190,6 +190,58 @@ pub fn get_player_snapshot(state: State<'_, AppState>) -> PlayerSnapshot {
     state.player.snapshot()
 }
 
+pub fn detect_system_locale() -> &'static str {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        let primary = lang_id & 0x03FF;
+        if primary == 0x11 {
+            return "ja";
+        }
+        if primary == 0x04 {
+            // 0x0404 TW, 0x0C04 HK, 0x1404 MO -> Traditional Chinese
+            return match lang_id {
+                0x0404 | 0x0C04 | 0x1404 => "zh-Hant",
+                _ => "zh-Hans",
+            };
+        }
+        return "en";
+    }
+    #[cfg(not(windows))]
+    {
+        "en"
+    }
+}
+
+pub fn resolve_effective_locale(lang: &str) -> &'static str {
+    match lang {
+        "zh-Hans" => "zh-Hans",
+        "zh-Hant" => "zh-Hant",
+        "ja" => "ja",
+        "en" => "en",
+        _ => detect_system_locale(),
+    }
+}
+
+pub fn localized_main_title(lang: &str) -> &'static str {
+    match resolve_effective_locale(lang) {
+        "zh-Hans" => "LrcStudio — 桌面逐字歌词与日语注音工具",
+        "zh-Hant" => "LrcStudio — 桌面逐字歌詞與日語注音工具",
+        "ja" => "LrcStudio — デスクトップ逐字歌詞＆振り仮名スタジオ",
+        _ => "LrcStudio — Desktop Verbatim Lyrics & Furigana Studio",
+    }
+}
+
+pub fn apply_main_window_title(app: &AppHandle, settings: &AppSettings) {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.set_title(localized_main_title(&settings.language));
+    }
+}
+
 #[tauri::command]
 pub fn update_settings(
     app: AppHandle,
@@ -218,6 +270,7 @@ pub fn update_settings(
         .player
         .set_preferred_filter(new_settings.preferred_player.clone());
     apply_main_window_zoom(&app, &new_settings);
+    apply_main_window_title(&app, &new_settings);
     apply_overlay_window_state(&app, &new_settings);
     *state.settings.lock().unwrap() = new_settings.clone();
     let _ = app.emit("settings-updated", &new_settings);
