@@ -10,6 +10,7 @@ import {
   Languages,
   Lock,
   Music2,
+  Play,
   RefreshCw,
   Search,
   Settings,
@@ -29,6 +30,7 @@ import type {
   AppSettings,
   InitialStatePayload,
   LoadedSong,
+  LyricPreviewPayload,
   PlayerSnapshot,
   PlayerTickPayload,
   RubySpan,
@@ -302,17 +304,31 @@ export default function App() {
   const [tab, setTab] = useState<TabId>("lyrics");
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [player, setPlayer] = useState<PlayerSnapshot | null>(null);
-  const [song, setSong] = useState<LoadedSong | null>(null);
+  const [playingSong, setPlayingSong] = useState<LoadedSong | null>(null);
+  const [editingSong, setEditingSong] = useState<LoadedSong | null>(null);
   const [localSongs, setLocalSongs] = useState<SongMeta[]>([]);
   const [fetchStatus, setFetchStatus] = useState("idle");
   const [displayPosMs, setDisplayPosMs] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
+
+  // Active song shown & edited in Main Window (follows playingSong unless detached via sidebar click)
+  const song = editingSong ?? playingSong;
+  const isDetachedEditing = Boolean(
+    editingSong && (!playingSong || editingSong.folder_path !== playingSong.folder_path),
+  );
+  const editingSongRef = useRef<LoadedSong | null>(null);
+  useEffect(() => {
+    editingSongRef.current = editingSong;
+  }, [editingSong]);
 
   // Search tab state
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [candidates, setCandidates] = useState<SearchCandidate[]>([]);
   const [applyingId, setApplyingId] = useState<string | null>(null);
+  const [expandedPreviewKey, setExpandedPreviewKey] = useState<string | null>(null);
+  const [previewLoadingKey, setPreviewLoadingKey] = useState<string | null>(null);
+  const [previewCache, setPreviewCache] = useState<Record<string, LyricPreviewPayload>>({});
 
   // Import & Raw file editor state
   const [rawKind, setRawKind] = useState<RawFileKind>("trans");
@@ -326,7 +342,7 @@ export default function App() {
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [coverFailed, setCoverFailed] = useState(false);
 
-  const coverSrc = player?.thumbnail_data_url || song?.meta.cover_url || "";
+  const coverSrc = player?.thumbnail_data_url || playingSong?.meta.cover_url || "";
   useEffect(() => {
     setCoverFailed(false);
   }, [coverSrc]);
@@ -345,7 +361,7 @@ export default function App() {
       .then((init) => {
         setSettings(init.settings);
         setPlayer(init.player);
-        setSong(init.current_song);
+        setPlayingSong(init.current_song);
         setLocalSongs(init.local_songs);
         setFetchStatus(init.fetch_status);
         const effOff =
@@ -390,7 +406,27 @@ export default function App() {
     });
 
     const uSong = listen<LoadedSong | null>("song-loaded", (ev) => {
-      setSong(ev.payload);
+      setPlayingSong(ev.payload);
+      // If user was explicitly editing this same song, sync its copy too
+      if (
+        ev.payload &&
+        editingSongRef.current &&
+        editingSongRef.current.folder_path === ev.payload.folder_path
+      ) {
+        setEditingSong(ev.payload);
+      }
+    });
+
+    const uLocalFileChanged = listen<string>("local-song-file-changed", (ev) => {
+      const changedFolder = ev.payload;
+      const curEdit = editingSongRef.current;
+      if (curEdit && curEdit.folder_path === changedFolder) {
+        invoke<LoadedSong>("inspect_local_song", {
+          folderName: curEdit.meta.folder_name,
+        })
+          .then((reloaded) => setEditingSong(reloaded))
+          .catch(() => {});
+      }
     });
 
     const uStatus = listen<string>("song-status", (ev) => {
@@ -409,6 +445,7 @@ export default function App() {
       uTick.then((f) => f());
       uMeta.then((f) => f());
       uSong.then((f) => f());
+      uLocalFileChanged.then((f) => f());
       uStatus.then((f) => f());
       uSettings.then((f) => f());
       uLib.then((f) => f());
@@ -445,25 +482,31 @@ export default function App() {
   // Load raw file content when switching to Files tab or changing kind/song
   useEffect(() => {
     if (tab !== "files" || !song) return;
-    invoke<string>("read_raw_companion_file", { fileKind: rawKind })
+    invoke<string>("read_raw_companion_file", {
+      fileKind: rawKind,
+      folderPath: song.folder_path,
+    })
       .then((text) => setRawContent(text))
       .catch(() => setRawContent(""));
-  }, [tab, rawKind, song?.meta.folder_name, song?.meta.updated_at]);
+  }, [tab, rawKind, song?.folder_path, song?.meta.updated_at]);
 
   const activeIdx = useMemo(
-    () => findActiveLineIndex(song?.lines ?? [], displayPosMs),
-    [song, displayPosMs],
+    () =>
+      isDetachedEditing
+        ? -1
+        : findActiveLineIndex(song?.lines ?? [], displayPosMs),
+    [song, displayPosMs, isDetachedEditing],
   );
 
-  // Gently keep active line visible in lyrics view
+  // Gently keep active line visible in lyrics view (only when synced to playing track)
   useEffect(() => {
-    if (tab === "lyrics" && activeRowRef.current) {
+    if (tab === "lyrics" && !isDetachedEditing && activeRowRef.current) {
       activeRowRef.current.scrollIntoView({
         behavior: "smooth",
         block: "center",
       });
     }
-  }, [activeIdx, tab]);
+  }, [activeIdx, tab, isDetachedEditing]);
 
   const saveSettings = async (next: AppSettings) => {
     setSettings(next);
@@ -524,6 +567,8 @@ export default function App() {
   const handleSearch = async () => {
     if (!searchQuery.trim()) return;
     setSearching(true);
+    setExpandedPreviewKey(null);
+    setPreviewCache({});
     try {
       const res = await invoke<SearchCandidate[]>("search_lyrics_online", {
         query: searchQuery.trim(),
@@ -537,6 +582,28 @@ export default function App() {
     }
   };
 
+  const handleTogglePreview = async (cand: SearchCandidate) => {
+    const key = `${cand.source}:${cand.source_id}`;
+    if (expandedPreviewKey === key) {
+      setExpandedPreviewKey(null);
+      return;
+    }
+    setExpandedPreviewKey(key);
+    if (previewCache[key]) return;
+    setPreviewLoadingKey(key);
+    try {
+      const payload = await invoke<LyricPreviewPayload>("preview_search_candidate", {
+        candidate: cand,
+      });
+      setPreviewCache((prev) => ({ ...prev, [key]: payload }));
+    } catch (e) {
+      showToast(fmt(t.toastPreviewFailed, { err: String(e) }));
+      setExpandedPreviewKey(null);
+    } finally {
+      setPreviewLoadingKey((prev) => (prev === key ? null : prev));
+    }
+  };
+
   const handleApplyCandidate = async (cand: SearchCandidate) => {
     setApplyingId(`${cand.source}:${cand.source_id}`);
     try {
@@ -544,6 +611,7 @@ export default function App() {
         candidate: cand,
         bindToCurrentTrack: Boolean(player?.connected && player?.title),
       });
+      setEditingSong(null);
       showToast(fmt(t.toastSwitchedSource, { source: cand.source }));
       setTab("lyrics");
     } catch (e) {
@@ -567,6 +635,7 @@ export default function App() {
         artist,
       });
       setImportText("");
+      setEditingSong(null);
       showToast(t.toastImported);
       setTab("lyrics");
     } catch (e) {
@@ -589,12 +658,21 @@ export default function App() {
     reader.readAsText(file, "utf-8");
   };
 
+  const syncAfterEdit = (reloaded: LoadedSong) => {
+    if (editingSong) {
+      setEditingSong(reloaded);
+    }
+  };
+
   const handleSaveRawFile = async () => {
+    if (!song) return;
     try {
-      await invoke("save_raw_companion_file", {
+      const reloaded = await invoke<LoadedSong>("save_raw_companion_file", {
         fileKind: rawKind,
         content: rawContent,
+        folderPath: song.folder_path,
       });
+      syncAfterEdit(reloaded);
       showToast(fmt(t.toastSavedRaw, { kind: rawKind }));
     } catch (e) {
       showToast(fmt(t.toastSaveFailed, { err: String(e) }));
@@ -602,8 +680,13 @@ export default function App() {
   };
 
   const handleRegenerateRuby = async (forceJapanese: boolean) => {
+    if (!song) return;
     try {
-      await invoke("regenerate_ruby", { forceJapanese });
+      const reloaded = await invoke<LoadedSong>("regenerate_ruby", {
+        forceJapanese,
+        folderPath: song.folder_path,
+      });
+      syncAfterEdit(reloaded);
       showToast(t.toastRegeneratedRuby);
     } catch (e) {
       showToast(fmt(t.toastRegenerateRubyFailed, { err: String(e) }));
@@ -611,8 +694,12 @@ export default function App() {
   };
 
   const handleRegenerateRomaji = async () => {
+    if (!song) return;
     try {
-      await invoke("regenerate_romaji");
+      const reloaded = await invoke<LoadedSong>("regenerate_romaji", {
+        folderPath: song.folder_path,
+      });
+      syncAfterEdit(reloaded);
       showToast(t.toastRegeneratedRomaji);
     } catch (e) {
       showToast(fmt(t.toastRegenerateRomajiFailed, { err: String(e) }));
@@ -620,8 +707,13 @@ export default function App() {
   };
 
   const handleFixMismatchLine = async (lineIndex: number) => {
+    if (!song) return;
     try {
-      await invoke("regenerate_single_line_ruby", { lineIndex });
+      const reloaded = await invoke<LoadedSong>("regenerate_single_line_ruby", {
+        lineIndex,
+        folderPath: song.folder_path,
+      });
+      syncAfterEdit(reloaded);
       showToast(fmt(t.toastFixedLineRuby, { line: lineIndex + 1 }));
     } catch (e) {
       showToast(fmt(t.toastFixFailed, { err: String(e) }));
@@ -629,15 +721,17 @@ export default function App() {
   };
 
   const handleSaveRubyModal = async () => {
-    if (!editingRuby) return;
+    if (!editingRuby || !song) return;
     try {
-      await invoke("update_ruby_span", {
+      const reloaded = await invoke<LoadedSong>("update_ruby_span", {
         lineIndex: editingRuby.lineIndex,
         charStart: editingRuby.ruby.char_start,
         charEnd: editingRuby.ruby.char_end,
         newReading: editingRuby.newReading.trim(),
         saveToGlobalDict: editingRuby.saveGlobal,
+        folderPath: song.folder_path,
       });
+      syncAfterEdit(reloaded);
       setEditingRuby(null);
       showToast(t.toastUpdatedRuby);
     } catch (e) {
@@ -646,10 +740,14 @@ export default function App() {
   };
 
   const handleExportTransTemplate = async () => {
+    if (!song) return;
     try {
-      const res = await invoke<{ path: string; content: string }>(
-        "export_translation_template",
-      );
+      const res = await invoke<{
+        path: string;
+        content: string;
+        song?: LoadedSong | null;
+      }>("export_translation_template", { folderPath: song.folder_path });
+      if (res.song) syncAfterEdit(res.song);
       setTab("files");
       setRawKind("trans");
       setRawContent(res.content);
@@ -684,9 +782,12 @@ export default function App() {
   };
 
   const handleOffsetChange = async (delta: number) => {
-    if (!song) return;
+    if (!playingSong) return;
     try {
-      await invoke("set_song_offset", { offsetMs: song.meta.offset_ms + delta });
+      await invoke("set_song_offset", {
+        offsetMs: playingSong.meta.offset_ms + delta,
+        folderPath: playingSong.folder_path,
+      });
     } catch (e) {
       showToast(fmt(t.toastOffsetFailed, { err: String(e) }));
     }
@@ -743,15 +844,15 @@ export default function App() {
                       : t.statusPaused
                     : t.statusNoSmtc}
                 </span>
-                {song && (
+                {playingSong && (
                   <span
                     className={`badge ${
-                      song.meta.lyric_type === "verbatim" ? "ok" : "info"
+                      playingSong.meta.lyric_type === "verbatim" ? "ok" : "info"
                     }`}
                   >
-                    {song.meta.lyric_type === "verbatim"
+                    {playingSong.meta.lyric_type === "verbatim"
                       ? t.lyricTypeVerbatim
-                      : song.meta.lyric_type === "line"
+                      : playingSong.meta.lyric_type === "line"
                         ? t.lyricTypeLine
                         : t.lyricTypePlain}
                   </span>
@@ -777,14 +878,14 @@ export default function App() {
             </div>
           </div>
 
-          {song && (
+          {playingSong && (
             <div className="offset-row">
               <span>
                 {fmt(t.offsetLabel, {
                   offset:
-                    song.meta.offset_ms >= 0
-                      ? `+${song.meta.offset_ms}`
-                      : song.meta.offset_ms,
+                    playingSong.meta.offset_ms >= 0
+                      ? `+${playingSong.meta.offset_ms}`
+                      : playingSong.meta.offset_ms,
                 })}
               </span>
               <div style={{ display: "flex", gap: 4 }}>
@@ -860,31 +961,86 @@ export default function App() {
                 {t.libraryEmpty}
               </div>
             ) : (
-              localSongs.map((item) => (
-                <button
-                  key={item.folder_name}
-                  className={`lib-item ${
-                    song?.meta.folder_name === item.folder_name ? "active" : ""
-                  }`}
-                  onClick={() =>
-                    invoke("load_local_song", { folderName: item.folder_name })
-                      .then(() => setTab("lyrics"))
-                      .catch((e) =>
-                        showToast(fmt(t.toastLoadSongFailed, { err: String(e) })),
-                      )
-                  }
-                >
-                  <div className="lib-item-title">{item.title}</div>
-                  <div className="lib-item-sub">
-                    <span>{item.artist || t.unknownArtist}</span>
-                    <span>
-                      {item.lyric_type === "verbatim"
-                        ? t.lyricTypeVerbatim
-                        : t.lyricTypeLine}
-                    </span>
+              localSongs.map((item) => {
+                const isEditingItem = song?.meta.folder_name === item.folder_name;
+                const isPlayingItem = playingSong?.meta.folder_name === item.folder_name;
+                return (
+                  <div
+                    key={item.folder_name}
+                    className={`lib-row ${isEditingItem ? "editing" : ""}`}
+                  >
+                    <button
+                      type="button"
+                      className="lib-item"
+                      title={t.libraryEditTitle}
+                      onClick={() =>
+                        invoke<LoadedSong>("inspect_local_song", {
+                          folderName: item.folder_name,
+                        })
+                          .then((loaded) => {
+                            setEditingSong(
+                              playingSong &&
+                                loaded.folder_path === playingSong.folder_path
+                                ? null
+                                : loaded,
+                            );
+                            if (tab === "search" || tab === "settings") {
+                              setTab("lyrics");
+                            }
+                          })
+                          .catch((e) =>
+                            showToast(
+                              fmt(t.toastLoadSongFailed, { err: String(e) }),
+                            ),
+                          )
+                      }
+                    >
+                      <div className="lib-item-title">{item.title}</div>
+                      <div className="lib-item-sub">
+                        <span>{item.artist || t.unknownArtist}</span>
+                        <span>
+                          {item.lyric_type === "verbatim"
+                            ? t.lyricTypeVerbatim
+                            : t.lyricTypeLine}
+                        </span>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      className={`lib-play-btn ${isPlayingItem ? "playing" : ""}`}
+                      title={
+                        isPlayingItem
+                          ? t.libraryPlayingTitle
+                          : t.libraryPlayTitle
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        invoke<LoadedSong>("load_local_song", {
+                          folderName: item.folder_name,
+                        })
+                          .then((loaded) => {
+                            setEditingSong(null);
+                            showToast(
+                              fmt(t.toastSwitchedOverlay, {
+                                title: loaded.meta.title,
+                              }),
+                            );
+                          })
+                          .catch((err) =>
+                            showToast(
+                              fmt(t.toastLoadSongFailed, { err: String(err) }),
+                            ),
+                          );
+                      }}
+                    >
+                      <Play
+                        size={12}
+                        fill={isPlayingItem ? "currentColor" : "none"}
+                      />
+                    </button>
                   </div>
-                </button>
-              ))
+                );
+              })
             )}
           </div>
         </div>
@@ -973,6 +1129,23 @@ export default function App() {
         </header>
 
         <div className="content-scroll">
+          {isDetachedEditing && (tab === "lyrics" || tab === "files") && (
+            <div className="detached-banner">
+              <span>
+                {fmt(t.detachedEditingHint, {
+                  title: playingSong?.meta.title || player?.title || "—",
+                })}
+              </span>
+              <button
+                type="button"
+                className="btn sm primary"
+                onClick={() => setEditingSong(null)}
+              >
+                {t.returnToPlayingBtn}
+              </button>
+            </div>
+          )}
+
           {/* TAB 1: Lyrics & Ruby Inspector */}
           {tab === "lyrics" && (
             <>
@@ -1158,63 +1331,165 @@ export default function App() {
               <div className="candidate-list">
                 {candidates.map((c) => {
                   const key = `${c.source}:${c.source_id}`;
+                  const isPreviewOpen = expandedPreviewKey === key;
+                  const isPreviewLoading = previewLoadingKey === key;
+                  const preview = previewCache[key];
+                  const issueText =
+                    preview?.quality_issue === "unsynced"
+                      ? t.previewIssueUnsynced
+                      : preview?.quality_issue === "credits_only"
+                        ? t.previewIssueCreditsOnly
+                        : preview?.quality_issue === "instrumental"
+                          ? t.previewIssueInstrumental
+                          : preview?.quality_issue === "empty"
+                            ? t.previewIssueEmpty
+                            : null;
+
                   return (
-                    <div key={key} className="candidate-item">
-                      <div>
-                        <div style={{ fontWeight: 700, fontSize: 13 }}>
-                          {c.title}{" "}
-                          <span
+                    <div key={key} className="candidate-card">
+                      <div className="candidate-item">
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 13 }}>
+                            {c.title}{" "}
+                            <span
+                              style={{
+                                color: "var(--muted)",
+                                fontWeight: 500,
+                                marginLeft: 6,
+                              }}
+                            >
+                              — {c.artist}
+                            </span>
+                          </div>
+                          <div
                             style={{
-                              color: "var(--muted)",
-                              fontWeight: 500,
-                              marginLeft: 6,
+                              display: "flex",
+                              gap: 6,
+                              marginTop: 5,
+                              alignItems: "center",
+                              flexWrap: "wrap",
                             }}
                           >
-                            — {c.artist}
-                          </span>
+                            <span
+                              className={`badge ${
+                                c.source === "qqmusic" ? "ok" : "info"
+                              }`}
+                            >
+                              {c.source === "qqmusic"
+                                ? t.sourceQQ
+                                : c.source === "netease"
+                                  ? t.sourceNetEase
+                                  : t.sourceLrclib}
+                            </span>
+                            {c.has_verbatim_hint && (
+                              <span className="badge ok">
+                                {t.verbatimCapableBadge}
+                              </span>
+                            )}
+                            {c.album && (
+                              <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                                {t.albumPrefix}
+                                {c.album}
+                              </span>
+                            )}
+                            {c.duration_ms > 0 && (
+                              <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                                {formatTimeClock(c.duration_ms)}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <div
-                          style={{
-                            display: "flex",
-                            gap: 6,
-                            marginTop: 5,
-                            alignItems: "center",
-                          }}
-                        >
-                          <span
-                            className={`badge ${
-                              c.source === "qqmusic" ? "ok" : "info"
-                            }`}
+                        <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className={`btn ${isPreviewOpen ? "primary" : ""}`}
+                            disabled={isPreviewLoading}
+                            onClick={() => handleTogglePreview(c)}
                           >
-                            {c.source === "qqmusic"
-                              ? t.sourceQQ
-                              : c.source === "netease"
-                                ? t.sourceNetEase
-                                : t.sourceLrclib}
-                          </span>
-                          {c.has_verbatim_hint && (
-                            <span className="badge ok">{t.verbatimCapableBadge}</span>
-                          )}
-                          {c.album && (
-                            <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                              {t.albumPrefix}
-                              {c.album}
-                            </span>
-                          )}
-                          {c.duration_ms > 0 && (
-                            <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                              {formatTimeClock(c.duration_ms)}
-                            </span>
-                          )}
+                            <Eye size={13} />{" "}
+                            {isPreviewLoading
+                              ? t.previewLoading
+                              : isPreviewOpen
+                                ? t.hidePreviewBtn
+                                : t.previewBtn}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn primary"
+                            disabled={applyingId === key}
+                            onClick={() => handleApplyCandidate(c)}
+                          >
+                            {applyingId === key ? t.fetchingBtn : t.applyAndSaveBtn}
+                          </button>
                         </div>
                       </div>
-                      <button
-                        className="btn primary"
-                        disabled={applyingId === key}
-                        onClick={() => handleApplyCandidate(c)}
-                      >
-                        {applyingId === key ? t.fetchingBtn : t.applyAndSaveBtn}
-                      </button>
+
+                      {isPreviewOpen && (
+                        <div className="preview-panel">
+                          {isPreviewLoading ? (
+                            <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                              {t.previewLoading}
+                            </div>
+                          ) : preview ? (
+                            <>
+                              <div className="preview-meta-bar">
+                                <span className="badge info">{preview.source}</span>
+                                <span
+                                  className={`badge ${
+                                    preview.lyric_type === "verbatim"
+                                      ? "ok"
+                                      : preview.lyric_type === "plain"
+                                        ? "warn"
+                                        : "info"
+                                  }`}
+                                >
+                                  {preview.lyric_type === "verbatim"
+                                    ? t.lyricTypeVerbatim
+                                    : preview.lyric_type === "line"
+                                      ? t.lyricTypeLine
+                                      : t.lyricTypePlain}
+                                </span>
+                                <span>
+                                  {fmt(t.previewLineCount, {
+                                    count: preview.line_count,
+                                  })}
+                                </span>
+                                {preview.has_translation && (
+                                  <span className="badge ok">{t.previewHasTrans}</span>
+                                )}
+                                {issueText && (
+                                  <span className="badge err">
+                                    <AlertTriangle size={11} /> {issueText}
+                                  </span>
+                                )}
+                              </div>
+                              {preview.lines.length === 0 ? (
+                                <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                                  {t.previewNoLines}
+                                </div>
+                              ) : (
+                                <div className="preview-lines">
+                                  {preview.lines.map((pl, idx) => (
+                                    <div key={idx} className="preview-line">
+                                      <span className="preview-ts">
+                                        {formatTimeClock(pl.start_ms)}
+                                      </span>
+                                      <div>
+                                        <div>{pl.text}</div>
+                                        {pl.translation && (
+                                          <div className="preview-trans">
+                                            {pl.translation}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          ) : null}
+                        </div>
+                      )}
                     </div>
                   );
                 })}

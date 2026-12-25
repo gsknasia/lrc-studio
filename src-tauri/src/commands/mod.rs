@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::annotator::{
     annotate_line, annotate_song_lines, generate_line_romaji, is_japanese_song,
 };
-use crate::model::lrc::parse_lrc;
+use crate::model::lrc::{classify_lyric_quality, parse_lrc, LyricQualityIssue};
 use crate::model::{
     AppSettings, LoadedSong, LyricType, PlayerSnapshot, RubySpan, RubyValidationStatus,
     SearchCandidate, SongMeta,
@@ -342,6 +342,60 @@ pub async fn search_lyrics_online(
     Ok(candidates)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LyricPreviewLine {
+    pub start_ms: u64,
+    pub text: String,
+    pub translation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LyricPreviewPayload {
+    pub source: String,
+    pub lyric_type: LyricType,
+    pub quality_issue: String,
+    pub has_translation: bool,
+    pub line_count: usize,
+    pub lines: Vec<LyricPreviewLine>,
+}
+
+#[tauri::command]
+pub async fn preview_search_candidate(
+    state: State<'_, AppState>,
+    candidate: SearchCandidate,
+) -> Result<LyricPreviewPayload, String> {
+    let fetched = sources::fetch_candidate(&state.http, &candidate).await?;
+    let issue = classify_lyric_quality(&fetched.lines, fetched.lyric_type.clone());
+    let has_translation = fetched
+        .lines
+        .iter()
+        .filter(|l| {
+            l.translation
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        })
+        .count()
+        >= 2;
+    let lines: Vec<LyricPreviewLine> = fetched
+        .lines
+        .iter()
+        .map(|l| LyricPreviewLine {
+            start_ms: l.start_ms,
+            text: l.text.clone(),
+            translation: l.translation.clone(),
+        })
+        .collect();
+    Ok(LyricPreviewPayload {
+        source: fetched.source,
+        lyric_type: fetched.lyric_type,
+        quality_issue: issue.as_str().to_string(),
+        has_translation,
+        line_count: lines.len(),
+        lines,
+    })
+}
+
 #[tauri::command]
 pub async fn apply_search_candidate(
     app: AppHandle,
@@ -350,6 +404,10 @@ pub async fn apply_search_candidate(
     bind_to_current_track: bool,
 ) -> Result<LoadedSong, String> {
     let mut fetched = sources::fetch_candidate(&state.http, &candidate).await?;
+    if classify_lyric_quality(&fetched.lines, fetched.lyric_type.clone()) == LyricQualityIssue::Empty
+    {
+        return Err("该歌词源仅包含无效元数据或为空，无法导入".to_string());
+    }
     let settings = state.settings.lock().unwrap().clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
     let snap = state.player.snapshot();
@@ -484,6 +542,61 @@ pub fn import_local_lrc(
     Ok(loaded)
 }
 
+fn load_target_song(
+    state: &AppState,
+    folder_path: Option<&str>,
+) -> Result<(LoadedSong, PathBuf), String> {
+    if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(fp);
+        let song = load_song_from_folder(&p)?;
+        return Ok((song, p));
+    }
+    let song = state
+        .current_song
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "当前未加载任何歌曲".to_string())?;
+    let p = PathBuf::from(&song.folder_path);
+    Ok((song, p))
+}
+
+fn reload_after_edit(
+    app: &AppHandle,
+    state: &AppState,
+    folder: &Path,
+) -> Result<LoadedSong, String> {
+    let reloaded = load_song_from_folder(folder)?;
+    let is_playing_song = state
+        .current_song
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| Path::new(&s.folder_path) == folder)
+        .unwrap_or(false);
+
+    if is_playing_song {
+        broadcast_library_and_song(app, state, Some(reloaded.clone()));
+    } else {
+        let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+        let lib = list_local_songs(&lyrics_dir);
+        let _ = app.emit("library-updated", &lib);
+    }
+    Ok(reloaded)
+}
+
+/// Inspect a saved song in the Main Window for viewing/editing WITHOUT changing
+/// what the Desktop Overlay is currently playing.
+#[tauri::command]
+pub fn inspect_local_song(
+    state: State<'_, AppState>,
+    folder_name: String,
+) -> Result<LoadedSong, String> {
+    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+    let folder = lyrics_dir.join(&folder_name);
+    load_song_from_folder(&folder)
+}
+
 #[tauri::command]
 pub fn load_local_song(
     app: AppHandle,
@@ -508,15 +621,11 @@ pub fn regenerate_ruby(
     app: AppHandle,
     state: State<'_, AppState>,
     force_japanese: bool,
+    folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
     let settings = state.settings.lock().unwrap().clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
-    let mut song = state
-        .current_song
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "当前未加载任何歌曲".to_string())?;
+    let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
 
     let custom_readings = load_custom_readings(&lyrics_dir);
     let sync_roma = settings.auto_generate_romaji
@@ -536,14 +645,11 @@ pub fn regenerate_ruby(
         sync_roma,
     )?;
 
-    let folder = PathBuf::from(&song.folder_path);
     save_ruby_file(&folder, &song.lines)?;
     if sync_roma {
         save_roma_file(&folder, &song.lines)?;
     }
-    let reloaded = load_song_from_folder(&folder)?;
-    broadcast_library_and_song(&app, &state, Some(reloaded.clone()));
-    Ok(reloaded)
+    reload_after_edit(&app, &state, &folder)
 }
 
 #[tauri::command]
@@ -551,15 +657,11 @@ pub fn regenerate_single_line_ruby(
     app: AppHandle,
     state: State<'_, AppState>,
     line_index: usize,
+    folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
     let settings = state.settings.lock().unwrap().clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
-    let mut song = state
-        .current_song
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "当前未加载任何歌曲".to_string())?;
+    let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
 
     let custom_readings = load_custom_readings(&lyrics_dir);
     let line = song
@@ -574,21 +676,17 @@ pub fn regenerate_single_line_ruby(
         RubyValidationStatus::Verified
     };
 
-    let folder = PathBuf::from(&song.folder_path);
     save_ruby_file(&folder, &song.lines)?;
-    let reloaded = load_song_from_folder(&folder)?;
-    broadcast_library_and_song(&app, &state, Some(reloaded.clone()));
-    Ok(reloaded)
+    reload_after_edit(&app, &state, &folder)
 }
 
 #[tauri::command]
-pub fn regenerate_romaji(app: AppHandle, state: State<'_, AppState>) -> Result<LoadedSong, String> {
-    let mut song = state
-        .current_song
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "当前未加载任何歌曲".to_string())?;
+pub fn regenerate_romaji(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_path: Option<String>,
+) -> Result<LoadedSong, String> {
+    let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
 
     if !is_japanese_song(&song.lines) && !song.lines.iter().any(|l| !l.rubies.is_empty()) {
         return Err("当前歌曲未检测到日语假名或注音，无需生成日语罗马音".to_string());
@@ -600,11 +698,8 @@ pub fn regenerate_romaji(app: AppHandle, state: State<'_, AppState>) -> Result<L
         }
     }
 
-    let folder = PathBuf::from(&song.folder_path);
     save_roma_file(&folder, &song.lines)?;
-    let reloaded = load_song_from_folder(&folder)?;
-    broadcast_library_and_song(&app, &state, Some(reloaded.clone()));
-    Ok(reloaded)
+    reload_after_edit(&app, &state, &folder)
 }
 
 #[tauri::command]
@@ -616,15 +711,11 @@ pub fn update_ruby_span(
     char_end: usize,
     new_reading: String,
     save_to_global_dict: bool,
+    folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
     let settings = state.settings.lock().unwrap().clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
-    let mut song = state
-        .current_song
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "当前未加载任何歌曲".to_string())?;
+    let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
 
     let line = song
         .lines
@@ -654,38 +745,30 @@ pub fn update_ruby_span(
         }
     }
 
-    let folder = PathBuf::from(&song.folder_path);
     save_ruby_file(&folder, &song.lines)?;
-    let reloaded = load_song_from_folder(&folder)?;
-    broadcast_library_and_song(&app, &state, Some(reloaded.clone()));
-    Ok(reloaded)
+    reload_after_edit(&app, &state, &folder)
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExportTemplateResult {
     pub path: String,
     pub content: String,
+    pub song: Option<LoadedSong>,
 }
 
 #[tauri::command]
 pub fn export_translation_template(
     app: AppHandle,
     state: State<'_, AppState>,
+    folder_path: Option<String>,
 ) -> Result<ExportTemplateResult, String> {
-    let song = state
-        .current_song
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "当前未加载任何歌曲".to_string())?;
-    let folder = PathBuf::from(&song.folder_path);
+    let (song, folder) = load_target_song(&state, folder_path.as_deref())?;
     let (path, content) = export_ai_translation_template(&folder, &song.meta, &song.lines)?;
-    if let Ok(reloaded) = load_song_from_folder(&folder) {
-        broadcast_library_and_song(&app, &state, Some(reloaded));
-    }
+    let reloaded = reload_after_edit(&app, &state, &folder).ok();
     Ok(ExportTemplateResult {
         path: path.to_string_lossy().to_string(),
         content,
+        song: reloaded,
     })
 }
 
@@ -694,16 +777,11 @@ pub fn set_song_offset(
     app: AppHandle,
     state: State<'_, AppState>,
     offset_ms: i64,
+    folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
-    let folder = {
-        let guard = state.current_song.lock().unwrap();
-        let song = guard.as_ref().ok_or_else(|| "当前未加载任何歌曲".to_string())?;
-        PathBuf::from(&song.folder_path)
-    };
+    let (_, folder) = load_target_song(&state, folder_path.as_deref())?;
     update_song_offset(&folder, offset_ms)?;
-    let reloaded = load_song_from_folder(&folder)?;
-    broadcast_library_and_song(&app, &state, Some(reloaded.clone()));
-    Ok(reloaded)
+    reload_after_edit(&app, &state, &folder)
 }
 
 #[tauri::command]
@@ -908,14 +986,10 @@ fn resolve_companion_path(folder: &str, file_kind: &str) -> Result<PathBuf, Stri
 pub fn read_raw_companion_file(
     state: State<'_, AppState>,
     file_kind: String,
+    folder_path: Option<String>,
 ) -> Result<String, String> {
-    let song = state
-        .current_song
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "当前未加载歌曲".to_string())?;
-    let path = resolve_companion_path(&song.folder_path, &file_kind)?;
+    let (_, folder) = load_target_song(&state, folder_path.as_deref())?;
+    let path = resolve_companion_path(&folder.to_string_lossy(), &file_kind)?;
     Ok(fs::read_to_string(path).unwrap_or_default())
 }
 
@@ -925,18 +999,12 @@ pub fn save_raw_companion_file(
     state: State<'_, AppState>,
     file_kind: String,
     content: String,
+    folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
-    let song = state
-        .current_song
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "当前未加载歌曲".to_string())?;
-    let path = resolve_companion_path(&song.folder_path, &file_kind)?;
+    let (_, folder) = load_target_song(&state, folder_path.as_deref())?;
+    let path = resolve_companion_path(&folder.to_string_lossy(), &file_kind)?;
     fs::write(&path, content).map_err(|e| format!("写入文件失败: {e}"))?;
-    let reloaded = load_song_from_folder(Path::new(&song.folder_path))?;
-    broadcast_library_and_song(&app, &state, Some(reloaded.clone()));
-    Ok(reloaded)
+    reload_after_edit(&app, &state, &folder)
 }
 
 /// Auto-load or auto-fetch lyrics when the monitored player switches to a new track.

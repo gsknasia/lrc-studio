@@ -73,6 +73,21 @@ export interface SearchCandidate {
   cover_url?: string | null;
 }
 
+export interface LyricPreviewLine {
+  start_ms: number;
+  text: string;
+  translation: string | null;
+}
+
+export interface LyricPreviewPayload {
+  source: string;
+  lyric_type: LyricType;
+  quality_issue: "ok" | "empty" | "instrumental" | "credits_only" | "unsynced" | string;
+  has_translation: boolean;
+  line_count: number;
+  lines: LyricPreviewLine[];
+}
+
 export interface PlayerSnapshot {
   connected: boolean;
   app_id: string;

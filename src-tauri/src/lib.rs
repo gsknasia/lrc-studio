@@ -74,8 +74,10 @@ pub fn run() {
             commands::toggle_overlay_visible,
             commands::show_main_window,
             commands::search_lyrics_online,
+            commands::preview_search_candidate,
             commands::apply_search_candidate,
             commands::import_local_lrc,
+            commands::inspect_local_song,
             commands::load_local_song,
             commands::list_local_library,
             commands::regenerate_ruby,
@@ -457,6 +459,18 @@ pub fn run() {
                             .unwrap()
                             .as_ref()
                             .map(|s| PathBuf::from(&s.folder_path));
+
+                        // Notify main window about any changed song folder so detached editing hot-reloads too
+                        for p in &ev.paths {
+                            if let Some(parent) = p.parent() {
+                                if parent.join("lyric.lrc").exists() {
+                                    let _ = watch_handle.emit(
+                                        "local-song-file-changed",
+                                        parent.to_string_lossy().to_string(),
+                                    );
+                                }
+                            }
+                        }
 
                         if let Some(folder) = current_folder {
                             if let Ok(reloaded) = load_song_from_folder(&folder) {

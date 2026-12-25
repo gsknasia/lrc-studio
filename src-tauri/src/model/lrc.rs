@@ -65,6 +65,66 @@ pub struct ParsedLrc {
     pub lines: Vec<LyricLine>,
 }
 
+/// Detect NetEase Cloud Music inline JSON credit metadata lines, e.g.:
+/// `{"t":-1,"c":[{"tx":"作詞: "},{"tx":"アメリカ民謡研究会"}]}`
+/// `{"c":[{"tx":"编曲: "},{"tx":"Veylak","li":"http://..."}]}`
+pub fn is_netease_json_meta_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('{') && t.ends_with('}') && (t.contains("\"tx\"") || t.contains("\"c\":"))
+}
+
+/// Detect credit/metadata-only lyric lines such as `作词 : XXX`, `作曲: YYY`, `编曲: ZZZ`,
+/// `Lyrics by ...`, etc., so tracks containing ONLY composer/lyricist credits are never
+/// mistaken for real lyrics.
+pub fn is_credit_or_meta_line(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if is_netease_json_meta_line(t) {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    const CJK_PREFIXES: &[&str] = &[
+        "作词", "作詞", "作曲", "编曲", "編曲", "制作人", "製作人", "混音", "母带", "母帶",
+        "录音", "錄音", "和声", "和聲", "演唱", "原唱", "翻唱", "监制", "監製", "出品",
+        "词曲", "詞曲", "填词", "填詞", "谱曲", "譜曲", "编剧", "统筹", "統籌", "策划",
+        "策劃", "文案", "美工", "曲绘", "曲繪", "调校", "調校", "调教", "調教", "pv",
+    ];
+    for p in CJK_PREFIXES {
+        if let Some(rest) = lower.strip_prefix(p) {
+            let r = rest.trim_start();
+            if r.starts_with(':') || r.starts_with('：') || r.starts_with('/') || r.starts_with('·') || r.starts_with('-') {
+                return true;
+            }
+        }
+    }
+    // Single-char CJK credit labels (`词：xxx`, `曲：xxx`)
+    for p in ["词", "詞", "曲", "唱"] {
+        if let Some(rest) = t.strip_prefix(p) {
+            let r = rest.trim_start();
+            if r.starts_with(':') || r.starts_with('：') {
+                return true;
+            }
+        }
+    }
+    // English credit lines (`Lyrics: ...`, `Composer: ...`, `Arranged by ...`, `Vocal: ...`)
+    const EN_PREFIXES: &[&str] = &[
+        "lyrics", "lyricist", "composed", "composer", "music", "arranged", "arranger",
+        "arrangement", "producer", "produced", "vocal", "vocals", "mixing", "mixed",
+        "mastering", "mastered", "recorded", "guitar", "bass", "drums", "piano", "synth",
+    ];
+    for p in EN_PREFIXES {
+        if let Some(rest) = lower.strip_prefix(p) {
+            let r = rest.trim_start();
+            if r.starts_with(':') || r.starts_with('：') || r.starts_with("by ") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Parse Enhanced LRC (`[mm:ss.xx]<mm:ss.xxx>word...`) or standard LRC (`[mm:ss.xx]line`)
 /// or plain text lyrics into a normalized `ParsedLrc`.
 pub fn parse_lrc(input: &str) -> ParsedLrc {
@@ -80,7 +140,7 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
 
     for raw_line in input.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') || is_netease_json_meta_line(line) {
             continue;
         }
 
@@ -301,21 +361,57 @@ fn parse_elrc_body(body: &str, word_re: &Regex) -> (String, Vec<WordSpan>) {
     (plain, words)
 }
 
-/// Check whether parsed lyric lines have a real, usable playback timeline.
-/// Catches QQ Music's notorious "pseudo-LRC" where every line is stamped `[00:00.00]`,
-/// plain text without timestamps, or pure-instrumental placeholder notices.
-pub fn has_valid_timeline(lines: &[LyricLine]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LyricQualityIssue {
+    Ok,
+    Empty,
+    InstrumentalPlaceholder,
+    CreditsOnly,
+    UnsyncedZeroTimestamps,
+}
+
+impl LyricQualityIssue {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Empty => "empty",
+            Self::InstrumentalPlaceholder => "instrumental",
+            Self::CreditsOnly => "credits_only",
+            Self::UnsyncedZeroTimestamps => "unsynced",
+        }
+    }
+}
+
+/// Classify lyric quality to catch:
+/// - empty or JSON-only NetEase responses
+/// - pure-instrumental notices
+/// - credits-only files (e.g. only `作词 / 作曲 / 编曲` lines, even with non-zero timestamps!)
+/// - unsynced plain-text or `[00:00.00]` pseudo-LRC files
+pub fn classify_lyric_quality(lines: &[LyricLine], lyric_type: LyricType) -> LyricQualityIssue {
     if lines.is_empty() {
-        return false;
+        return LyricQualityIssue::Empty;
     }
     if is_instrumental_placeholder(lines) {
-        return false;
+        return LyricQualityIssue::InstrumentalPlaceholder;
+    }
+
+    let content_lines: Vec<&LyricLine> = lines
+        .iter()
+        .filter(|l| !l.text.trim().is_empty() && !is_credit_or_meta_line(&l.text))
+        .collect();
+
+    if content_lines.is_empty() || (content_lines.len() == 1 && lines.len() <= 5) {
+        return LyricQualityIssue::CreditsOnly;
+    }
+
+    if lyric_type == LyricType::Plain {
+        return LyricQualityIssue::UnsyncedZeroTimestamps;
     }
 
     let mut distinct_nonzero = std::collections::HashSet::new();
     let mut nonzero_count = 0usize;
     let mut max_ms = 0u64;
-    for l in lines {
+    for l in &content_lines {
         if l.start_ms > 0 {
             nonzero_count += 1;
             distinct_nonzero.insert(l.start_ms);
@@ -325,15 +421,22 @@ pub fn has_valid_timeline(lines: &[LyricLine]) -> bool {
         }
     }
 
-    // Must have multiple distinct non-zero timestamps spanning at least 5 seconds
+    // Must have multiple distinct non-zero timestamps on actual lyric lines spanning >= 5 seconds
     if distinct_nonzero.len() < 3 || max_ms < 5000 {
-        return false;
+        return LyricQualityIssue::UnsyncedZeroTimestamps;
     }
-    // Guard against files with 30 lines where 28 are `[00:00.00]` and only 2 have timestamps
-    if lines.len() >= 6 && (nonzero_count * 100 / lines.len()) < 40 {
-        return false;
+    // Guard against files where most lines are stamped `[00:00.00]`
+    if content_lines.len() >= 5 && (nonzero_count * 100 / content_lines.len()) < 50 {
+        return LyricQualityIssue::UnsyncedZeroTimestamps;
     }
-    true
+    LyricQualityIssue::Ok
+}
+
+/// Check whether parsed lyric lines have a real, usable playback timeline and actual song lyrics.
+/// Catches QQ/NetEase `[00:00.00]` unsynced pseudo-LRC, plain text, credits-only metadata,
+/// and pure-instrumental placeholder notices.
+pub fn has_valid_timeline(lines: &[LyricLine]) -> bool {
+    classify_lyric_quality(lines, LyricType::Line) == LyricQualityIssue::Ok
 }
 
 pub fn is_instrumental_placeholder(lines: &[LyricLine]) -> bool {
@@ -436,7 +539,7 @@ pub fn parse_companion_lrc(input: &str) -> Vec<(u64, String)> {
     let mut pairs = Vec::new();
     for raw in input.lines() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') || is_netease_json_meta_line(line) {
             continue;
         }
         if let Some(caps) = ts_re.captures(line) {
@@ -865,5 +968,37 @@ mod tests {
         assert_eq!(lines[0].ruby_status, RubyValidationStatus::None);
         assert_eq!(lines[1].ruby_status, RubyValidationStatus::Verified);
         assert_eq!(lines[1].rubies.len(), 3);
+    }
+
+    #[test]
+    fn test_netease_json_credits_and_zero_timestamp_rejected() {
+        // Case 1: NetEase JSON credits-only response (`夜梟しみたいに。`)
+        let json_only = r#"{"t":-1,"c":[{"tx":"作詞: "},{"tx":"アメリカ民謡研究会"}]}
+{"t":-1,"c":[{"tx":"作曲: "},{"tx":"アメリカ民謡研究会"}]}"#;
+        let parsed1 = parse_lrc(json_only);
+        assert!(parsed1.lines.is_empty(), "NetEase JSON credit lines must be stripped");
+
+        // Case 2: NetEase JSON credit + unsynced 00:00 plain lines (`インドア系ならトラックメイカー`)
+        let unsynced = r#"{"c":[{"tx":"编曲: "},{"tx":"Veylak","li":"http://p1.music.126.net/a.jpg"}]}
+マイハウス is 段ボール
+NEWハウス エレクトロハウス
+トラックドライバー 通勤ラッシュ"#;
+        let parsed2 = parse_lrc(unsynced);
+        assert_eq!(parsed2.lines.len(), 3);
+        assert_eq!(parsed2.lines[0].text, "マイハウス is 段ボール");
+        assert_eq!(
+            classify_lyric_quality(&parsed2.lines, parsed2.lyric_type.unwrap_or(LyricType::Plain)),
+            LyricQualityIssue::UnsyncedZeroTimestamps
+        );
+        assert!(!has_valid_timeline(&parsed2.lines));
+
+        // Case 3: Timestamped credits-only lyrics (`作词 / 作曲 / 编曲` with non-zero timestamps)
+        let credits_only = "[00:00.00]作词 : アメリカ民謡研究会\n[00:02.00]作曲 : アメリカ民謡研究会\n[00:06.00]编曲 : Veylak\n";
+        let parsed3 = parse_lrc(credits_only);
+        assert_eq!(
+            classify_lyric_quality(&parsed3.lines, parsed3.lyric_type.unwrap_or(LyricType::Line)),
+            LyricQualityIssue::CreditsOnly
+        );
+        assert!(!has_valid_timeline(&parsed3.lines));
     }
 }

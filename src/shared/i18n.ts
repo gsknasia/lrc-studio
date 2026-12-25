@@ -96,8 +96,25 @@ export interface Messages {
   sourceLrclib: string;
   verbatimCapableBadge: string;
   albumPrefix: string;
+  previewBtn: string;
+  hidePreviewBtn: string;
+  previewLoading: string;
+  previewLineCount: string;
+  previewHasTrans: string;
+  previewIssueUnsynced: string;
+  previewIssueCreditsOnly: string;
+  previewIssueInstrumental: string;
+  previewIssueEmpty: string;
+  previewNoLines: string;
   fetchingBtn: string;
   applyAndSaveBtn: string;
+  libraryEditTitle: string;
+  libraryPlayTitle: string;
+  libraryPlayingTitle: string;
+  detachedEditingHint: string;
+  returnToPlayingBtn: string;
+  toastSwitchedOverlay: string;
+  toastPreviewFailed: string;
 
   // Tab 3: Local Files & Manual Import
   filesCardTitle: string;
@@ -328,8 +345,25 @@ const ZH_HANS: Messages = {
   sourceLrclib: "LRCLIB",
   verbatimCapableBadge: "支持逐字",
   albumPrefix: "专辑：",
+  previewBtn: "预览",
+  hidePreviewBtn: "收起",
+  previewLoading: "预览加载中...",
+  previewLineCount: "共 {count} 行",
+  previewHasTrans: "含翻译",
+  previewIssueUnsynced: "无有效时间轴（全 00:00 / 纯文本）",
+  previewIssueCreditsOnly: "仅含词曲制作人员，无正文歌词",
+  previewIssueInstrumental: "纯音乐占位歌词",
+  previewIssueEmpty: "无有效歌词内容",
+  previewNoLines: "无可预览的歌词行",
   fetchingBtn: "拉取中...",
   applyAndSaveBtn: "选用并保存到本地",
+  libraryEditTitle: "点击仅在主窗口查看/编辑，不影响当前桌面播放",
+  libraryPlayTitle: "切换到桌面歌词播放",
+  libraryPlayingTitle: "当前正在桌面歌词播放",
+  detachedEditingHint: "正在独立编辑其他曲目（桌面歌词仍在播放：{title}）",
+  returnToPlayingBtn: "回到正在播放",
+  toastSwitchedOverlay: "已切换桌面歌词播放：{title}",
+  toastPreviewFailed: "预览失败: {err}",
 
   filesCardTitle: "本地歌词与伴随文件直编（{folder}）",
   generateAiTemplateBtn: "生成 AI 翻译模板",
@@ -556,8 +590,25 @@ const ZH_HANT: Messages = {
   sourceLrclib: "LRCLIB",
   verbatimCapableBadge: "支援逐字",
   albumPrefix: "專輯：",
+  previewBtn: "預覽",
+  hidePreviewBtn: "收起",
+  previewLoading: "預覽載入中...",
+  previewLineCount: "共 {count} 行",
+  previewHasTrans: "含翻譯",
+  previewIssueUnsynced: "無有效時間軸（全 00:00／純文字）",
+  previewIssueCreditsOnly: "僅含詞曲製作人員，無正文歌詞",
+  previewIssueInstrumental: "純音樂佔位歌詞",
+  previewIssueEmpty: "無有效歌詞內容",
+  previewNoLines: "無可預覽的歌詞行",
   fetchingBtn: "擷取中...",
   applyAndSaveBtn: "選用並儲存至本機",
+  libraryEditTitle: "點擊僅於主視窗檢視／編輯，不影響目前桌面播放",
+  libraryPlayTitle: "切換至桌面歌詞播放",
+  libraryPlayingTitle: "目前正於桌面歌詞播放",
+  detachedEditingHint: "正在獨立編輯其他曲目（桌面歌詞仍播放中：{title}）",
+  returnToPlayingBtn: "回到播放中",
+  toastSwitchedOverlay: "已切換桌面歌詞播放：{title}",
+  toastPreviewFailed: "預覽失敗: {err}",
 
   filesCardTitle: "本機歌詞與伴隨檔案編輯（{folder}）",
   generateAiTemplateBtn: "產生 AI 翻譯範本",
@@ -784,8 +835,25 @@ const JA: Messages = {
   sourceLrclib: "LRCLIB",
   verbatimCapableBadge: "逐字対応",
   albumPrefix: "アルバム：",
+  previewBtn: "プレビュー",
+  hidePreviewBtn: "閉じる",
+  previewLoading: "読み込み中...",
+  previewLineCount: "全 {count} 行",
+  previewHasTrans: "翻訳あり",
+  previewIssueUnsynced: "有効なタイムラインなし（全 00:00 / テキストのみ）",
+  previewIssueCreditsOnly: "作詞・作曲クレジットのみで歌詞本文なし",
+  previewIssueInstrumental: "インストゥルメンタル表記のみ",
+  previewIssueEmpty: "有効な歌詞がありません",
+  previewNoLines: "プレビュー可能な行がありません",
   fetchingBtn: "取得中...",
   applyAndSaveBtn: "適用して保存",
+  libraryEditTitle: "クリックでメイン画面のみ表示・編集（デスクトップ再生は継続）",
+  libraryPlayTitle: "デスクトップ歌詞の再生をこの曲へ切替",
+  libraryPlayingTitle: "現在デスクトップ歌詞で再生中",
+  detachedEditingHint: "別曲を編集中（デスクトップ歌詞は再生中：{title}）",
+  returnToPlayingBtn: "再生中の曲へ戻る",
+  toastSwitchedOverlay: "デスクトップ歌詞を切り替えました：{title}",
+  toastPreviewFailed: "プレビュー取得失敗: {err}",
 
   filesCardTitle: "ローカル歌詞・関連ファイル編集（{folder}）",
   generateAiTemplateBtn: "AI 翻訳テンプレート生成",
@@ -1012,8 +1080,25 @@ const EN: Messages = {
   sourceLrclib: "LRCLIB",
   verbatimCapableBadge: "Verbatim",
   albumPrefix: "Album: ",
+  previewBtn: "Preview",
+  hidePreviewBtn: "Hide",
+  previewLoading: "Loading preview...",
+  previewLineCount: "{count} lines",
+  previewHasTrans: "Translated",
+  previewIssueUnsynced: "No valid timeline (all 00:00 / plain text)",
+  previewIssueCreditsOnly: "Credits only (composer/lyricist, no lyrics)",
+  previewIssueInstrumental: "Instrumental placeholder",
+  previewIssueEmpty: "No usable lyric content",
+  previewNoLines: "No lyric lines available to preview",
   fetchingBtn: "Fetching...",
   applyAndSaveBtn: "Apply & Save",
+  libraryEditTitle: "Click to view/edit in main window without interrupting overlay playback",
+  libraryPlayTitle: "Switch desktop overlay playback to this song",
+  libraryPlayingTitle: "Currently playing on desktop overlay",
+  detachedEditingHint: "Editing another track (overlay still playing: {title})",
+  returnToPlayingBtn: "Back to Playing",
+  toastSwitchedOverlay: "Switched overlay playback to: {title}",
+  toastPreviewFailed: "Preview failed: {err}",
 
   filesCardTitle: "Local Lyric & Companion File Editor ({folder})",
   generateAiTemplateBtn: "Generate AI Template",
