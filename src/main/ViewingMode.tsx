@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Eye, EyeOff, Music2, SlidersHorizontal } from "lucide-react";
+import { ChevronLeft, ChevronRight, Eye, EyeOff, Music2, X } from "lucide-react";
 
 import type { Messages } from "../shared/i18n";
 import {
@@ -142,6 +142,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const overlay = settings.overlay;
   const lines = song?.lines ?? [];
 
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
   const springsRef = useRef<LineSpring[]>([]);
@@ -158,6 +159,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const dRemTimeRef = useRef<HTMLSpanElement | null>(null);
   const pRemTimeRef = useRef<HTMLSpanElement | null>(null);
 
+  const [controlsOpen, setControlsOpen] = useState(false);
   const [blurEnabled, setBlurEnabled] = useState(true);
   const blurEnabledRef = useRef(true);
   useEffect(() => {
@@ -271,7 +273,9 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         }
 
         const vpH = vp.clientHeight || 540;
-        const gap = 22;
+        const shellW = shellRef.current?.clientWidth || window.innerWidth;
+        const shellH = shellRef.current?.clientHeight || window.innerHeight;
+        const gap = Math.round(Math.max(18, Math.min(34, vpH * 0.036)));
         const heights: number[] = new Array(count);
         const cumY: number[] = new Array(count);
         let acc = 0;
@@ -283,7 +287,14 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           acc += h + gap;
         }
 
-        const anchorY = vpH * 0.34 - (heights[focusIdx] || 76) * 0.5;
+        // Adaptive vertical anchor:
+        // - Small / compact landscape or portrait -> upper-middle (~34%)
+        // - Large / maximized window -> centered (~48%)
+        const wFactor = Math.max(0, Math.min(1, (shellW - 920) / 260));
+        const hFactor = Math.max(0, Math.min(1, (shellH - 600) / 160));
+        const largeFactor = Math.min(wFactor, hFactor);
+        const anchorRatio = 0.34 + (0.48 - 0.34) * largeFactor;
+        const anchorY = vpH * anchorRatio - (heights[focusIdx] || 76) * 0.5;
         const baseShift = anchorY - (cumY[focusIdx] || 0);
         const elapsedSinceSwitch = now - switchAtRef.current;
         const useBlur = blurEnabledRef.current;
@@ -362,8 +373,58 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     onPatchOverlay({ translation_font_size: next, sub_font_size: next });
   };
 
+  const controlButtons = (
+    <>
+      <button
+        type="button"
+        className={`vm-glass-btn ${overlay.show_ruby ? "active" : ""}`}
+        onClick={() => onPatchOverlay({ show_ruby: !overlay.show_ruby })}
+      >
+        {t.overlayRuby}
+      </button>
+      <button
+        type="button"
+        className={`vm-glass-btn ${overlay.show_romaji ? "active" : ""}`}
+        onClick={() => onPatchOverlay({ show_romaji: !overlay.show_romaji })}
+      >
+        {t.overlayRomaji}
+      </button>
+      <button
+        type="button"
+        className={`vm-glass-btn ${overlay.show_translation ? "active" : ""}`}
+        onClick={() => onPatchOverlay({ show_translation: !overlay.show_translation })}
+      >
+        {t.overlayTrans}
+      </button>
+      <div className="vm-size-pill" title={t.viewingTransSizeTitle}>
+        <button type="button" className="vm-size-btn" onClick={() => nudgeTransSize(-2)}>
+          {t.overlayTrans}-
+        </button>
+        <span className="vm-size-val">{transSize}</span>
+        <button type="button" className="vm-size-btn" onClick={() => nudgeTransSize(2)}>
+          {t.overlayTrans}+
+        </button>
+      </div>
+      <button
+        type="button"
+        className={`vm-glass-btn ${blurEnabled ? "active" : ""}`}
+        onClick={() => setBlurEnabled((v) => !v)}
+      >
+        {t.viewingBlurBtn}
+      </button>
+      <button
+        type="button"
+        className={`vm-glass-btn ${overlay.visible ? "active" : ""}`}
+        title={t.overlayToggleTitle}
+        onClick={onToggleOverlayVisible}
+      >
+        {overlay.visible ? <Eye size={13} /> : <EyeOff size={13} />}
+      </button>
+    </>
+  );
+
   return (
-    <div className="vm-shell">
+    <div ref={shellRef} className="vm-shell">
       {/* Dynamic Ambient Blurred Album Art Backdrop */}
       <div className="vm-backdrop" aria-hidden="true">
         {coverSrc && !coverFailed ? (
@@ -389,116 +450,76 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         <div className="vm-bg-scrim" />
       </div>
 
-      {/* Top-right Controls (Wide / Landscape Mode) */}
-      <div className="vm-corner-bar">
-        <button
-          type="button"
-          className={`vm-glass-btn ${overlay.show_ruby ? "active" : ""}`}
-          onClick={() => onPatchOverlay({ show_ruby: !overlay.show_ruby })}
-        >
-          {t.overlayRuby}
-        </button>
-        <button
-          type="button"
-          className={`vm-glass-btn ${overlay.show_romaji ? "active" : ""}`}
-          onClick={() => onPatchOverlay({ show_romaji: !overlay.show_romaji })}
-        >
-          {t.overlayRomaji}
-        </button>
-        <button
-          type="button"
-          className={`vm-glass-btn ${overlay.show_translation ? "active" : ""}`}
-          onClick={() => onPatchOverlay({ show_translation: !overlay.show_translation })}
-        >
-          {t.overlayTrans}
-        </button>
-        <div className="vm-size-pill" title={t.viewingTransSizeTitle}>
-          <button type="button" className="vm-size-btn" onClick={() => nudgeTransSize(-2)}>
-            {t.overlayTrans}-
-          </button>
-          <span className="vm-size-val">{transSize}</span>
-          <button type="button" className="vm-size-btn" onClick={() => nudgeTransSize(2)}>
-            {t.overlayTrans}+
-          </button>
+      {/* Collapsible Top-Right Bar (Wide / Landscape Mode): [<] expands controls, [x] exits */}
+      <div className={`vm-corner-bar ${controlsOpen ? "open" : ""}`}>
+        <div className={`vm-corner-drawer ${controlsOpen ? "open" : ""}`}>
+          {controlButtons}
         </div>
         <button
           type="button"
-          className={`vm-glass-btn ${blurEnabled ? "active" : ""}`}
-          onClick={() => setBlurEnabled((v) => !v)}
+          className={`vm-icon-btn ${controlsOpen ? "active" : ""}`}
+          title={controlsOpen ? t.hidePreviewBtn : t.navSettings}
+          onClick={() => setControlsOpen((v) => !v)}
         >
-          {t.viewingBlurBtn}
+          {controlsOpen ? <ChevronRight size={15} /> : <ChevronLeft size={15} />}
         </button>
         <button
           type="button"
-          className={`vm-glass-btn ${overlay.visible ? "active" : ""}`}
-          title={t.overlayToggleTitle}
-          onClick={onToggleOverlayVisible}
-        >
-          {overlay.visible ? <Eye size={13} /> : <EyeOff size={13} />}
-        </button>
-        <button
-          type="button"
-          className="vm-glass-btn primary"
+          className="vm-icon-btn close"
+          title={t.switchToEditBtn}
           onClick={onExitViewing}
         >
-          <SlidersHorizontal size={13} /> {t.switchToEditBtn}
+          <X size={15} />
         </button>
       </div>
 
       {/* Adaptive Responsive Grid (Landscape Fig 3 <-> Portrait Fig 4) */}
       <div className="vm-grid">
         {/* Portrait Compact Header (< 720px) */}
-        <div className="vm-portrait-header">
-          <div className="vm-portrait-meta">
-            <div className="vm-cover-sm">
-              {coverSrc && !coverFailed ? (
-                <img
-                  src={coverSrc}
-                  alt=""
-                  referrerPolicy="no-referrer"
-                  onError={onCoverError}
-                />
-              ) : (
-                <Music2 size={20} />
-              )}
+        <div className="vm-portrait-header-wrap">
+          <div className="vm-portrait-header">
+            <div className="vm-portrait-meta">
+              <div className="vm-cover-sm">
+                {coverSrc && !coverFailed ? (
+                  <img
+                    src={coverSrc}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    onError={onCoverError}
+                  />
+                ) : (
+                  <Music2 size={20} />
+                )}
+              </div>
+              <div className="vm-portrait-texts">
+                <div className="vm-title-sm">{titleText}</div>
+                <div className="vm-artist-sm">{artistText}</div>
+              </div>
             </div>
-            <div className="vm-portrait-texts">
-              <div className="vm-title-sm">{titleText}</div>
-              <div className="vm-artist-sm">{artistText}</div>
+            <div className="vm-portrait-actions">
+              <button
+                type="button"
+                className={`vm-icon-btn sm ${controlsOpen ? "active" : ""}`}
+                title={controlsOpen ? t.hidePreviewBtn : t.navSettings}
+                onClick={() => setControlsOpen((v) => !v)}
+              >
+                {controlsOpen ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
+              </button>
+              <button
+                type="button"
+                className="vm-icon-btn sm close"
+                title={t.switchToEditBtn}
+                onClick={onExitViewing}
+              >
+                <X size={14} />
+              </button>
             </div>
           </div>
-          <div className="vm-portrait-actions">
-            <button
-              type="button"
-              className={`vm-glass-btn sm ${overlay.show_romaji ? "active" : ""}`}
-              onClick={() => onPatchOverlay({ show_romaji: !overlay.show_romaji })}
-            >
-              {t.overlayRomaji}
-            </button>
-            <button
-              type="button"
-              className="vm-glass-btn sm"
-              title={t.viewingTransSizeTitle}
-              onClick={() => nudgeTransSize(-2)}
-            >
-              A-
-            </button>
-            <button
-              type="button"
-              className="vm-glass-btn sm"
-              title={t.viewingTransSizeTitle}
-              onClick={() => nudgeTransSize(2)}
-            >
-              A+
-            </button>
-            <button
-              type="button"
-              className="vm-glass-btn sm primary"
-              onClick={onExitViewing}
-            >
-              <SlidersHorizontal size={12} /> {t.switchToEditShort}
-            </button>
-          </div>
+          {controlsOpen && (
+            <div className="vm-portrait-drawer">
+              {controlButtons}
+            </div>
+          )}
         </div>
 
         {/* Landscape Left Artwork & Progress Column (>= 720px) */}
@@ -622,10 +643,12 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
                 {overlay.show_romaji && line.romaji && (
                   <div
                     className="vm-roma"
-                    style={{
-                      fontSize: `${romaSize}px`,
-                      fontFamily: romaFont,
-                    }}
+                    style={
+                      {
+                        "--vm-roma-base": `${romaSize}px`,
+                        fontFamily: romaFont,
+                      } as React.CSSProperties
+                    }
                   >
                     {line.romaji}
                   </div>
@@ -634,10 +657,12 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
                 {overlay.show_translation && line.translation && (
                   <div
                     className="vm-trans"
-                    style={{
-                      fontSize: `${transSize}px`,
-                      fontFamily: transFont,
-                    }}
+                    style={
+                      {
+                        "--vm-trans-base": `${transSize}px`,
+                        fontFamily: transFont,
+                      } as React.CSSProperties
+                    }
                   >
                     {line.translation}
                   </div>
