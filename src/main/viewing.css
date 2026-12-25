@@ -1,0 +1,487 @@
+/* ============================================================
+   Apple Music-style 120fps Landscape Viewing Mode
+   ============================================================ */
+@keyframes vmDriftA {
+  0%   { transform: translate3d(-6%, -4%, 0) scale(1.22) rotate(0deg); }
+  50%  { transform: translate3d(5%, 6%, 0) scale(1.32) rotate(10deg); }
+  100% { transform: translate3d(-6%, -4%, 0) scale(1.22) rotate(0deg); }
+}
+
+@keyframes vmDriftB {
+  0%   { transform: translate3d(7%, 5%, 0) scale(1.28) rotate(0deg); }
+  50%  { transform: translate3d(-6%, -5%, 0) scale(1.18) rotate(-12deg); }
+  100% { transform: translate3d(7%, 5%, 0) scale(1.28) rotate(0deg); }
+}
+
+@keyframes vmEnter {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.vm-shell {
+  container-type: size;
+  container-name: vmstage;
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: #0b101d;
+  color: #ffffff;
+  user-select: none;
+  animation: vmEnter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.vm-backdrop {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.vm-bg-img {
+  position: absolute;
+  inset: -14%;
+  width: 128%;
+  height: 128%;
+  object-fit: cover;
+  will-change: transform;
+}
+
+.vm-bg-a {
+  filter: blur(72px) saturate(1.45) brightness(0.56);
+  animation: vmDriftA 24s ease-in-out infinite;
+}
+
+.vm-bg-b {
+  opacity: 0.52;
+  mix-blend-mode: screen;
+  filter: blur(92px) saturate(1.6) brightness(0.46);
+  animation: vmDriftB 30s ease-in-out infinite;
+}
+
+.vm-bg-fallback {
+  position: absolute;
+  inset: -15%;
+  background:
+    radial-gradient(circle at 22% 30%, rgba(56, 249, 215, 0.28), transparent 48%),
+    radial-gradient(circle at 78% 72%, rgba(96, 165, 250, 0.34), transparent 52%),
+    linear-gradient(135deg, #0b1224 0%, #171530 52%, #0a101d 100%);
+  animation: vmDriftA 26s ease-in-out infinite;
+}
+
+.vm-bg-scrim {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 24% 48%, rgba(6, 10, 18, 0.16), rgba(6, 10, 18, 0.62) 86%);
+}
+
+.vm-corner-bar {
+  position: absolute;
+  top: 16px;
+  right: 20px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0.65;
+  transition: opacity 180ms ease;
+}
+
+.vm-corner-bar:hover,
+.vm-corner-bar.open {
+  opacity: 1;
+}
+
+.vm-corner-drawer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transform: translateX(10px);
+  transition:
+    max-width 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease,
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  white-space: nowrap;
+}
+
+.vm-corner-drawer.open {
+  max-width: 760px;
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(0);
+}
+
+.vm-icon-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(16px);
+  color: rgba(255, 255, 255, 0.88);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 120ms ease;
+}
+
+.vm-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+}
+
+.vm-icon-btn:active {
+  transform: scale(0.93);
+}
+
+.vm-icon-btn.active {
+  background: rgba(56, 249, 215, 0.22);
+  border-color: rgba(56, 249, 215, 0.55);
+  color: #a7f3d0;
+}
+
+.vm-icon-btn.close:hover {
+  background: rgba(248, 113, 113, 0.28);
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #fecaca;
+}
+
+.vm-icon-btn.sm {
+  width: 28px;
+  height: 28px;
+}
+
+.vm-glass-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 23, 42, 0.38);
+  backdrop-filter: blur(16px);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.vm-glass-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.vm-glass-btn.active {
+  background: rgba(56, 249, 215, 0.22);
+  border-color: rgba(56, 249, 215, 0.55);
+  color: #a7f3d0;
+}
+
+.vm-glass-btn.primary {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.3);
+  color: #ffffff;
+}
+
+.vm-glass-btn.sm {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.vm-size-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 23, 42, 0.38);
+  backdrop-filter: blur(16px);
+  overflow: hidden;
+}
+
+.vm-size-btn {
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 5px 8px;
+  cursor: pointer;
+}
+
+.vm-size-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.vm-size-val {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.72);
+  padding: 0 3px;
+}
+
+.vm-size-reset {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.vm-size-reset:hover {
+  color: #ffffff;
+}
+
+.vm-grid {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: minmax(280px, 42%) 1fr;
+  grid-template-rows: 1fr;
+  gap: clamp(24px, 3.2cqi, 56px);
+  padding: clamp(24px, 3cqi, 52px) clamp(28px, 4cqi, 64px);
+}
+
+.vm-left-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: clamp(16px, 2cqh, 28px);
+  min-width: 0;
+}
+
+.vm-cover-lg {
+  width: clamp(250px, min(33cqi, 48cqh), 480px);
+  aspect-ratio: 1 / 1;
+  border-radius: 16px;
+  overflow: hidden;
+  background: rgba(15, 23, 42, 0.65);
+  box-shadow: 0 26px 64px rgba(0, 0, 0, 0.55);
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 420ms ease;
+}
+
+.vm-cover-lg.paused {
+  transform: scale(0.92);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+}
+
+.vm-cover-lg img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.vm-cover-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, rgba(56, 249, 215, 0.14), rgba(96, 165, 250, 0.18));
+}
+
+.vm-desktop-meta {
+  width: clamp(250px, min(33cqi, 48cqh), 480px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vm-title-lg {
+  font-size: clamp(17px, min(1.65cqi, 2.5cqh), 26px);
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.96);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vm-artist-lg {
+  font-size: clamp(13px, min(1.15cqi, 1.8cqh), 18px);
+  color: rgba(255, 255, 255, 0.68);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vm-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.vm-prog-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.2);
+  overflow: hidden;
+}
+
+.vm-prog-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+}
+
+.vm-prog-times {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.62);
+  font-variant-numeric: tabular-nums;
+}
+
+.vm-play-pill {
+  font-family: var(--ui-font);
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.vm-lyric-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.92) 12%,
+    #000 23%,
+    #000 77%,
+    rgba(0, 0, 0, 0.86) 89%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.92) 12%,
+    #000 23%,
+    #000 77%,
+    rgba(0, 0, 0, 0.86) 89%,
+    transparent 100%
+  );
+}
+
+.vm-empty {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: rgba(255, 255, 255, 0.58);
+  font-size: 15px;
+}
+
+.vm-line {
+  position: absolute;
+  left: 0;
+  right: 7%;
+  top: 0;
+  transform-origin: left center;
+  cursor: pointer;
+  padding: 8px 14px;
+  border-radius: 14px;
+  will-change: transform, opacity, filter;
+  transition: background-color 180ms ease;
+}
+
+.vm-line:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.vm-main {
+  font-size: calc(clamp(24px, min(2.9cqi, 4.6cqh), 54px) * var(--vm-main-scale, 1));
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.9;
+  word-break: break-word;
+}
+
+.vm-main ruby {
+  ruby-position: over;
+  ruby-align: center;
+}
+
+.vm-main rt {
+  font-size: 0.42em;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  line-height: 1.1;
+  transform: translateY(-1px);
+}
+
+.vm-unit {
+  display: inline-block;
+  white-space: pre;
+}
+
+.vm-space {
+  display: inline-block;
+  width: 0.36em;
+}
+
+.vm-sweep {
+  background: linear-gradient(
+    90deg,
+    #ffffff var(--ps, 0%),
+    rgba(255, 255, 255, 0.36) var(--pe, 0%)
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.vm-rt-sweep {
+  display: inline-block;
+  white-space: nowrap;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.96) var(--ps, 0%),
+    rgba(255, 255, 255, 0.34) var(--pe, 0%)
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.vm-roma {
+  font-size: calc(var(--vm-roma-base, 14px) + clamp(0px, min(1.0cqi, 1.5cqh) - 8px, 12px));
+  font-weight: 500;
+  letter-spacing: 0.015em;
+  color: rgba(196, 224, 255, 0.86);
+  margin-top: 6px;
+  line-height: 1.45;
+}
+
+.vm-trans {
+  font-size: calc(var(--vm-trans-base, 17px) + clamp(0px, min(1.35cqi, 2.1cqh) - 10px, 18px));
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: rgba(255, 255, 255, 0.78);
+  margin-top: 5px;
+  line-height: 1.5;
+}

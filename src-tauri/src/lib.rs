@@ -73,6 +73,7 @@ pub fn run() {
             commands::toggle_overlay_lock,
             commands::toggle_overlay_visible,
             commands::show_main_window,
+            commands::set_main_window_zoom_override,
             commands::search_lyrics_online,
             commands::preview_search_candidate,
             commands::apply_search_candidate,

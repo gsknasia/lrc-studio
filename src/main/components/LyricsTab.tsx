@@ -1,0 +1,179 @@
+import React from "react";
+import {
+  AlertTriangle,
+  FileCode2,
+  Music2,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Upload,
+} from "lucide-react";
+
+import type { Messages } from "../../shared/i18n";
+import { buildRenderSegments, formatTimeClock } from "../../shared/lyricRender";
+import type { LoadedSong, RubySpan } from "../../shared/types";
+import type { TabId } from "./Sidebar";
+
+export interface EditingRubyState {
+  lineIndex: number;
+  ruby: RubySpan;
+  newReading: string;
+  saveGlobal: boolean;
+}
+
+interface LyricsTabProps {
+  song: LoadedSong | null;
+  activeIdx: number;
+  activeRowRef: React.MutableRefObject<HTMLDivElement | null>;
+  onSelectTab: (tab: TabId) => void;
+  onRegenerateRuby: (forceJapanese: boolean) => void;
+  onRegenerateRomaji: () => void;
+  onExportTransTemplate: () => void;
+  onFixMismatchLine: (lineIndex: number) => void;
+  onEditRuby: (state: EditingRubyState) => void;
+  t: Messages;
+}
+
+export const LyricsTab: React.FC<LyricsTabProps> = ({
+  song,
+  activeIdx,
+  activeRowRef,
+  onSelectTab,
+  onRegenerateRuby,
+  onRegenerateRomaji,
+  onExportTransTemplate,
+  onFixMismatchLine,
+  onEditRuby,
+  t,
+}) => {
+  if (!song) {
+    return (
+      <div className="empty-state tab-panel-anim">
+        <Music2 size={40} opacity={0.5} />
+        <h3>{t.emptyLyricsTitle}</h3>
+        <p style={{ maxWidth: 440, lineHeight: 1.6 }}>{t.emptyLyricsDesc}</p>
+        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+          <button className="btn primary" onClick={() => onSelectTab("search")}>
+            <Search size={14} /> {t.manualSearchBtn}
+          </button>
+          <button className="btn" onClick={() => onSelectTab("files")}>
+            <Upload size={14} /> {t.importLocalLrcBtn}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="tab-panel-anim">
+      <div className="lyric-subbar">
+        <span style={{ color: "var(--muted)", fontSize: 12 }}>
+          {t.lyricSubbarHint}
+        </span>
+        <div className="pill-group">
+          <button className="btn" onClick={() => onRegenerateRuby(false)}>
+            <Sparkles size={12} /> {t.refreshRubyBtn}
+          </button>
+          <button className="btn" onClick={onRegenerateRomaji}>
+            <RefreshCw size={12} /> {t.syncRomajiBtn}
+          </button>
+          <button className="btn primary" onClick={onExportTransTemplate}>
+            <FileCode2 size={12} /> {t.aiTemplateBtn}
+          </button>
+        </div>
+      </div>
+
+      {song.has_ruby_warnings && (
+        <div className="warning-banner">
+          <span>
+            <AlertTriangle
+              size={14}
+              style={{ verticalAlign: "middle", marginRight: 6 }}
+            />
+            {t.rubyWarningText}
+          </span>
+          <button className="btn sm" onClick={() => onRegenerateRuby(false)}>
+            {t.regenerateAllRubyBtn}
+          </button>
+        </div>
+      )}
+
+      <div className="lyric-list">
+        {song.lines.map((line, i) => {
+          const isActive = i === activeIdx;
+          const isMismatch = line.ruby_status.status === "mismatch";
+          const segments = buildRenderSegments(line, true);
+
+          return (
+            <div
+              key={`${line.index}-${line.start_ms}`}
+              ref={isActive ? activeRowRef : null}
+              className={`lyric-row ${isActive ? "active" : ""} ${
+                isMismatch ? "mismatch" : ""
+              }`}
+            >
+              <div className="lyric-ts">{formatTimeClock(line.start_ms)}</div>
+              <div className="lyric-body">
+                <div className="lyric-orig">
+                  {segments.map((seg, si) => {
+                    if (seg.kind === "plain") {
+                      return (
+                        <span key={si}>
+                          {seg.chunks.map((c) => c.text).join("")}
+                        </span>
+                      );
+                    }
+                    return (
+                      <ruby
+                        key={si}
+                        className="studio-ruby"
+                        title={t.clickToEditRubyTitle}
+                        onClick={() =>
+                          onEditRuby({
+                            lineIndex: line.index,
+                            ruby: seg.ruby,
+                            newReading: seg.reading,
+                            saveGlobal: false,
+                          })
+                        }
+                      >
+                        {seg.ruby.base}
+                        <rt className="studio-rt">{seg.reading}</rt>
+                      </ruby>
+                    );
+                  })}
+                </div>
+
+                {line.romaji && <div className="studio-roma">{line.romaji}</div>}
+                {line.translation && (
+                  <div className="studio-trans">{line.translation}</div>
+                )}
+
+                {line.ruby_status.status === "mismatch" && (
+                  <div className="mismatch-detail">
+                    <div>
+                      <div>
+                        <b>{t.mismatchIntercepted}</b> — {t.mismatchExpected}
+                        {line.ruby_status.expected}
+                      </div>
+                      <div>
+                        {t.mismatchActual}
+                        {line.ruby_status.actual}
+                      </div>
+                    </div>
+                    <button
+                      className="btn sm"
+                      onClick={() => onFixMismatchLine(line.index)}
+                    >
+                      {t.fixLineRubyBtn}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};

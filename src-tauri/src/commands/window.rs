@@ -1,0 +1,196 @@
+use tauri::{AppHandle, Manager, State};
+
+use crate::commands::AppState;
+use crate::model::AppSettings;
+
+pub fn capture_overlay_geometry(app: &AppHandle, settings: &mut AppSettings) {
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        if let Ok(pos) = overlay.outer_position() {
+            // Guard against Windows minimized sentinel coordinates (-32000, -32000)
+            if pos.x > -10000 && pos.y > -10000 && pos.x < 20000 && pos.y < 20000 {
+                settings.overlay.window_x = Some(pos.x);
+                settings.overlay.window_y = Some(pos.y);
+            }
+        }
+        if let Ok(size) = overlay.inner_size() {
+            if size.width >= 300
+                && size.height >= 80
+                && size.width <= 8000
+                && size.height <= 4000
+            {
+                settings.overlay.window_width = Some(size.width);
+                settings.overlay.window_height = Some(size.height);
+            }
+        }
+    }
+}
+
+pub fn restore_overlay_geometry(app: &AppHandle, settings: &AppSettings) {
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        if let (Some(w), Some(h)) = (
+            settings.overlay.window_width,
+            settings.overlay.window_height,
+        ) {
+            if w >= 300 && h >= 80 {
+                let _ = overlay.set_size(tauri::PhysicalSize::new(w, h));
+            }
+        }
+
+        match settings.overlay.position_mode.as_str() {
+            "bottom_center" | "top_center" => {
+                apply_pinned_position(
+                    &overlay,
+                    &settings.overlay.position_mode,
+                    settings.overlay.bottom_margin,
+                );
+            }
+            _ => {
+                if let (Some(x), Some(y)) = (settings.overlay.window_x, settings.overlay.window_y)
+                {
+                    let valid_on_monitor = overlay
+                        .available_monitors()
+                        .map(|monitors| {
+                            if monitors.is_empty() {
+                                return true;
+                            }
+                            monitors.iter().any(|m| {
+                                let mp = m.position();
+                                let ms = m.size();
+                                x >= mp.x - 400
+                                    && x <= mp.x + ms.width as i32 - 60
+                                    && y >= mp.y - 60
+                                    && y <= mp.y + ms.height as i32 - 40
+                            })
+                        })
+                        .unwrap_or(true);
+                    if valid_on_monitor {
+                        let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn apply_pinned_position(overlay: &tauri::WebviewWindow, mode: &str, margin_px: i32) {
+    let monitor = overlay
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| overlay.primary_monitor().ok().flatten());
+    let Some(m) = monitor else {
+        return;
+    };
+    let work = m.work_area();
+    let scale = m.scale_factor();
+    let win_size = overlay
+        .outer_size()
+        .unwrap_or_else(|_| tauri::PhysicalSize::new(960, 220));
+    let margin_phys = (margin_px as f64 * scale).round() as i32;
+
+    let x = work.position.x + ((work.size.width as i32 - win_size.width as i32) / 2);
+    let y = if mode == "top_center" {
+        work.position.y + margin_phys
+    } else {
+        // bottom_center: docked cleanly above the Windows taskbar work area
+        work.position.y + work.size.height as i32 - win_size.height as i32 - margin_phys
+    };
+    let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
+pub fn apply_main_window_zoom(app: &AppHandle, settings: &AppSettings) {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let clamped = settings.ui_scale.clamp(0.85, 1.8);
+        let _ = main_win.set_zoom(clamped);
+    }
+}
+
+/// Temporarily override main window WebView zoom (e.g. `Some(1.0)` in Viewing Mode so
+/// Edit Mode's 120%+ UI scale never double-scales Viewing Mode), or restore `settings.ui_scale`
+/// when `zoom` is `None`.
+#[tauri::command]
+pub fn set_main_window_zoom_override(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    zoom: Option<f64>,
+) {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let target = match zoom {
+            Some(z) => z.clamp(0.5, 2.0),
+            None => state.settings.lock().unwrap().ui_scale.clamp(0.85, 1.8),
+        };
+        let _ = main_win.set_zoom(target);
+    }
+}
+
+pub fn apply_overlay_window_state(app: &AppHandle, settings: &AppSettings) {
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.set_always_on_top(true);
+        let _ = overlay.set_ignore_cursor_events(settings.overlay.locked);
+        if settings.overlay.visible {
+            let _ = overlay.show();
+        } else {
+            let _ = overlay.hide();
+        }
+    }
+}
+
+pub fn detect_system_locale() -> &'static str {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        let primary = lang_id & 0x03FF;
+        if primary == 0x11 {
+            return "ja";
+        }
+        if primary == 0x04 {
+            return match lang_id {
+                0x0404 | 0x0C04 | 0x1404 => "zh-Hant",
+                _ => "zh-Hans",
+            };
+        }
+        return "en";
+    }
+    #[cfg(not(windows))]
+    {
+        "en"
+    }
+}
+
+pub fn resolve_effective_locale(lang: &str) -> &'static str {
+    match lang {
+        "zh-Hans" => "zh-Hans",
+        "zh-Hant" => "zh-Hant",
+        "ja" => "ja",
+        "en" => "en",
+        _ => detect_system_locale(),
+    }
+}
+
+pub fn localized_main_title(lang: &str) -> &'static str {
+    match resolve_effective_locale(lang) {
+        "zh-Hans" => "LrcStudio — 桌面逐字歌词与日语注音工具",
+        "zh-Hant" => "LrcStudio — 桌面逐字歌詞與日語注音工具",
+        "ja" => "LrcStudio — デスクトップ逐字歌詞＆振り仮名スタジオ",
+        _ => "LrcStudio — Desktop Verbatim Lyrics & Furigana Studio",
+    }
+}
+
+pub fn apply_main_window_title(app: &AppHandle, settings: &AppSettings) {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.set_title(localized_main_title(&settings.language));
+    }
+}
+
+#[tauri::command]
+pub fn show_main_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}

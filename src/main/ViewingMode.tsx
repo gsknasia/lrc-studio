@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Eye, EyeOff, Music2, X } from "lucide-react";
 
+import "./viewing.css";
+
 import type { Messages } from "../shared/i18n";
 import {
   buildRenderSegments,
@@ -200,7 +202,30 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     blurEnabledRef.current = blurEnabled;
   }, [blurEnabled]);
 
-  const transSize = overlay.translation_font_size ?? overlay.sub_font_size ?? 17;
+  const [viewingTransSize, setViewingTransSize] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem("lrcstudio_vm_trans_size"));
+      if (Number.isFinite(saved) && saved >= 12 && saved <= 44) {
+        return saved;
+      }
+    } catch {
+      // ignore storage access errors
+    }
+    return overlay.translation_font_size ?? overlay.sub_font_size ?? 18;
+  });
+
+  const nudgeViewingTransSize = (delta: number) => {
+    setViewingTransSize((prev) => {
+      const next = Math.max(12, Math.min(44, prev + delta));
+      try {
+        window.localStorage.setItem("lrcstudio_vm_trans_size", String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
   const romaSize = overlay.romaji_font_size ?? 14;
   const mainFont = formatCssFontFamily(overlay.font_family);
   const rubyFont = formatCssFontFamily(overlay.ruby_font_family || overlay.font_family);
@@ -399,11 +424,6 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const artistText =
     song?.meta.artist || (player?.connected && player.artist ? player.artist : t.openPlayerHint);
 
-  const nudgeTransSize = (delta: number) => {
-    const next = Math.max(12, Math.min(36, transSize + delta));
-    onPatchOverlay({ translation_font_size: next, sub_font_size: next });
-  };
-
   const controlButtons = (
     <>
       <button
@@ -451,11 +471,25 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         </button>
       </div>
       <div className="vm-size-pill" title={t.viewingTransSizeTitle}>
-        <button type="button" className="vm-size-btn" onClick={() => nudgeTransSize(-2)}>
+        <button type="button" className="vm-size-btn" onClick={() => nudgeViewingTransSize(-2)}>
           {t.overlayTrans}-
         </button>
-        <span className="vm-size-val">{transSize}</span>
-        <button type="button" className="vm-size-btn" onClick={() => nudgeTransSize(2)}>
+        <button
+          type="button"
+          className="vm-size-val vm-size-reset"
+          title={t.uiZoomResetTooltip}
+          onClick={() => {
+            setViewingTransSize(18);
+            try {
+              window.localStorage.setItem("lrcstudio_vm_trans_size", "18");
+            } catch {
+              // ignore
+            }
+          }}
+        >
+          {viewingTransSize}
+        </button>
+        <button type="button" className="vm-size-btn" onClick={() => nudgeViewingTransSize(2)}>
           {t.overlayTrans}+
         </button>
       </div>
@@ -670,7 +704,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
                     className="vm-trans"
                     style={
                       {
-                        "--vm-trans-base": `${transSize}px`,
+                        "--vm-trans-base": `${viewingTransSize}px`,
                         fontFamily: transFont,
                       } as React.CSSProperties
                     }
