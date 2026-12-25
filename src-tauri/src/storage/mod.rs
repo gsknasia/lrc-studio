@@ -18,7 +18,23 @@ pub const TRANS_FILE: &str = "trans.lrc";
 pub const RUBY_FILE: &str = "ruby.lrc";
 pub const ROMA_FILE: &str = "roma.lrc";
 pub const META_FILE: &str = "meta.json";
+pub const INDEX_FILE: &str = "index.json";
 pub const CUSTOM_READINGS_FILE: &str = "custom_readings.toml";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LibraryIndexEntry {
+    pub id: String,
+    pub song_number: u32,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub source: String,
+    pub lyric_type: LyricType,
+    pub has_trans: bool,
+    pub has_ruby: bool,
+    pub has_roma: bool,
+    pub updated_at: String,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 pub struct CustomReadingsFile {
@@ -157,30 +173,31 @@ pub fn upsert_custom_reading(lyrics_dir: &Path, surface: &str, reading: &str) ->
     fs::write(path, format!("{}{}", header, body)).map_err(|e| e.to_string())
 }
 
-/// Parse a leading sequential number prefix like `001 - Artist - Title` -> `Some((1, "Artist - Title"))`.
-pub fn parse_folder_number(folder_name: &str) -> Option<(u32, &str)> {
-    let (num_part, rest) = folder_name.split_once(" - ")?;
-    if num_part.len() < 3 || !num_part.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let num = num_part.parse::<u32>().ok()?;
-    if num == 0 {
-        return None;
-    }
-    Some((num, rest))
+/// Check whether a folder name is already a pure 5+ digit sequential ID (`00001`, `00218`, `100000`).
+pub fn is_pure_numeric_folder(folder_name: &str) -> bool {
+    folder_name.len() >= 5
+        && folder_name.chars().all(|c| c.is_ascii_digit())
+        && folder_name.parse::<u32>().map(|n| n > 0).unwrap_or(false)
 }
 
-pub fn format_numbered_folder(num: u32, base_name: &str) -> String {
-    let stripped = parse_folder_number(base_name)
-        .map(|(_, rest)| rest)
-        .unwrap_or(base_name)
-        .trim();
-    let base = if stripped.is_empty() {
-        "Unknown Song"
-    } else {
-        stripped
-    };
-    format!("{:03} - {}", num, base)
+/// Parse a sequential number from either a pure numeric folder (`00001`) or an interim
+/// prefixed folder (`001 - Artist - Title`).
+pub fn parse_folder_number(folder_name: &str) -> Option<u32> {
+    if folder_name.len() >= 3 && folder_name.chars().all(|c| c.is_ascii_digit()) {
+        let num = folder_name.parse::<u32>().ok()?;
+        return (num > 0).then_some(num);
+    }
+    let (num_part, _) = folder_name.split_once(" - ")?;
+    if num_part.len() >= 3 && num_part.chars().all(|c| c.is_ascii_digit()) {
+        let num = num_part.parse::<u32>().ok()?;
+        return (num > 0).then_some(num);
+    }
+    None
+}
+
+/// Format a sequential song number as a 5-digit zero-padded folder ID (`00001`..`99999`, `100000`...).
+pub fn format_numbered_folder(num: u32) -> String {
+    format!("{:05}", num)
 }
 
 fn folder_order_timestamp(path: &Path) -> u64 {
@@ -209,14 +226,34 @@ fn folder_order_timestamp(path: &Path) -> u64 {
     0
 }
 
-/// Ensure every song folder inside `lyrics_dir` has a stable sequential prefix (`001 - ...`, `002 - ...`),
-/// migrating any legacy unnumbered folders from oldest to newest without ever renumbering already-numbered ones.
+fn parse_legacy_artist_title(name: &str) -> (String, String) {
+    let trimmed = name
+        .split_once(" - ")
+        .and_then(|(p, r)| {
+            if p.len() >= 3 && p.chars().all(|c| c.is_ascii_digit()) {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(name);
+    if let Some((a, t)) = trimmed.split_once(" - ") {
+        (a.trim().to_string(), t.trim().to_string())
+    } else {
+        (String::new(), trimmed.trim().to_string())
+    }
+}
+
+/// Ensure every song folder inside `lyrics_dir` uses a pure 5-digit sequential folder ID (`00001`, `00002`, ...),
+/// losslessly migrating any legacy `Artist - Title` or `001 - Artist - Title` folders from oldest to newest
+/// and refreshing `data/lyrics/index.json`.
 pub fn ensure_numbered_folders(lyrics_dir: &Path) {
     let Ok(entries) = fs::read_dir(lyrics_dir) else {
         return;
     };
 
     let mut max_num: u32 = 0;
+    let mut interim_numbered: Vec<(u32, String, PathBuf)> = Vec::new();
     let mut unnumbered: Vec<(u64, String, PathBuf)> = Vec::new();
 
     for entry in entries.flatten() {
@@ -228,45 +265,158 @@ pub fn ensure_numbered_folders(lyrics_dir: &Path) {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        if let Some((num, _)) = parse_folder_number(&name) {
+        if is_pure_numeric_folder(&name) {
+            if let Some(num) = parse_folder_number(&name) {
+                if num > max_num {
+                    max_num = num;
+                }
+            }
+        } else if let Some(num) = parse_folder_number(&name) {
             if num > max_num {
                 max_num = num;
             }
+            interim_numbered.push((num, name, path));
         } else {
             let ts = folder_order_timestamp(&path);
             unnumbered.push((ts, name, path));
         }
     }
 
-    if unnumbered.is_empty() {
-        return;
+    let mut did_migrate = false;
+
+    // 1. Migrate interim `001 - Artist - Title` folders -> `00001` preserving their exact number
+    interim_numbered.sort_by_key(|(num, _, _)| *num);
+    for (num, old_name, old_path) in interim_numbered {
+        let mut target_num = num;
+        let mut new_name = format_numbered_folder(target_num);
+        let mut new_path = lyrics_dir.join(&new_name);
+        while new_path.exists() && new_path != old_path {
+            max_num += 1;
+            target_num = max_num;
+            new_name = format_numbered_folder(target_num);
+            new_path = lyrics_dir.join(&new_name);
+        }
+        if rename_and_update_meta(&old_path, &new_path, &old_name, &new_name, target_num) {
+            did_migrate = true;
+        }
     }
 
-    // Oldest -> newest (deterministic tie-break by folder name)
+    // 2. Migrate legacy `Artist - Title` folders oldest -> newest
     unnumbered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
     let mut next_num = max_num;
     for (_, old_name, old_path) in unnumbered {
         next_num += 1;
-        let mut new_name = format_numbered_folder(next_num, &old_name);
+        let mut new_name = format_numbered_folder(next_num);
         let mut new_path = lyrics_dir.join(&new_name);
         while new_path.exists() {
             next_num += 1;
-            new_name = format_numbered_folder(next_num, &old_name);
+            new_name = format_numbered_folder(next_num);
             new_path = lyrics_dir.join(&new_name);
         }
-        if fs::rename(&old_path, &new_path).is_ok() {
-            let meta_path = new_path.join(META_FILE);
-            if let Ok(text) = fs::read_to_string(&meta_path) {
-                if let Ok(mut meta) = serde_json::from_str::<SongMeta>(&text) {
-                    meta.folder_name = new_name;
-                    meta.song_number = Some(next_num);
-                    if let Ok(json) = serde_json::to_string_pretty(&meta) {
-                        let _ = fs::write(&meta_path, json);
-                    }
-                }
-            }
+        if rename_and_update_meta(&old_path, &new_path, &old_name, &new_name, next_num) {
+            did_migrate = true;
         }
+    }
+
+    if did_migrate || !lyrics_dir.join(INDEX_FILE).exists() {
+        write_library_index(lyrics_dir);
+    }
+}
+
+fn rename_and_update_meta(
+    old_path: &Path,
+    new_path: &Path,
+    old_name: &str,
+    new_name: &str,
+    song_num: u32,
+) -> bool {
+    if fs::rename(old_path, new_path).is_err() {
+        return false;
+    }
+    let meta_path = new_path.join(META_FILE);
+    let mut meta = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<SongMeta>(&t).ok())
+        .unwrap_or_else(|| {
+            let (artist, title) = parse_legacy_artist_title(old_name);
+            SongMeta {
+                title,
+                artist,
+                album: String::new(),
+                duration_ms: 0,
+                source: "local".to_string(),
+                source_id: None,
+                offset_ms: 0,
+                lyric_type: LyricType::Line,
+                folder_name: new_name.to_string(),
+                song_number: Some(song_num),
+                updated_at: Utc::now().to_rfc3339(),
+                cover_url: None,
+            }
+        });
+    meta.folder_name = new_name.to_string();
+    meta.song_number = Some(song_num);
+    if let Ok(json) = serde_json::to_string_pretty(&meta) {
+        let _ = fs::write(&meta_path, json);
+    }
+    true
+}
+
+/// Write `data/lyrics/index.json` mapping every 5-digit folder ID (`00001`, `00002`, ...) to its
+/// song metadata and companion-file availability so AI tools and fast lookups can read one file.
+pub fn write_library_index(lyrics_dir: &Path) {
+    let Ok(entries) = fs::read_dir(lyrics_dir) else {
+        return;
+    };
+    let mut index: BTreeMap<String, LibraryIndexEntry> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !path.join(LYRIC_FILE).exists() {
+            continue;
+        }
+        let folder_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let num = parse_folder_number(&folder_name).unwrap_or(0);
+        let meta = fs::read_to_string(path.join(META_FILE))
+            .ok()
+            .and_then(|t| serde_json::from_str::<SongMeta>(&t).ok());
+        let (title, artist, album, source, lyric_type, updated_at) = match meta {
+            Some(m) => (m.title, m.artist, m.album, m.source, m.lyric_type, m.updated_at),
+            None => (
+                folder_name.clone(),
+                String::new(),
+                String::new(),
+                "local".to_string(),
+                LyricType::Line,
+                String::new(),
+            ),
+        };
+        let has_trans = fs::read_to_string(path.join(TRANS_FILE))
+            .map(|s| !parse_companion_lrc(&s).is_empty())
+            .unwrap_or(false);
+        let has_ruby = path.join(RUBY_FILE).exists();
+        let has_roma = path.join(ROMA_FILE).exists();
+        index.insert(
+            folder_name.clone(),
+            LibraryIndexEntry {
+                id: folder_name,
+                song_number: num,
+                title,
+                artist,
+                album,
+                source,
+                lyric_type,
+                has_trans,
+                has_ruby,
+                has_roma,
+                updated_at,
+            },
+        );
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&index) {
+        let _ = fs::write(lyrics_dir.join(INDEX_FILE), json);
     }
 }
 
@@ -279,7 +429,7 @@ fn next_song_number(lyrics_dir: &Path) -> u32 {
                 continue;
             }
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if let Some((num, _)) = parse_folder_number(name) {
+                if let Some(num) = parse_folder_number(name) {
                     if num > max_num {
                         max_num = num;
                     }
@@ -291,33 +441,46 @@ fn next_song_number(lyrics_dir: &Path) -> u32 {
 }
 
 /// Find an existing song folder inside `lyrics_dir` matching `(artist, title)`.
+/// Checks `index.json` first (O(1) single-file read), then falls back to scanning folders.
 pub fn find_local_song_folder(lyrics_dir: &Path, artist: &str, title: &str) -> Option<PathBuf> {
+    let target_title = normalize_match_key(title);
+    let target_artist = normalize_match_key(artist);
+    if target_title.is_empty() {
+        return None;
+    }
+
+    // Fast path: consult `index.json`
+    if let Ok(idx_text) = fs::read_to_string(lyrics_dir.join(INDEX_FILE)) {
+        if let Ok(index) = serde_json::from_str::<BTreeMap<String, LibraryIndexEntry>>(&idx_text) {
+            for (folder_id, entry) in index {
+                let mt = normalize_match_key(&entry.title);
+                let ma = normalize_match_key(&entry.artist);
+                if mt == target_title
+                    && (target_artist.is_empty()
+                        || ma == target_artist
+                        || ma.contains(&target_artist)
+                        || target_artist.contains(&ma))
+                {
+                    let candidate = lyrics_dir.join(&folder_id);
+                    if candidate.join(LYRIC_FILE).exists() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: scan directory entries directly (also covers legacy unnumbered folders)
     let base_sanitized = sanitize_folder_name(artist, title);
     let direct = lyrics_dir.join(&base_sanitized);
     if direct.join(LYRIC_FILE).exists() {
         return Some(direct);
     }
 
-    let target_title = normalize_match_key(title);
-    let target_artist = normalize_match_key(artist);
-    let target_base_key = normalize_match_key(&base_sanitized);
-
     let entries = fs::read_dir(lyrics_dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_dir() || !path.join(LYRIC_FILE).exists() {
-            continue;
-        }
-        // Check stripped folder name match first (handles `042 - Artist - Title`)
-        if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
-            let stripped = parse_folder_number(fname)
-                .map(|(_, rest)| rest)
-                .unwrap_or(fname);
-            if !target_base_key.is_empty() && normalize_match_key(stripped) == target_base_key {
-                return Some(path);
-            }
-        }
-        if target_title.is_empty() {
             continue;
         }
         if let Ok(meta_text) = fs::read_to_string(path.join(META_FILE)) {
@@ -355,7 +518,7 @@ pub fn list_local_songs(lyrics_dir: &Path) -> Vec<SongMeta> {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let parsed_num = parse_folder_number(&folder_name).map(|(n, _)| n);
+        let parsed_num = parse_folder_number(&folder_name);
         if let Ok(meta_text) = fs::read_to_string(path.join(META_FILE)) {
             if let Ok(mut meta) = serde_json::from_str::<SongMeta>(&meta_text) {
                 meta.folder_name = folder_name;
@@ -365,9 +528,7 @@ pub fn list_local_songs(lyrics_dir: &Path) -> Vec<SongMeta> {
             }
         }
         list.push(SongMeta {
-            title: parse_folder_number(&folder_name)
-                .map(|(_, rest)| rest.to_string())
-                .unwrap_or_else(|| folder_name.clone()),
+            title: folder_name.clone(),
             artist: String::new(),
             album: String::new(),
             duration_ms: 0,
@@ -418,15 +579,13 @@ pub fn load_song_from_folder(folder: &Path) -> Result<LoadedSong, String> {
             offset_ms: parsed.offset_ms,
             lyric_type: parsed.lyric_type.unwrap_or(LyricType::Line),
             folder_name: folder_name.clone(),
-            song_number: parse_folder_number(&folder_name).map(|(n, _)| n),
+            song_number: parse_folder_number(&folder_name),
             updated_at: Utc::now().to_rfc3339(),
             cover_url: None,
         });
 
     meta.lyric_type = parsed.lyric_type.unwrap_or(meta.lyric_type);
-    meta.song_number = parse_folder_number(&folder_name)
-        .map(|(n, _)| n)
-        .or(meta.song_number);
+    meta.song_number = parse_folder_number(&folder_name).or(meta.song_number);
     meta.folder_name = folder_name;
 
     let trans_path = folder.join(TRANS_FILE);
@@ -484,18 +643,14 @@ pub fn save_song_bundle(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let num = parse_folder_number(&fname).map(|(n, _)| n);
+        let num = parse_folder_number(&fname);
         (fname, num)
-    } else if let Some((num, _)) = parse_folder_number(&meta.folder_name) {
-        (meta.folder_name.clone(), Some(num))
+    } else if is_pure_numeric_folder(&meta.folder_name) {
+        let num = parse_folder_number(&meta.folder_name);
+        (meta.folder_name.clone(), num)
     } else {
-        let base_name = if meta.folder_name.is_empty() {
-            sanitize_folder_name(&meta.artist, &meta.title)
-        } else {
-            meta.folder_name.clone()
-        };
         let num = next_song_number(lyrics_dir);
-        (format_numbered_folder(num, &base_name), Some(num))
+        (format_numbered_folder(num), Some(num))
     };
 
     meta.folder_name = folder_name.clone();
@@ -564,6 +719,7 @@ pub fn save_song_bundle(
         fs::write(&roma_path, roma_content).map_err(|e| e.to_string())?;
     }
 
+    write_library_index(lyrics_dir);
     Ok(folder)
 }
 
@@ -655,16 +811,69 @@ mod tests {
 
     #[test]
     fn test_folder_number_parsing_and_formatting() {
-        assert_eq!(parse_folder_number("001 - YOASOBI - 夜に駆ける"), Some((1, "YOASOBI - 夜に駆ける")));
-        assert_eq!(parse_folder_number("218 - yosumi - 夜梟"), Some((218, "yosumi - 夜梟")));
-        assert_eq!(parse_folder_number("1024 - Artist - Song"), Some((1024, "Artist - Song")));
+        assert_eq!(parse_folder_number("00001"), Some(1));
+        assert_eq!(parse_folder_number("00218"), Some(218));
+        assert_eq!(parse_folder_number("100000"), Some(100000));
+        assert_eq!(parse_folder_number("001 - YOASOBI - 夜に駆ける"), Some(1));
         assert_eq!(parse_folder_number("YOASOBI - 夜に駆ける"), None);
-        assert_eq!(parse_folder_number("000 - Invalid"), None);
+        assert_eq!(parse_folder_number("00000"), None);
 
-        assert_eq!(format_numbered_folder(7, "YOASOBI - 夜に駆ける"), "007 - YOASOBI - 夜に駆ける");
-        assert_eq!(
-            format_numbered_folder(12, "007 - YOASOBI - 夜に駆ける"),
-            "012 - YOASOBI - 夜に駆ける"
-        );
+        assert!(is_pure_numeric_folder("00001"));
+        assert!(is_pure_numeric_folder("100000"));
+        assert!(!is_pure_numeric_folder("001"));
+        assert!(!is_pure_numeric_folder("001 - YOASOBI - 夜に駆ける"));
+
+        assert_eq!(format_numbered_folder(7), "00007");
+        assert_eq!(format_numbered_folder(218), "00218");
+        assert_eq!(format_numbered_folder(100000), "100000");
+    }
+
+    #[test]
+    fn test_numeric_folder_migration_and_index_lookup() {
+        let base = std::env::temp_dir().join(format!(
+            "lrcstudio_test_index_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Interim numbered folder `001 - YOASOBI - 夜に駆ける`
+        let f1 = base.join("001 - YOASOBI - 夜に駆ける");
+        fs::create_dir_all(&f1).unwrap();
+        fs::write(f1.join(LYRIC_FILE), "[00:01.00]沈むように溶けてゆくように\n").unwrap();
+
+        // 2. Legacy unnumbered folder `Ado - 唱`
+        let f2 = base.join("Ado - 唱");
+        fs::create_dir_all(&f2).unwrap();
+        fs::write(f2.join(LYRIC_FILE), "[00:02.00]Na-na-na-na-na\n").unwrap();
+        fs::write(f2.join(TRANS_FILE), "[00:02.00]唱吧\n").unwrap();
+
+        // Trigger migration & index build
+        let songs = list_local_songs(&base);
+        assert_eq!(songs.len(), 2);
+        assert_eq!(songs[0].folder_name, "00001");
+        assert_eq!(songs[0].song_number, Some(1));
+        assert_eq!(songs[0].artist, "YOASOBI");
+        assert_eq!(songs[0].title, "夜に駆ける");
+
+        assert_eq!(songs[1].folder_name, "00002");
+        assert_eq!(songs[1].song_number, Some(2));
+        assert_eq!(songs[1].artist, "Ado");
+        assert_eq!(songs[1].title, "唱");
+
+        // Verify index.json exists and records companion files accurately
+        let idx_text = fs::read_to_string(base.join(INDEX_FILE)).unwrap();
+        let idx: BTreeMap<String, LibraryIndexEntry> = serde_json::from_str(&idx_text).unwrap();
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx["00001"].title, "夜に駆ける");
+        assert!(!idx["00001"].has_trans);
+        assert_eq!(idx["00002"].title, "唱");
+        assert!(idx["00002"].has_trans);
+
+        // Verify fast lookup via index.json
+        let found = find_local_song_folder(&base, "Ado", "唱").unwrap();
+        assert_eq!(found.file_name().unwrap().to_str().unwrap(), "00002");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1028,7 +1028,7 @@ export default function App() {
                       <div className="lib-item-title">
                         {item.song_number != null && (
                           <span className="lib-num">
-                            #{String(item.song_number).padStart(3, "0")}
+                            #{String(item.song_number).padStart(5, "0")}
                           </span>
                         )}
                         {item.title}
@@ -1541,7 +1541,9 @@ export default function App() {
                 <div className="card">
                   <div className="card-title">
                     <span>
-                      {fmt(t.filesCardTitle, { folder: song.meta.folder_name })}
+                      {fmt(t.filesCardTitle, {
+                        folder: `${song.meta.folder_name} · ${song.meta.title}`,
+                      })}
                     </span>
                     <div style={{ display: "flex", gap: 6 }}>
                       <button

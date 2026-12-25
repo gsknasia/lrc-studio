@@ -47,12 +47,13 @@
 - **Anti-Mismatch Scoring**: Ranks candidates by artist priority → duration proximity → album verification, ignores compilation placeholders (`Various Artists`, `群星`, etc.), and filters out unsynced/instrumental placeholders.
 
 ### 3. AI-Friendly Local Multi-File Storage & Hot Reload
-Every track is stored as plain text under `data/lyrics/<Artist - Title>/` with real-time **`notify` file watching** (save in any external editor or let an AI edit the file and see changes immediately):
+Every track is stored as plain text under sequential 5-digit numeric folders (`data/lyrics/00001/`, `00002/`, … ordered oldest → newest, auto-expanding past `99999`) with a master `data/lyrics/index.json` catalog so you or an AI can easily reference songs by ID, plus real-time **`notify` file watching** (save in any external editor or let an AI edit the file and see changes immediately):
 
 ```text
 data/lyrics/
+├── index.json                   # Master song catalog (ID → title, artist, album, lyric type, files)
 ├── custom_readings.toml         # Global custom Kanji furigana overrides
-└── YOASOBI - 夜に駆ける/
+└── 00001/                       # Sequential 5-digit song ID (oldest → newest)
     ├── lyric.lrc                # Primary lyrics (Enhanced LRC verbatim or standard LRC)
     ├── trans.lrc                # Clean line-level translation (one-click AI template & clipboard copy)
     ├── ruby.lrc                 # Japanese furigana in human/AI-readable {漢字|かんじ} syntax

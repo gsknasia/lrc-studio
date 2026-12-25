@@ -22,7 +22,7 @@ use crate::storage::{
     append_search_log, export_ai_translation_template, find_local_song_folder, list_local_songs,
     load_custom_readings, load_song_from_folder, sanitize_folder_name, save_roma_file,
     save_ruby_file, save_settings, save_song_bundle, search_log_path, update_song_offset,
-    upsert_custom_reading, LYRIC_FILE, ROMA_FILE, RUBY_FILE, TRANS_FILE,
+    upsert_custom_reading, write_library_index, LYRIC_FILE, ROMA_FILE, RUBY_FILE, TRANS_FILE,
 };
 
 pub struct AppState {
@@ -568,6 +568,8 @@ fn reload_after_edit(
     state: &AppState,
     folder: &Path,
 ) -> Result<LoadedSong, String> {
+    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+    write_library_index(&lyrics_dir);
     let reloaded = load_song_from_folder(folder)?;
     let is_playing_song = state
         .current_song
@@ -580,7 +582,6 @@ fn reload_after_edit(
     if is_playing_song {
         broadcast_library_and_song(app, state, Some(reloaded.clone()));
     } else {
-        let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
         let lib = list_local_songs(&lyrics_dir);
         let _ = app.emit("library-updated", &lib);
     }
