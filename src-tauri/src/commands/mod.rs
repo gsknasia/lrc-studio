@@ -17,7 +17,10 @@ use crate::model::{
 };
 use crate::player::PlayerMonitor;
 use crate::sources;
-use crate::sources::qqmusic::{looks_like_qrc, parse_qrc_content};
+use crate::sources::qqmusic::{
+    extract_qrc_lyric_content, extract_qrc_meta_tags, looks_like_qrc, parse_qrc_content,
+};
+use crate::sources::qrc_decrypt::{decrypt_qrc_bytes, decrypt_qrc_hex};
 use crate::storage::{
     append_search_log, export_ai_translation_template, find_local_song_folder, list_local_songs,
     load_custom_readings, load_song_from_folder, sanitize_folder_name, save_roma_file,
@@ -470,6 +473,45 @@ pub async fn apply_search_candidate(
     Ok(loaded)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DecryptedQrcPayload {
+    pub content: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub line_count: usize,
+    pub is_verbatim: bool,
+}
+
+/// Decrypt a local `.qrc` file (supports QQ Music PC local cache QMC1 + 11B header + 3DES + Zlib,
+/// raw 3DES + Zlib, hex-encoded QRC, or plaintext QRC/XML) and extract clean QRC text & metadata.
+#[tauri::command]
+pub fn decrypt_local_qrc(bytes: Vec<u8>) -> Result<DecryptedQrcPayload, String> {
+    let decrypted = decrypt_qrc_bytes(&bytes)?;
+    let content = extract_qrc_lyric_content(&decrypted);
+    let (title, artist, album) = extract_qrc_meta_tags(&content);
+    let (line_count, is_verbatim) = if looks_like_qrc(&content) {
+        let lines = parse_qrc_content(&content);
+        let has_words = lines.iter().any(|l| !l.words.is_empty());
+        (lines.len(), has_words)
+    } else {
+        let parsed = parse_lrc(&content);
+        let is_v = matches!(parsed.lyric_type, Some(LyricType::Verbatim));
+        (parsed.lines.len(), is_v)
+    };
+    if line_count == 0 {
+        return Err("QRC 解密后未发现有效歌词行，请确认该文件为有效的 QQ 音乐 QRC 歌词".to_string());
+    }
+    Ok(DecryptedQrcPayload {
+        content,
+        title,
+        artist,
+        album,
+        line_count,
+        is_verbatim,
+    })
+}
+
 #[tauri::command]
 pub fn import_local_lrc(
     app: AppHandle,
@@ -482,14 +524,36 @@ pub fn import_local_lrc(
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
     let snap = state.player.snapshot();
 
-    let (mut lines, lyric_type, source_name) = if looks_like_qrc(&raw_content) {
+    // Auto-decrypt hex-encoded QRC and unwrap `<QrcInfos ... LyricContent="..."/>` XML if pasted directly
+    let trimmed_raw = raw_content.trim();
+    let unwrapped = if trimmed_raw.len() >= 32
+        && trimmed_raw.len() % 2 == 0
+        && trimmed_raw.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        match decrypt_qrc_hex(trimmed_raw) {
+            Ok(dec) => extract_qrc_lyric_content(&dec),
+            Err(_) => raw_content.clone(),
+        }
+    } else if trimmed_raw.contains("LyricContent=") {
+        extract_qrc_lyric_content(trimmed_raw)
+    } else {
+        raw_content.clone()
+    };
+
+    let (mut lines, lyric_type, source_name) = if looks_like_qrc(&unwrapped) {
+        let parsed_qrc = parse_qrc_content(&unwrapped);
+        let is_verbatim = parsed_qrc.iter().any(|l| !l.words.is_empty());
         (
-            parse_qrc_content(&raw_content),
-            LyricType::Verbatim,
+            parsed_qrc,
+            if is_verbatim {
+                LyricType::Verbatim
+            } else {
+                LyricType::Line
+            },
             "local-qrc".to_string(),
         )
     } else {
-        let parsed = parse_lrc(&raw_content);
+        let parsed = parse_lrc(&unwrapped);
         (
             parsed.lines,
             parsed.lyric_type.unwrap_or(LyricType::Line),

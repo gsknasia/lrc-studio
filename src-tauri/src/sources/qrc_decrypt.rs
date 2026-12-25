@@ -275,6 +275,63 @@ fn tripledes_encrypt_blocks(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// QQ Music QMC1 8x7 static seed map used to obfuscate local cached `.qrc` files.
+const QMC1_SEED_MAP: [[u8; 7]; 8] = [
+    [0x4a, 0xd6, 0xca, 0x90, 0x67, 0xf7, 0x52],
+    [0x5e, 0x95, 0x23, 0x9f, 0x13, 0x11, 0x7e],
+    [0x47, 0x74, 0x3d, 0x90, 0xaa, 0x3f, 0x51],
+    [0xc6, 0x09, 0xd5, 0x9f, 0xfa, 0x66, 0xf9],
+    [0xf3, 0xd6, 0xa1, 0x90, 0xa0, 0xf7, 0xf0],
+    [0x1d, 0x95, 0xde, 0x9f, 0x84, 0x11, 0xf4],
+    [0x0e, 0x74, 0xbb, 0x90, 0xbc, 0x3f, 0x92],
+    [0x00, 0x09, 0x5b, 0x9f, 0x62, 0x66, 0xa1],
+];
+
+/// De-obfuscate QQ Music QMC1 static XOR layer (used on local cached `_qm.qrc` / `.qrc` files).
+pub fn qmc1_decrypt(data: &[u8]) -> Vec<u8> {
+    let mut table = [0u8; 128];
+    let mut x: i32 = -1;
+    let mut y: i32 = 8;
+    let mut dx: i32 = 1;
+    for slot in &mut table {
+        let ret = if x < 0 {
+            dx = 1;
+            y = (8 - y) % 8;
+            0xc3
+        } else if x > 6 {
+            dx = -1;
+            y = 7 - y;
+            0xd8
+        } else {
+            QMC1_SEED_MAP[y as usize][x as usize]
+        };
+        x += dx;
+        *slot = ret;
+    }
+
+    data.iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            let idx = if i > 0x7fff { i % 0x7fff } else { i };
+            b ^ table[idx % 128]
+        })
+        .collect()
+}
+
+fn try_3des_zlib(data: &[u8]) -> Option<String> {
+    let aligned_len = (data.len() / 8) * 8;
+    if aligned_len < 8 {
+        return None;
+    }
+    let decrypted = tripledes_decrypt_blocks(&data[..aligned_len]);
+    let mut decoder = ZlibDecoder::new(decrypted.as_slice());
+    let mut xml = String::new();
+    if decoder.read_to_string(&mut xml).is_ok() && !xml.is_empty() {
+        return Some(xml.trim_start_matches('\u{feff}').to_string());
+    }
+    None
+}
+
 /// Decrypt a hex-encoded QRC payload from QQ Music API (`lyric`, `trans`, or `roma` fields).
 pub fn decrypt_qrc_hex(hex_str: &str) -> Result<String, String> {
     let cleaned = hex_str.trim();
@@ -288,32 +345,72 @@ pub fn decrypt_qrc_hex(hex_str: &str) -> Result<String, String> {
     decrypt_qrc_bytes(&bytes)
 }
 
-/// Decrypt raw encrypted QRC bytes (handles optional 11-byte local cache prefix if present).
+/// Decrypt raw QRC bytes, automatically supporting:
+/// 1. Plaintext UTF-8 QRC / XML / LRC
+/// 2. ASCII hex-encoded encrypted QRC (from QQ Music API)
+/// 3. QQ Music PC local cache `.qrc` (`QMC1 static XOR` -> 11-byte `[offset:0]\n` header -> `3DES` -> `Zlib`)
+/// 4. Raw `3DES + Zlib` bytes (with or without an 11-byte header)
 pub fn decrypt_qrc_bytes(raw: &[u8]) -> Result<String, String> {
     if raw.is_empty() {
         return Ok(String::new());
     }
 
-    let candidates: Vec<&[u8]> = if raw.len() > 11 && raw.len() % 8 != 0 && (raw.len() - 11) % 8 == 0 {
-        vec![&raw[11..], raw]
-    } else {
-        vec![raw]
-    };
-
-    for data in candidates {
-        let aligned_len = (data.len() / 8) * 8;
-        if aligned_len < 8 {
-            continue;
+    // 1. Plaintext UTF-8 or ASCII hex payload
+    if let Ok(as_text) = std::str::from_utf8(raw) {
+        let trimmed = as_text.trim_start_matches('\u{feff}').trim();
+        if trimmed.starts_with('[')
+            || trimmed.starts_with("<?xml")
+            || trimmed.starts_with("<QrcInfos")
+            || trimmed.contains("LyricContent=")
+        {
+            return Ok(trimmed.to_string());
         }
-        let decrypted = tripledes_decrypt_blocks(&data[..aligned_len]);
-        let mut decoder = ZlibDecoder::new(decrypted.as_slice());
-        let mut xml = String::new();
-        if decoder.read_to_string(&mut xml).is_ok() && !xml.is_empty() {
-            return Ok(xml.trim_start_matches('\u{feff}').to_string());
+        if trimmed.len() >= 16
+            && trimmed.len() % 2 == 0
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            if let Ok(decoded) = hex::decode(trimmed) {
+                if let Some(res) = try_3des_zlib(&decoded) {
+                    return Ok(res);
+                }
+            }
         }
     }
 
-    Err("QRC 3DES+Zlib 解密失败：未能还原有效的压缩流".to_string())
+    // 2. QQ Music local cache format: QMC1 static XOR + 11-byte `[offset:0]\n` header + 3DES + Zlib
+    let qmc1 = qmc1_decrypt(raw);
+    if qmc1.starts_with(b"[offset:") {
+        if let Some(nl) = qmc1.iter().position(|&b| b == b'\n') {
+            if let Some(res) = try_3des_zlib(&qmc1[nl + 1..]) {
+                return Ok(res);
+            }
+        }
+    }
+    if qmc1.len() > 11 {
+        if let Some(res) = try_3des_zlib(&qmc1[11..]) {
+            return Ok(res);
+        }
+    }
+    if let Some(res) = try_3des_zlib(&qmc1) {
+        return Ok(res);
+    }
+
+    // 3. Raw 3DES + Zlib (with optional 11-byte prefix)
+    if raw.len() > 11 && raw.len() % 8 != 0 && (raw.len() - 11) % 8 == 0 {
+        if let Some(res) = try_3des_zlib(&raw[11..]) {
+            return Ok(res);
+        }
+    }
+    if let Some(res) = try_3des_zlib(raw) {
+        return Ok(res);
+    }
+    if raw.len() > 11 {
+        if let Some(res) = try_3des_zlib(&raw[11..]) {
+            return Ok(res);
+        }
+    }
+
+    Err("QRC 解密失败：未能识别为有效的本地加密 QRC（QMC1/3DES/Zlib）或明文格式".to_string())
 }
 
 #[cfg(test)]
@@ -336,5 +433,37 @@ mod tests {
         let hex_payload = hex::encode_upper(&encrypted);
         let decrypted = decrypt_qrc_hex(&hex_payload).expect("should decrypt");
         assert_eq!(decrypted, sample_xml);
+
+        // Also test local QQ Music cache roundtrip: `[offset:0]\n` + 3DES + QMC1 XOR
+        let mut local_plain = Vec::from(&b"[offset:0]\n"[..]);
+        local_plain.extend_from_slice(&encrypted);
+        let local_encrypted = qmc1_decrypt(&local_plain); // XOR is symmetric
+        assert_eq!(
+            &local_encrypted[..11],
+            &[0x98, 0x25, 0xb0, 0xac, 0xe3, 0x02, 0x83, 0x68, 0xe8, 0xfc, 0x6c]
+        );
+        let local_decrypted = decrypt_qrc_bytes(&local_encrypted).expect("should decrypt local qrc");
+        assert_eq!(local_decrypted, sample_xml);
+    }
+
+    #[test]
+    fn test_decrypt_external_qrc_sample_if_env_set() {
+        let Ok(path) = std::env::var("LRCSTUDIO_TEST_QRC") else {
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("failed to read sample qrc");
+        let xml = decrypt_qrc_bytes(&bytes).expect("failed to decrypt real local qrc");
+        let content = crate::sources::qqmusic::extract_qrc_lyric_content(&xml);
+        let lines = crate::sources::qqmusic::parse_qrc_content(&content);
+        assert!(!lines.is_empty(), "decrypted qrc yielded 0 lines");
+        println!(
+            "DECRYPTED_OK lines={} verbatim={} first_line={:?}",
+            lines.len(),
+            lines.iter().any(|l| !l.words.is_empty()),
+            lines.first().map(|l| &l.text)
+        );
+        for l in lines.iter().take(5) {
+            println!("  [{}ms] {} (words={})", l.start_ms, l.text, l.words.len());
+        }
     }
 }

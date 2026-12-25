@@ -650,7 +650,7 @@ fn extract_xml_cdata(xml: &str, tag: &str) -> Option<String> {
     Some(cleaned.trim().to_string())
 }
 
-fn extract_qrc_lyric_content(text: &str) -> String {
+pub fn extract_qrc_lyric_content(text: &str) -> String {
     if !text.contains("LyricContent=") {
         return text.to_string();
     }
@@ -662,6 +662,33 @@ fn extract_qrc_lyric_content(text: &str) -> String {
         }
     }
     text.to_string()
+}
+
+/// Extract `[ti:...]`, `[ar:...]`, `[al:...]` metadata tags from QRC text if present.
+pub fn extract_qrc_meta_tags(content: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut ti = None;
+    let mut ar = None;
+    let mut al = None;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("[ti:").and_then(|s| s.strip_suffix(']')) {
+            let v = rest.trim();
+            if !v.is_empty() {
+                ti = Some(v.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("[ar:").and_then(|s| s.strip_suffix(']')) {
+            let v = rest.trim();
+            if !v.is_empty() {
+                ar = Some(v.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("[al:").and_then(|s| s.strip_suffix(']')) {
+            let v = rest.trim();
+            if !v.is_empty() {
+                al = Some(v.to_string());
+            }
+        }
+    }
+    (ti, ar, al)
 }
 
 fn unescape_xml(s: &str) -> String {
@@ -812,7 +839,11 @@ pub fn parse_qrc_content(content: &str) -> Vec<LyricLine> {
         }
 
         if plain.trim().is_empty() {
-            continue;
+            let fallback = body.trim();
+            if fallback.is_empty() {
+                continue;
+            }
+            plain = fallback.to_string();
         }
 
         lines.push(LyricLine {

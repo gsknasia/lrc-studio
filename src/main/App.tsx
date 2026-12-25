@@ -658,19 +658,76 @@ export default function App() {
     }
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const parseFileNameMeta = (fileName: string): { artist?: string; title?: string } => {
+    const stem = fileName
+      .replace(/\.(lrc|qrc|txt)$/i, "")
+      .replace(/\s*-\s*_qm$/i, "")
+      .replace(/_qm$/i, "")
+      .replace(/\s*-\s*\d+\s*$/i, "")
+      .trim();
+    if (!stem) return {};
+    const sepIdx = stem.indexOf(" - ");
+    if (sepIdx > 0) {
+      const artist = stem.slice(0, sepIdx).trim();
+      const title = stem.slice(sepIdx + 3).trim();
+      return { artist: artist || undefined, title: title || undefined };
+    }
+    return { title: stem };
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset input value so selecting the same file again still triggers onChange
+    e.target.value = "";
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        setImportText(reader.result);
-        if (!importTitle) {
-          setImportTitle(file.name.replace(/\.(lrc|qrc|txt)$/i, ""));
+
+    const guessed = parseFileNameMeta(file.name);
+    const isQrc = /\.qrc$/i.test(file.name);
+
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+
+      // Check if file is binary or `.qrc`: route through Rust local QRC decryptor (supports QMC1+11B+3DES+Zlib, raw 3DES, hex, or plaintext)
+      let hasBinary = false;
+      for (let i = 0; i < Math.min(bytes.length, 256); i++) {
+        const b = bytes[i];
+        if (b === 0 || (b < 0x09) || (b > 0x0d && b < 0x20)) {
+          hasBinary = true;
+          break;
         }
       }
-    };
-    reader.readAsText(file, "utf-8");
+
+      if (isQrc || hasBinary) {
+        const res = await invoke<{
+          content: string;
+          title?: string | null;
+          artist?: string | null;
+          album?: string | null;
+          line_count: number;
+          is_verbatim: boolean;
+        }>("decrypt_local_qrc", { bytes: Array.from(bytes) });
+        setImportText(res.content);
+        if (!importTitle) {
+          setImportTitle(res.title || guessed.title || "");
+        }
+        if (!importArtist) {
+          setImportArtist(res.artist || guessed.artist || "");
+        }
+        showToast(fmt(t.toastQrcDecrypted, { count: res.line_count }));
+      } else {
+        const text = new TextDecoder("utf-8").decode(bytes);
+        setImportText(text);
+        if (!importTitle && guessed.title) {
+          setImportTitle(guessed.title);
+        }
+        if (!importArtist && guessed.artist) {
+          setImportArtist(guessed.artist);
+        }
+      }
+    } catch (err) {
+      showToast(fmt(t.toastQrcDecryptFailed, { err: String(err) }));
+    }
   };
 
   const syncAfterEdit = (reloaded: LoadedSong) => {

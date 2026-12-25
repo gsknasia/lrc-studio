@@ -76,6 +76,7 @@ pub fn run() {
             commands::search_lyrics_online,
             commands::preview_search_candidate,
             commands::apply_search_candidate,
+            commands::decrypt_local_qrc,
             commands::import_local_lrc,
             commands::inspect_local_song,
             commands::load_local_song,
