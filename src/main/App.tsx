@@ -1025,7 +1025,14 @@ export default function App() {
                           )
                       }
                     >
-                      <div className="lib-item-title">
+                      <div
+                        className="lib-item-title"
+                        title={
+                          item.song_number != null
+                            ? `#${String(item.song_number).padStart(5, "0")} ${item.title}`
+                            : item.title
+                        }
+                      >
                         {item.song_number != null && (
                           <span className="lib-num">
                             #{String(item.song_number).padStart(5, "0")}
@@ -1034,8 +1041,13 @@ export default function App() {
                         {item.title}
                       </div>
                       <div className="lib-item-sub">
-                        <span>{item.artist || t.unknownArtist}</span>
-                        <span>
+                        <span
+                          className="lib-item-artist"
+                          title={item.artist || t.unknownArtist}
+                        >
+                          {item.artist || t.unknownArtist}
+                        </span>
+                        <span className="lib-item-type">
                           {item.lyric_type === "verbatim"
                             ? t.lyricTypeVerbatim
                             : t.lyricTypeLine}

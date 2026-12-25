@@ -291,6 +291,8 @@ select {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+  overflow: hidden;
   padding: 10px 14px;
   gap: 8px;
 }
@@ -308,7 +310,9 @@ select {
 
 .library-list {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -318,6 +322,11 @@ select {
 .lib-row {
   display: flex;
   align-items: stretch;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  flex-shrink: 0;
+  overflow: hidden;
   gap: 2px;
   border-radius: 8px;
   border: 1px solid transparent;
@@ -350,8 +359,11 @@ select {
 }
 
 .lib-item {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-width: 0;
+  overflow: hidden;
   text-align: left;
   background: transparent;
   border: none;
@@ -462,6 +474,8 @@ select {
 }
 
 .lib-item-title {
+  width: 100%;
+  min-width: 0;
   font-weight: 600;
   font-size: 12px;
   white-space: nowrap;
@@ -470,11 +484,29 @@ select {
 }
 
 .lib-item-sub {
+  width: 100%;
+  min-width: 0;
   font-size: 11px;
   color: var(--muted);
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 6px;
   margin-top: 2px;
+}
+
+.lib-item-artist {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lib-item-type {
+  flex-shrink: 0;
+  white-space: nowrap;
+  opacity: 0.85;
 }
 
 /* Main workspace */
