@@ -386,7 +386,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           const targetBlur =
             !useBlur || isFocus || isHover
               ? 0
-              : Math.min(3.2, dist === 1 ? 0.85 : dist === 2 ? 1.8 : 2.8);
+              : Math.min(4.6, dist === 1 ? 1.6 : dist === 2 ? 3.0 : 4.4);
 
           if (isFirstFrame) {
             // Snap cleanly on initial frame so entering Viewing Mode mid-song NEVER causes a line pileup!
@@ -432,6 +432,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           if (!el || !sp) continue;
 
           const isRealActive = i === realActive;
+          const isFocus = i === focusIdx;
+          el.classList.toggle("is-active", isFocus);
           el.style.transform = `translate3d(0, ${sp.y.toFixed(2)}px, 0) scale(${sp.scale.toFixed(4)})`;
           el.style.opacity = sp.opacity.toFixed(3);
           el.style.filter = sp.blur > 0.08 ? `blur(${sp.blur.toFixed(2)}px)` : "none";
