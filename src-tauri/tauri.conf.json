@@ -15,10 +15,10 @@
         "label": "main",
         "title": "LrcStudio",
         "url": "index.html",
-        "width": 1120,
+        "width": 1180,
         "height": 760,
-        "minWidth": 860,
-        "minHeight": 580,
+        "minWidth": 1024,
+        "minHeight": 700,
         "resizable": true,
         "center": true
       },

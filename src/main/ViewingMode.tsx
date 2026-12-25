@@ -151,13 +151,10 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const hoveredIdxRef = useRef<number>(-1);
   const peekIdxRef = useRef<{ idx: number; until: number } | null>(null);
 
-  // Direct DOM refs for progress bars & clocks so 120fps loop causes ZERO React re-renders!
+  // Direct DOM refs for progress bar & clock so 120fps loop causes ZERO React re-renders!
   const dProgFillRef = useRef<HTMLDivElement | null>(null);
-  const pProgFillRef = useRef<HTMLDivElement | null>(null);
   const dCurTimeRef = useRef<HTMLSpanElement | null>(null);
-  const pCurTimeRef = useRef<HTMLSpanElement | null>(null);
   const dRemTimeRef = useRef<HTMLSpanElement | null>(null);
-  const pRemTimeRef = useRef<HTMLSpanElement | null>(null);
 
   const [controlsOpen, setControlsOpen] = useState(false);
   const [blurEnabled, setBlurEnabled] = useState(true);
@@ -237,11 +234,10 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       }
       const posMs = Math.max(0, rawPos + c.effectiveOffsetMs);
 
-      // Update progress bars & timers without React state churn
+      // Update progress bar & timers without React state churn
       const dur = c.durationMs;
       const pct = dur > 0 ? Math.min(100, (rawPos / dur) * 100) : 0;
       if (dProgFillRef.current) dProgFillRef.current.style.width = `${pct.toFixed(2)}%`;
-      if (pProgFillRef.current) pProgFillRef.current.style.width = `${pct.toFixed(2)}%`;
 
       const secNow = Math.floor(rawPos / 1000);
       if (secNow !== lastTimeTextSec) {
@@ -249,9 +245,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         const curStr = formatTimeClock(rawPos);
         const remStr = dur > 0 ? `-${formatTimeClock(Math.max(0, dur - rawPos))}` : "--:--";
         if (dCurTimeRef.current) dCurTimeRef.current.textContent = curStr;
-        if (pCurTimeRef.current) pCurTimeRef.current.textContent = curStr;
         if (dRemTimeRef.current) dRemTimeRef.current.textContent = remStr;
-        if (pRemTimeRef.current) pRemTimeRef.current.textContent = remStr;
       }
 
       const vp = viewportRef.current;
@@ -287,13 +281,13 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           acc += h + gap;
         }
 
-        // Adaptive vertical anchor:
-        // - Small / compact landscape or portrait -> upper-middle (~34%)
-        // - Large / maximized window -> centered (~48%)
-        const wFactor = Math.max(0, Math.min(1, (shellW - 920) / 260));
-        const hFactor = Math.max(0, Math.min(1, (shellH - 600) / 160));
+        // Adaptive vertical anchor (landscape):
+        // - Compact landscape (~1024x700) -> upper-middle (~36%)
+        // - Large / maximized window (>=1280x820) -> centered (~48%)
+        const wFactor = Math.max(0, Math.min(1, (shellW - 1040) / 260));
+        const hFactor = Math.max(0, Math.min(1, (shellH - 700) / 140));
         const largeFactor = Math.min(wFactor, hFactor);
-        const anchorRatio = 0.34 + (0.48 - 0.34) * largeFactor;
+        const anchorRatio = 0.36 + (0.48 - 0.36) * largeFactor;
         const anchorY = vpH * anchorRatio - (heights[focusIdx] || 76) * 0.5;
         const baseShift = anchorY - (cumY[focusIdx] || 0);
         const elapsedSinceSwitch = now - switchAtRef.current;
@@ -473,56 +467,9 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         </button>
       </div>
 
-      {/* Adaptive Responsive Grid (Landscape Fig 3 <-> Portrait Fig 4) */}
+      {/* Landscape Viewing Grid */}
       <div className="vm-grid">
-        {/* Portrait Compact Header (< 720px) */}
-        <div className="vm-portrait-header-wrap">
-          <div className="vm-portrait-header">
-            <div className="vm-portrait-meta">
-              <div className="vm-cover-sm">
-                {coverSrc && !coverFailed ? (
-                  <img
-                    src={coverSrc}
-                    alt=""
-                    referrerPolicy="no-referrer"
-                    onError={onCoverError}
-                  />
-                ) : (
-                  <Music2 size={20} />
-                )}
-              </div>
-              <div className="vm-portrait-texts">
-                <div className="vm-title-sm">{titleText}</div>
-                <div className="vm-artist-sm">{artistText}</div>
-              </div>
-            </div>
-            <div className="vm-portrait-actions">
-              <button
-                type="button"
-                className={`vm-icon-btn sm ${controlsOpen ? "active" : ""}`}
-                title={controlsOpen ? t.hidePreviewBtn : t.navSettings}
-                onClick={() => setControlsOpen((v) => !v)}
-              >
-                {controlsOpen ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
-              </button>
-              <button
-                type="button"
-                className="vm-icon-btn sm close"
-                title={t.switchToEditBtn}
-                onClick={onExitViewing}
-              >
-                <X size={14} />
-              </button>
-            </div>
-          </div>
-          {controlsOpen && (
-            <div className="vm-portrait-drawer">
-              {controlButtons}
-            </div>
-          )}
-        </div>
-
-        {/* Landscape Left Artwork & Progress Column (>= 720px) */}
+        {/* Left Artwork & Progress Column */}
         <div className="vm-left-col">
           <div className={`vm-cover-lg ${player && !player.is_playing ? "paused" : ""}`}>
             {coverSrc && !coverFailed ? (
@@ -670,17 +617,6 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
               </div>
             ))
           )}
-        </div>
-
-        {/* Portrait Compact Footer (< 720px) */}
-        <div className="vm-portrait-footer">
-          <div className="vm-prog-track">
-            <div ref={pProgFillRef} className="vm-prog-fill" />
-          </div>
-          <div className="vm-prog-times">
-            <span ref={pCurTimeRef}>00:00</span>
-            <span ref={pRemTimeRef}>--:--</span>
-          </div>
         </div>
       </div>
     </div>
