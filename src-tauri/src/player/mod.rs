@@ -56,6 +56,22 @@ impl Default for ClockAnchor {
     }
 }
 
+/// Lightweight player snapshot without cloning the multi-hundred-KB base64 cover art string.
+#[derive(Debug, Clone)]
+pub struct LightPlayerSnapshot {
+    pub connected: bool,
+    pub app_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub is_playing: bool,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub has_timeline: bool,
+    pub thumbnail_len: usize,
+    pub smtc_sessions: Vec<String>,
+}
+
 pub struct PlayerMonitor {
     anchor: Arc<Mutex<ClockAnchor>>,
 }
@@ -81,6 +97,32 @@ impl PlayerMonitor {
     pub fn set_preferred_filter(&self, filter: String) {
         if let Ok(mut guard) = self.anchor.lock() {
             guard.preferred_filter = filter;
+        }
+    }
+
+    /// Return a lightweight snapshot without cloning `thumbnail_data_url` (zero heap churn per tick!).
+    pub fn snapshot_light(&self) -> LightPlayerSnapshot {
+        let guard = self.anchor.lock().unwrap();
+        let mut pos = guard.base_position_ms;
+        if guard.connected && guard.is_playing && !guard.awaiting_zero_reset {
+            let elapsed = guard.anchor_instant.elapsed().as_millis() as u64;
+            pos = pos.saturating_add(elapsed);
+            if guard.duration_ms > 0 && pos > guard.duration_ms {
+                pos = guard.duration_ms;
+            }
+        }
+        LightPlayerSnapshot {
+            connected: guard.connected,
+            app_id: guard.app_id.clone(),
+            title: guard.title.clone(),
+            artist: guard.artist.clone(),
+            album: guard.album.clone(),
+            is_playing: guard.is_playing,
+            position_ms: pos,
+            duration_ms: guard.duration_ms,
+            has_timeline: guard.has_timeline,
+            thumbnail_len: guard.thumbnail_data_url.as_ref().map(|s| s.len()).unwrap_or(0),
+            smtc_sessions: guard.smtc_sessions.clone(),
         }
     }
 

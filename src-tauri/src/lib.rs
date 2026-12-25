@@ -291,30 +291,29 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
-            // 4. Warm up Japanese annotator (JMdictFurigana + Lindera IPADIC) on a delayed
-            // background thread so main & overlay windows + SMTC appear instantaneously!
-            std::thread::Builder::new()
-                .name("annotator-warmup".to_string())
-                .spawn(|| {
-                    std::thread::sleep(Duration::from_millis(1200));
-                    tauri::async_runtime::block_on(annotator::init_annotator_async());
-                })
-                .ok();
+            // 4. Japanese annotator (JMdictFurigana + Lindera IPADIC) is initialized lazily
+            //    on the first Japanese song that actually requires furigana generation,
+            //    keeping idle RAM low when playing already-saved or non-Japanese tracks!
 
-            // 5. Spawn 50ms SMTC sync & auto-track-change lyric loader loop
-            // Includes a brief 250ms debounce on track switch so SMTC EndTime (duration)
-            // finishes updating before searching online.
+            // 5. Spawn adaptive SMTC sync & auto-track-change lyric loader loop:
+            //    - Uses `snapshot_light()` so the base64 cover art string is NEVER cloned on ticks.
+            //    - Emits `player-tick` immediately on state/seek changes, at ~5Hz while playing
+            //      (frontends interpolate locally via `clockRef`), and at 1Hz when paused/idle.
             let tick_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut last_meta_sig = String::new();
+                let mut last_tick_state_sig = String::new();
+                let mut last_emit_at = Instant::now() - Duration::from_secs(5);
+                let mut last_emit_pos_ms: u64 = 0;
+                let mut last_emit_playing = false;
                 let mut pending_track: Option<(String, String, String, String, String, u64, Instant)> =
                     None;
                 let mut prev_track_duration_ms: u64 = 0;
 
                 loop {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                     let state = tick_handle.state::<AppState>();
-                    let snap = state.player.snapshot();
+                    let snap = state.player.snapshot_light();
                     let active_player_key = model::detect_player_key(&snap.app_id).to_string();
                     let global_off = state
                         .settings
@@ -328,22 +327,56 @@ pub fn run() {
                         .as_ref()
                         .map(|s| s.meta.offset_ms)
                         .unwrap_or(0);
+                    let eff_off = global_off + song_off;
 
-                    let tick = PlayerTickPayload {
-                        connected: snap.connected,
-                        app_id: snap.app_id.clone(),
-                        active_player_key,
-                        title: snap.title.clone(),
-                        artist: snap.artist.clone(),
-                        album: snap.album.clone(),
-                        is_playing: snap.is_playing,
-                        position_ms: snap.position_ms,
-                        duration_ms: snap.duration_ms,
-                        has_timeline: snap.has_timeline,
-                        player_global_offset_ms: global_off,
-                        effective_offset_ms: global_off + song_off,
+                    let state_sig = format!(
+                        "{}|{}|{}|{}|{}|{}|{}|{}",
+                        snap.connected,
+                        snap.is_playing,
+                        snap.app_id,
+                        snap.title,
+                        snap.artist,
+                        snap.duration_ms,
+                        snap.has_timeline,
+                        eff_off
+                    );
+                    let elapsed_ms = last_emit_at.elapsed().as_millis() as u64;
+                    let expected_pos = if last_emit_playing {
+                        last_emit_pos_ms.saturating_add(elapsed_ms)
+                    } else {
+                        last_emit_pos_ms
                     };
-                    let _ = tick_handle.emit("player-tick", &tick);
+                    let pos_drift = (snap.position_ms as i64 - expected_pos as i64).abs();
+                    let state_changed = state_sig != last_tick_state_sig;
+                    let seek_detected = pos_drift > 120;
+                    let due_interval = if snap.connected && snap.is_playing {
+                        elapsed_ms >= 200
+                    } else {
+                        elapsed_ms >= 1000
+                    };
+
+                    if state_changed || seek_detected || due_interval {
+                        last_tick_state_sig = state_sig;
+                        last_emit_at = Instant::now();
+                        last_emit_pos_ms = snap.position_ms;
+                        last_emit_playing = snap.connected && snap.is_playing;
+
+                        let tick = PlayerTickPayload {
+                            connected: snap.connected,
+                            app_id: snap.app_id.clone(),
+                            active_player_key,
+                            title: snap.title.clone(),
+                            artist: snap.artist.clone(),
+                            album: snap.album.clone(),
+                            is_playing: snap.is_playing,
+                            position_ms: snap.position_ms,
+                            duration_ms: snap.duration_ms,
+                            has_timeline: snap.has_timeline,
+                            player_global_offset_ms: global_off,
+                            effective_offset_ms: eff_off,
+                        };
+                        let _ = tick_handle.emit("player-tick", &tick);
+                    }
 
                     let meta_sig = format!(
                         "{}|{}|{}|{}|{}|{}",
@@ -352,11 +385,12 @@ pub fn run() {
                         snap.title,
                         snap.artist,
                         snap.smtc_sessions.join(","),
-                        snap.thumbnail_data_url.as_ref().map(|s| s.len()).unwrap_or(0)
+                        snap.thumbnail_len
                     );
                     if meta_sig != last_meta_sig {
                         last_meta_sig = meta_sig;
-                        let _ = tick_handle.emit("player-meta-updated", &snap);
+                        let full_snap = state.player.snapshot();
+                        let _ = tick_handle.emit("player-meta-updated", &full_snap);
                     }
 
                     if snap.connected && !snap.title.trim().is_empty() {

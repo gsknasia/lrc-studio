@@ -153,6 +153,7 @@ export interface AppSettings {
   ui_scale: number;
   ui_font_family: string;
   close_action: "tray" | "exit" | string;
+  animation_fps_limit?: number;
   overlay: OverlaySettings;
 }
 

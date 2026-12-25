@@ -235,6 +235,10 @@ fn default_close_action() -> String {
     "tray".to_string()
 }
 
+fn default_animation_fps_limit() -> u32 {
+    120
+}
+
 fn default_preferred_lyric_source() -> String {
     "netease".to_string()
 }
@@ -295,6 +299,8 @@ pub struct AppSettings {
     pub ui_font_family: String,
     #[serde(default = "default_close_action")]
     pub close_action: String,
+    #[serde(default = "default_animation_fps_limit")]
+    pub animation_fps_limit: u32,
     pub overlay: OverlaySettings,
 }
 

@@ -172,6 +172,9 @@ export const JA: Messages = {
   closeActionDesc: "トレイに最小化するとデスクトップ歌詞はそのまま継続し、トレイアイコンから再表示できます",
   closeActionTray: "トレイに最小化",
   closeActionExit: "アプリを終了",
+  fpsLimitTitle: "アニメーション FPS 上限",
+  fpsLimitDesc: "鑑賞モードとデスクトップ歌詞の描画上限を設定します。240Hz/300Hz 環境では 60 または 120 にすると GPU 負荷を大幅に抑えられます",
+  fpsLimitNative: "無制限",
   smtcTargetTitle: "SMTC 監視対象プレイヤー",
   smtcTargetDesc:
     "自動判定は音楽プレイヤー（QQ / NetEase / Apple Music）を優先しブラウザ動画の割り込みを防止。Apple Music の英訳・ローマ字曲名も自動解決",

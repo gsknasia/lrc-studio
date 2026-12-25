@@ -1,18 +1,6 @@
 /* ============================================================
-   Apple Music-style 120fps Landscape Viewing Mode
+   Apple Music-style Landscape Viewing Mode (Pre-baked Canvas + Capped FPS)
    ============================================================ */
-@keyframes vmDriftA {
-  0%   { transform: translate3d(-6%, -4%, 0) scale(1.22) rotate(0deg); }
-  50%  { transform: translate3d(5%, 6%, 0) scale(1.32) rotate(10deg); }
-  100% { transform: translate3d(-6%, -4%, 0) scale(1.22) rotate(0deg); }
-}
-
-@keyframes vmDriftB {
-  0%   { transform: translate3d(7%, 5%, 0) scale(1.28) rotate(0deg); }
-  50%  { transform: translate3d(-6%, -5%, 0) scale(1.18) rotate(-12deg); }
-  100% { transform: translate3d(7%, 5%, 0) scale(1.28) rotate(0deg); }
-}
-
 @keyframes vmEnter {
   from {
     opacity: 0;
@@ -63,35 +51,25 @@
   z-index: 0;
 }
 
-.vm-bg-img {
+.vm-bg-canvas {
   position: absolute;
-  inset: -14%;
-  width: 128%;
-  height: 128%;
+  inset: -12%;
+  width: 124%;
+  height: 124%;
   object-fit: cover;
+  /* Pre-blurred on a tiny 128x128 offscreen canvas — ZERO per-frame GPU blur,
+     and slow drift is driven by the FPS-capped rAF loop (pauses at 0fps when paused)! */
+  transform: translate3d(0, 0, 0) scale(1.22);
   will-change: transform;
-}
-
-.vm-bg-a {
-  filter: blur(72px) saturate(1.45) brightness(0.56);
-  animation: vmDriftA 24s ease-in-out infinite;
-}
-
-.vm-bg-b {
-  opacity: 0.52;
-  mix-blend-mode: screen;
-  filter: blur(92px) saturate(1.6) brightness(0.46);
-  animation: vmDriftB 30s ease-in-out infinite;
 }
 
 .vm-bg-fallback {
   position: absolute;
-  inset: -15%;
+  inset: -12%;
   background:
-    radial-gradient(circle at 22% 30%, rgba(56, 249, 215, 0.28), transparent 48%),
-    radial-gradient(circle at 78% 72%, rgba(96, 165, 250, 0.34), transparent 52%),
+    radial-gradient(circle at 22% 30%, rgba(56, 249, 215, 0.26), transparent 48%),
+    radial-gradient(circle at 78% 72%, rgba(96, 165, 250, 0.32), transparent 52%),
     linear-gradient(135deg, #0b1224 0%, #171530 52%, #0a101d 100%);
-  animation: vmDriftA 26s ease-in-out infinite;
 }
 
 .vm-bg-scrim {
@@ -420,8 +398,11 @@
   cursor: pointer;
   padding: 8px 14px;
   border-radius: 14px;
-  will-change: transform, opacity, filter;
   transition: background-color 180ms ease;
+}
+
+.vm-line.is-visible {
+  will-change: transform, opacity;
 }
 
 .vm-line:hover {

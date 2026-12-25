@@ -117,6 +117,7 @@ pub fn load_settings(data_root: &Path) -> AppSettings {
         ui_scale: 1.0,
         ui_font_family: "'Microsoft YaHei UI', 'Segoe UI', 'Yu Gothic UI', sans-serif".to_string(),
         close_action: "tray".to_string(),
+        animation_fps_limit: 120,
         overlay: OverlaySettings::default(),
     }
 }

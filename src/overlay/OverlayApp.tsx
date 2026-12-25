@@ -100,6 +100,18 @@ export default function OverlayApp() {
     document.documentElement.lang = locale;
   }, [locale]);
 
+  const fpsLimitRef = useRef<number>(120);
+  useEffect(() => {
+    fpsLimitRef.current = settings?.animation_fps_limit ?? 120;
+  }, [settings?.animation_fps_limit]);
+
+  const songRef = useRef<LoadedSong | null>(null);
+  const songSyncVerRef = useRef<number>(0);
+  useEffect(() => {
+    songRef.current = song;
+    songSyncVerRef.current += 1;
+  }, [song]);
+
   useEffect(() => {
     let mounted = true;
 
@@ -150,7 +162,21 @@ export default function OverlayApp() {
     });
 
     let rafId = 0;
+    let lastDrawNow = 0;
+    let lastEmittedPos = -1;
+    let lastEmittedLineIdx = -2;
+    let lastSeenSongVer = -1;
     const loop = (now: number) => {
+      const limit = fpsLimitRef.current;
+      if (limit > 0) {
+        const minInterval = 1000 / limit;
+        if (now - lastDrawNow < minInterval - 0.5) {
+          rafId = requestAnimationFrame(loop);
+          return;
+        }
+      }
+      lastDrawNow = now;
+
       const c = clockRef.current;
       let pos = c.basePosMs;
       if (c.isPlaying) {
@@ -159,7 +185,28 @@ export default function OverlayApp() {
           pos = c.durationMs;
         }
       }
-      setDisplayPosMs(Math.max(0, pos + c.effectiveOffsetMs));
+      const nextDisplay = Math.max(0, Math.round(pos + c.effectiveOffsetMs));
+      const curSong = songRef.current;
+      const songChanged = songSyncVerRef.current !== lastSeenSongVer;
+      if (songChanged) {
+        lastSeenSongVer = songSyncVerRef.current;
+        lastEmittedPos = -1;
+        lastEmittedLineIdx = -2;
+      }
+
+      const isVerbatim = curSong?.meta.lyric_type === "verbatim";
+      if (!isVerbatim) {
+        // Line-level songs have NO per-character karaoke sweep — only re-render when the active line changes!
+        const idxNow = findActiveLineIndex(curSong?.lines ?? [], nextDisplay);
+        if (idxNow !== lastEmittedLineIdx || lastEmittedPos < 0) {
+          lastEmittedLineIdx = idxNow;
+          lastEmittedPos = nextDisplay;
+          setDisplayPosMs(nextDisplay);
+        }
+      } else if (nextDisplay !== lastEmittedPos) {
+        lastEmittedPos = nextDisplay;
+        setDisplayPosMs(nextDisplay);
+      }
       rafId = requestAnimationFrame(loop);
     };
     rafId = requestAnimationFrame(loop);

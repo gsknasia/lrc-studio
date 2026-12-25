@@ -171,7 +171,7 @@ pub async fn search_lyrics_online(
     state: State<'_, AppState>,
     query: String,
 ) -> Result<Vec<SearchCandidate>, String> {
-    let snap = state.player.snapshot();
+    let snap = state.player.snapshot_light();
     let expected_title = if !snap.title.is_empty() {
         snap.title
     } else {
@@ -259,7 +259,7 @@ pub async fn apply_search_candidate(
     }
     let settings = state.settings.lock().unwrap().clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
-    let snap = state.player.snapshot();
+    let snap = state.player.snapshot_light();
 
     let (target_title, target_artist, target_album, target_dur) =
         if bind_to_current_track && !snap.title.is_empty() {
@@ -285,6 +285,12 @@ pub async fn apply_search_candidate(
                 fetched.duration_ms,
             )
         };
+
+    if settings.auto_generate_ruby
+        && detect_song_language(&fetched.lines) == DetectedLanguage::Japanese
+    {
+        crate::annotator::init_annotator_async().await;
+    }
 
     let custom_readings = load_custom_readings(&lyrics_dir);
     let _ = annotate_song_lines(
@@ -359,7 +365,7 @@ pub fn decrypt_local_qrc(bytes: Vec<u8>) -> Result<DecryptedQrcPayload, String> 
 }
 
 #[tauri::command]
-pub fn import_local_lrc(
+pub async fn import_local_lrc(
     app: AppHandle,
     state: State<'_, AppState>,
     raw_content: String,
@@ -368,7 +374,7 @@ pub fn import_local_lrc(
 ) -> Result<LoadedSong, String> {
     let settings = state.settings.lock().unwrap().clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
-    let snap = state.player.snapshot();
+    let snap = state.player.snapshot_light();
 
     // Auto-decrypt hex-encoded QRC and unwrap `<QrcInfos ... LyricContent="..."/>` XML if pasted directly
     let trimmed_raw = raw_content.trim();
@@ -409,6 +415,10 @@ pub fn import_local_lrc(
 
     if lines.is_empty() {
         return Err("未能从导入内容中解析出任何歌词行".to_string());
+    }
+
+    if settings.auto_generate_ruby && detect_song_language(&lines) == DetectedLanguage::Japanese {
+        crate::annotator::init_annotator_async().await;
     }
 
     let custom_readings = load_custom_readings(&lyrics_dir);
@@ -530,7 +540,7 @@ pub fn list_local_library(state: State<'_, AppState>) -> Vec<SongMeta> {
 }
 
 #[tauri::command]
-pub fn regenerate_ruby(
+pub async fn regenerate_ruby(
     app: AppHandle,
     state: State<'_, AppState>,
     force_japanese: bool,
@@ -561,6 +571,8 @@ pub fn regenerate_ruby(
         return reload_after_edit(&app, &state, &folder);
     }
 
+    crate::annotator::init_annotator_async().await;
+
     let sync_roma = settings.auto_generate_romaji
         || song.lines.iter().any(|l| {
             l.romaji
@@ -588,7 +600,7 @@ pub fn regenerate_ruby(
 }
 
 #[tauri::command]
-pub fn regenerate_single_line_ruby(
+pub async fn regenerate_single_line_ruby(
     app: AppHandle,
     state: State<'_, AppState>,
     line_index: usize,
@@ -597,6 +609,8 @@ pub fn regenerate_single_line_ruby(
     let settings = state.settings.lock().unwrap().clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
     let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
+
+    crate::annotator::init_annotator_async().await;
 
     let custom_readings = load_custom_readings(&lyrics_dir);
     let line = song
@@ -875,6 +889,11 @@ pub async fn handle_track_changed(
 
     match outcome.result {
         Ok(mut fetched) => {
+            if settings.auto_generate_ruby
+                && detect_song_language(&fetched.lines) == DetectedLanguage::Japanese
+            {
+                crate::annotator::init_annotator_async().await;
+            }
             let custom_readings = load_custom_readings(&lyrics_dir);
             // Run CPU-bound Lindera/JMdict annotation off the async worker thread
             let lines_in = std::mem::take(&mut fetched.lines);

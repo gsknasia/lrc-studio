@@ -148,6 +148,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
 
   const shellRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
   const springsRef = useRef<LineSpring[]>([]);
   const initializedRef = useRef<boolean>(false);
@@ -157,7 +158,85 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const hoveredIdxRef = useRef<number>(-1);
   const peekIdxRef = useRef<{ idx: number; until: number } | null>(null);
 
-  // Direct DOM refs for progress bar & clock so 120fps loop causes ZERO React re-renders!
+  // Cached layout measurements (updated by ResizeObserver / prop changes — ZERO forced layout in rAF!)
+  const layoutRef = useRef<{
+    vpH: number;
+    shellW: number;
+    shellH: number;
+    gap: number;
+    heights: number[];
+    cumY: number[];
+    dirty: boolean;
+  }>({
+    vpH: 540,
+    shellW: 1280,
+    shellH: 800,
+    gap: 24,
+    heights: [],
+    cumY: [],
+    dirty: true,
+  });
+
+  // Pre-cached sweep elements per line + line sweep status (-2 unset, -1 future, 0 active, 1 passed)
+  const sweepElsRef = useRef<
+    Array<Array<{ el: HTMLElement; s: number; e: number; v: boolean }>>
+  >([]);
+  const sweepStatusRef = useRef<Int8Array>(new Int8Array(0));
+  const visibleMaskRef = useRef<Uint8Array>(new Uint8Array(0));
+
+  const fpsLimitRef = useRef<number>(settings.animation_fps_limit ?? 120);
+  useEffect(() => {
+    fpsLimitRef.current = settings.animation_fps_limit ?? 120;
+  }, [settings.animation_fps_limit]);
+
+  const [bgReady, setBgReady] = useState(false);
+
+  // Pre-bake blurred album cover ONCE onto a tiny 128x128 canvas (64KB texture vs ~60MB live GPU blur!)
+  useEffect(() => {
+    const canvas = bgCanvasRef.current;
+    if (!coverSrc || coverFailed || !canvas) {
+      setBgReady(false);
+      return;
+    }
+
+    let cancelled = false;
+    const img = new Image();
+    if (!coverSrc.startsWith("data:")) {
+      img.crossOrigin = "anonymous";
+    }
+    img.referrerPolicy = "no-referrer";
+    img.onload = () => {
+      if (cancelled) return;
+      const ctx = canvas.getContext("2d", { alpha: false });
+      if (!ctx) {
+        setBgReady(false);
+        return;
+      }
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.save();
+      ctx.fillStyle = "#0b101d";
+      ctx.fillRect(0, 0, w, h);
+      // Draw overscanned & blurred once on CPU/GPU offscreen buffer; scaling 128x128 up gives ultra-smooth bokeh!
+      ctx.filter = "blur(11px) saturate(1.48) brightness(0.56)";
+      ctx.drawImage(img, -14, -14, w + 28, h + 28);
+      ctx.restore();
+      setBgReady(true);
+    };
+    img.onerror = () => {
+      if (!cancelled) setBgReady(false);
+    };
+    img.src = coverSrc;
+
+    return () => {
+      cancelled = true;
+      img.onload = null;
+      img.onerror = null;
+      img.src = "";
+    };
+  }, [coverSrc, coverFailed]);
+
+  // Direct DOM refs for progress bar & clock so animation loop causes ZERO React re-renders!
   const dProgFillRef = useRef<HTMLDivElement | null>(null);
   const dCurTimeRef = useRef<HTMLSpanElement | null>(null);
   const dRemTimeRef = useRef<HTMLSpanElement | null>(null);
@@ -263,7 +342,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
 
   // Reset springs cleanly whenever song or line count changes (first frame snaps to exact active position!)
   useEffect(() => {
-    lineRefs.current = lineRefs.current.slice(0, renderedLines.length);
+    const n = renderedLines.length;
+    lineRefs.current = lineRefs.current.slice(0, n);
     springsRef.current = renderedLines.map((_, idx) => ({
       y: idx * 92 + 120,
       vy: 0,
@@ -279,18 +359,108 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     jumpDeltaRef.current = 1;
     switchAtRef.current = performance.now();
     peekIdxRef.current = null;
+    layoutRef.current.dirty = true;
+    visibleMaskRef.current = new Uint8Array(n);
+    sweepStatusRef.current = new Int8Array(n).fill(-2);
   }, [song?.folder_path, renderedLines.length]);
 
-  // Native 120fps / display-refresh-rate spring & karaoke sweep loop (dt-independent)
+  // Pre-cache sweep child elements ONCE per renderedLines mount (eliminates per-frame querySelectorAll!)
+  useEffect(() => {
+    const n = renderedLines.length;
+    const all: Array<Array<{ el: HTMLElement; s: number; e: number; v: boolean }>> =
+      new Array(n);
+    for (let i = 0; i < n; i++) {
+      const el = lineRefs.current[i];
+      if (!el) {
+        all[i] = [];
+        continue;
+      }
+      const nodes = el.querySelectorAll<HTMLElement>("[data-sw-s]");
+      const arr = new Array<{ el: HTMLElement; s: number; e: number; v: boolean }>(
+        nodes.length,
+      );
+      for (let k = 0; k < nodes.length; k++) {
+        const sw = nodes[k];
+        arr[k] = {
+          el: sw,
+          s: Number(sw.dataset.swS),
+          e: Number(sw.dataset.swE),
+          v: sw.dataset.swV === "1",
+        };
+      }
+      all[i] = arr;
+    }
+    sweepElsRef.current = all;
+    sweepStatusRef.current = new Int8Array(n).fill(-2);
+    layoutRef.current.dirty = true;
+  }, [renderedLines]);
+
+  // Mark layout dirty whenever window size or typography/visibility toggles change (ResizeObserver!)
+  useEffect(() => {
+    layoutRef.current.dirty = true;
+    const ro = new ResizeObserver(() => {
+      layoutRef.current.dirty = true;
+    });
+    if (shellRef.current) ro.observe(shellRef.current);
+    if (viewportRef.current) ro.observe(viewportRef.current);
+    return () => ro.disconnect();
+  }, [
+    renderedLines,
+    mainScale,
+    viewingTransSize,
+    romaSize,
+    overlay.show_romaji,
+    overlay.show_translation,
+    overlay.show_ruby,
+  ]);
+
+  // Frame-rate-capped spring & karaoke sweep loop (dt-independent, zero forced layout, viewport-culled)
   useEffect(() => {
     let rafId = 0;
-    let lastNow = performance.now();
+    let lastDrawNow = 0;
     let lastTimeTextSec = -1;
+    let lastRealActive = -2;
+    let lastHover = -2;
+    let lastBlurFlag = blurEnabledRef.current;
+    let idleSettled = false;
+
+    const measureLayout = (vp: HTMLDivElement, count: number) => {
+      const lay = layoutRef.current;
+      const vpH = vp.clientHeight || 540;
+      const shellW = shellRef.current?.clientWidth || window.innerWidth;
+      const shellH = shellRef.current?.clientHeight || window.innerHeight;
+      const gap = Math.round(Math.max(18, Math.min(34, vpH * 0.036)));
+      const heights = new Array<number>(count);
+      const cumY = new Array<number>(count);
+      let acc = 0;
+      for (let i = 0; i < count; i++) {
+        const el = lineRefs.current[i];
+        const h = el ? el.offsetHeight : 76;
+        heights[i] = h;
+        cumY[i] = acc;
+        acc += h + gap;
+      }
+      lay.vpH = vpH;
+      lay.shellW = shellW;
+      lay.shellH = shellH;
+      lay.gap = gap;
+      lay.heights = heights;
+      lay.cumY = cumY;
+      lay.dirty = false;
+    };
 
     const tick = (now: number) => {
-      const rawDt = (now - lastNow) / 1000;
-      lastNow = now;
-      const dt = Math.min(Math.max(rawDt, 0.001), 0.032);
+      const limit = fpsLimitRef.current;
+      if (limit > 0 && lastDrawNow > 0) {
+        const minInterval = 1000 / limit;
+        if (now - lastDrawNow < minInterval - 0.5) {
+          rafId = requestAnimationFrame(tick);
+          return;
+        }
+      }
+      const rawDt = lastDrawNow > 0 ? (now - lastDrawNow) / 1000 : 1 / 60;
+      lastDrawNow = now;
+      const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
 
       const c = clockRef.current;
       let rawPos = c.basePosMs;
@@ -301,20 +471,6 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         }
       }
       const posMs = Math.max(0, rawPos + c.effectiveOffsetMs);
-
-      // Update progress bar & timers without React state churn
-      const dur = c.durationMs;
-      const pct = dur > 0 ? Math.min(100, (rawPos / dur) * 100) : 0;
-      if (dProgFillRef.current) dProgFillRef.current.style.width = `${pct.toFixed(2)}%`;
-
-      const secNow = Math.floor(rawPos / 1000);
-      if (secNow !== lastTimeTextSec) {
-        lastTimeTextSec = secNow;
-        const curStr = formatTimeClock(rawPos);
-        const remStr = dur > 0 ? `-${formatTimeClock(Math.max(0, dur - rawPos))}` : "--:--";
-        if (dCurTimeRef.current) dCurTimeRef.current.textContent = curStr;
-        if (dRemTimeRef.current) dRemTimeRef.current.textContent = remStr;
-      }
 
       const vp = viewportRef.current;
       const count = lines.length;
@@ -329,27 +485,63 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           }
         }
 
+        const useBlur = blurEnabledRef.current;
+        const hovered = hoveredIdxRef.current;
+        const lay = layoutRef.current;
+        const layoutWasDirty = lay.dirty || lay.heights.length !== count;
+
+        const stateChanged =
+          !initializedRef.current ||
+          layoutWasDirty ||
+          focusIdx !== activeIdxRef.current ||
+          realActive !== lastRealActive ||
+          hovered !== lastHover ||
+          useBlur !== lastBlurFlag;
+
+        // If paused and all visible springs have settled with no interaction, skip ALL DOM/GPU work!
+        if (!c.isPlaying && idleSettled && !stateChanged) {
+          rafId = requestAnimationFrame(tick);
+          return;
+        }
+
+        // Gentle FPS-capped ambient backdrop drift (only runs while playing, 0fps when paused!)
+        if (c.isPlaying && bgCanvasRef.current) {
+          const phase = (now * 0.00022) % (Math.PI * 2);
+          const dx = Math.sin(phase) * 4.5;
+          const dy = Math.cos(phase * 0.8) * 3.8;
+          const sc = 1.24 + Math.sin(phase * 0.5) * 0.05;
+          bgCanvasRef.current.style.transform = `translate3d(${dx.toFixed(2)}%, ${dy.toFixed(2)}%, 0) scale(${sc.toFixed(4)})`;
+        }
+
+        if (layoutWasDirty) {
+          measureLayout(vp, count);
+        }
+
+        // Update progress bar & timers without React state churn
+        const dur = c.durationMs;
+        const pct = dur > 0 ? Math.min(100, (rawPos / dur) * 100) : 0;
+        if (dProgFillRef.current) dProgFillRef.current.style.width = `${pct.toFixed(2)}%`;
+
+        const secNow = Math.floor(rawPos / 1000);
+        if (secNow !== lastTimeTextSec) {
+          lastTimeTextSec = secNow;
+          const curStr = formatTimeClock(rawPos);
+          const remStr = dur > 0 ? `-${formatTimeClock(Math.max(0, dur - rawPos))}` : "--:--";
+          if (dCurTimeRef.current) dCurTimeRef.current.textContent = curStr;
+          if (dRemTimeRef.current) dRemTimeRef.current.textContent = remStr;
+        }
+
         if (focusIdx !== activeIdxRef.current) {
           jumpDeltaRef.current =
             activeIdxRef.current < 0 ? 999 : Math.abs(focusIdx - activeIdxRef.current);
           activeIdxRef.current = focusIdx;
           switchAtRef.current = now;
         }
+        lastRealActive = realActive;
+        lastHover = hovered;
+        lastBlurFlag = useBlur;
 
-        const vpH = vp.clientHeight || 540;
-        const shellW = shellRef.current?.clientWidth || window.innerWidth;
-        const shellH = shellRef.current?.clientHeight || window.innerHeight;
-        const gap = Math.round(Math.max(18, Math.min(34, vpH * 0.036)));
-        const heights: number[] = new Array(count);
-        const cumY: number[] = new Array(count);
-        let acc = 0;
-        for (let i = 0; i < count; i++) {
-          const el = lineRefs.current[i];
-          const h = el ? el.offsetHeight : 76;
-          heights[i] = h;
-          cumY[i] = acc;
-          acc += h + gap;
-        }
+        const { vpH, shellW, shellH, gap, heights, cumY } = lay;
 
         // Adaptive vertical anchor (landscape):
         // - Compact landscape (~1024x700) -> upper-middle (~36%)
@@ -361,13 +553,16 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         const anchorY = vpH * anchorRatio - (heights[focusIdx] || 76) * 0.5;
         const baseShift = anchorY - (cumY[focusIdx] || 0);
         const elapsedSinceSwitch = now - switchAtRef.current;
-        const useBlur = blurEnabledRef.current;
-        const hovered = hoveredIdxRef.current;
         const isFirstFrame = !initializedRef.current;
         // Disable staggered wave on large seeks (>2 lines) so lines glide in formation without crossing
         const allowStagger = !isFirstFrame && jumpDeltaRef.current <= 2;
 
-        // 1. Advance all springs
+        // Visible culling window: only lines within [focusIdx - 5, focusIdx + 6] get GPU compositor layers!
+        const visStart = Math.max(0, focusIdx - 5);
+        const visEnd = Math.min(count - 1, focusIdx + 6);
+        let allVisibleSettled = true;
+
+        // 1. Advance springs (snap far off-screen lines directly to target so zero CPU wasted on them)
         for (let i = 0; i < count; i++) {
           const sp = springsRef.current[i];
           if (!sp) continue;
@@ -388,8 +583,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
               ? 0
               : Math.min(4.6, dist === 1 ? 1.6 : dist === 2 ? 3.0 : 4.4);
 
-          if (isFirstFrame) {
-            // Snap cleanly on initial frame so entering Viewing Mode mid-song NEVER causes a line pileup!
+          if (isFirstFrame || i < visStart - 1 || i > visEnd + 1) {
             sp.y = targetY;
             sp.vy = 0;
             sp.scale = targetScale;
@@ -402,17 +596,31 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
             const staggerMs = allowStagger ? Math.min(dist, 5) * 24 : 0;
             if (elapsedSinceSwitch >= staggerMs) {
               [sp.y, sp.vy] = stepSpring(sp.y, sp.vy, targetY, 175, 25, dt);
+            } else {
+              allVisibleSettled = false;
             }
             [sp.scale, sp.vScale] = stepSpring(sp.scale, sp.vScale, targetScale, 210, 26, dt);
             [sp.opacity, sp.vOpacity] = stepSpring(sp.opacity, sp.vOpacity, targetOpacity, 185, 26, dt);
             [sp.blur, sp.vBlur] = stepSpring(sp.blur, sp.vBlur, targetBlur, 175, 26, dt);
+
+            if (
+              Math.abs(sp.y - targetY) > 0.15 ||
+              Math.abs(sp.vy) > 0.25 ||
+              Math.abs(sp.scale - targetScale) > 0.001 ||
+              Math.abs(sp.opacity - targetOpacity) > 0.003 ||
+              Math.abs(sp.blur - targetBlur) > 0.04
+            ) {
+              allVisibleSettled = false;
+            }
           }
         }
 
-        // 2. Enforce strict non-overlap floor so adjacent lyric lines can NEVER physically collide or overlap
+        // 2. Enforce strict non-overlap floor across visible window
         if (!isFirstFrame) {
           const minGap = gap * 0.78;
-          for (let i = 1; i < count; i++) {
+          const startClamp = Math.max(1, visStart);
+          const endClamp = Math.min(count - 1, visEnd + 1);
+          for (let i = startClamp; i <= endClamp; i++) {
             const prevSp = springsRef.current[i - 1];
             const curSp = springsRef.current[i];
             if (!prevSp || !curSp) continue;
@@ -424,12 +632,35 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           }
         }
         initializedRef.current = true;
+        idleSettled = allVisibleSettled;
 
-        // 3. Commit transforms & verbatim karaoke sweep to DOM
+        // 3. Commit transforms & verbatim karaoke sweep ONLY for visible lines; release off-screen GPU textures!
+        const visMask = visibleMaskRef.current;
+        const sweepElsAll = sweepElsRef.current;
+        const sweepStatus = sweepStatusRef.current;
+
         for (let i = 0; i < count; i++) {
           const el = lineRefs.current[i];
           const sp = springsRef.current[i];
           if (!el || !sp) continue;
+
+          const inWindow = i >= visStart && i <= visEnd;
+          if (!inWindow) {
+            if (visMask[i] !== 0 || isFirstFrame) {
+              visMask[i] = 0;
+              el.classList.remove("is-visible", "is-active");
+              el.style.visibility = "hidden";
+              el.style.transform = "none";
+              el.style.filter = "none";
+            }
+            continue;
+          }
+
+          if (visMask[i] !== 1) {
+            visMask[i] = 1;
+            el.style.visibility = "visible";
+            el.classList.add("is-visible");
+          }
 
           const isRealActive = i === realActive;
           const isFocus = i === focusIdx;
@@ -438,20 +669,21 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           el.style.opacity = sp.opacity.toFixed(3);
           el.style.filter = sp.blur > 0.08 ? `blur(${sp.blur.toFixed(2)}px)` : "none";
 
-          const sweepEls = el.querySelectorAll<HTMLElement>("[data-sw-s]");
-          if (sweepEls.length > 0) {
-            for (let k = 0; k < sweepEls.length; k++) {
-              const sw = sweepEls[k];
-              const ws = Number(sw.dataset.swS);
-              const we = Number(sw.dataset.swE);
-              const isV = sw.dataset.swV === "1";
-              let prog = 0;
-              if (isRealActive) {
-                prog = isV ? computeSweepProgress(ws, we, posMs) : 1;
-              } else if (i < realActive) {
-                prog = 1;
+          const lineSweeps = sweepElsAll[i];
+          if (lineSweeps && lineSweeps.length > 0) {
+            const desiredStatus = isRealActive ? 0 : i < realActive ? 1 : -1;
+            if (isRealActive || sweepStatus[i] !== desiredStatus) {
+              sweepStatus[i] = desiredStatus;
+              for (let k = 0; k < lineSweeps.length; k++) {
+                const sw = lineSweeps[k];
+                let prog = 0;
+                if (isRealActive) {
+                  prog = sw.v ? computeSweepProgress(sw.s, sw.e, posMs) : 1;
+                } else if (desiredStatus === 1) {
+                  prog = 1;
+                }
+                applySweepVars(sw.el, prog * 100);
               }
-              applySweepVars(sw, prog * 100);
             }
           }
         }
@@ -562,28 +794,16 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       className={`vm-shell ${exiting ? "vm-exiting" : ""}`}
       style={{ "--vm-main-scale": mainScale } as React.CSSProperties}
     >
-      {/* Dynamic Ambient Blurred Album Art Backdrop */}
+      {/* Dynamic Ambient Blurred Album Art Backdrop (Pre-baked 128x128 Canvas — ZERO per-frame GPU blur!) */}
       <div className="vm-backdrop" aria-hidden="true">
-        {coverSrc && !coverFailed ? (
-          <>
-            <img
-              src={coverSrc}
-              alt=""
-              referrerPolicy="no-referrer"
-              className="vm-bg-img vm-bg-a"
-              onError={onCoverError}
-            />
-            <img
-              src={coverSrc}
-              alt=""
-              referrerPolicy="no-referrer"
-              className="vm-bg-img vm-bg-b"
-              onError={onCoverError}
-            />
-          </>
-        ) : (
-          <div className="vm-bg-fallback" />
-        )}
+        {!bgReady && <div className="vm-bg-fallback" />}
+        <canvas
+          ref={bgCanvasRef}
+          width={128}
+          height={128}
+          className="vm-bg-canvas"
+          style={{ opacity: bgReady ? 1 : 0 }}
+        />
         <div className="vm-bg-scrim" />
       </div>
 

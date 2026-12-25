@@ -172,6 +172,9 @@ export const ZH_HANT: Messages = {
   closeActionDesc: "最小化至系統匣後桌面歌詞會繼續運作，點擊右下角系統匣圖示即可重新開啟主介面",
   closeActionTray: "最小化至系統匣",
   closeActionExit: "結束程式",
+  fpsLimitTitle: "動畫渲染幀率上限",
+  fpsLimitDesc: "限制觀看模式與桌面歌詞的更新上限，高更新率螢幕（如 240Hz/300Hz）建議設為 60 或 120 以大幅降低顯示卡佔用",
+  fpsLimitNative: "不限",
   smtcTargetTitle: "SMTC 監聽目標",
   smtcTargetDesc:
     "自動辨識會優先監聽音樂播放器（QQ / 網易雲 / Apple Music），避免被瀏覽器搶佔；Apple Music 跨區英文／音譯歌名將自動反查原名",

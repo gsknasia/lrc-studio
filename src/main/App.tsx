@@ -142,6 +142,13 @@ export default function App() {
     await invoke("set_main_window_zoom_override", { zoom: null }).catch(() => {});
     await new Promise((r) => window.setTimeout(r, 45));
     viewModeRef.current = "edit";
+    const c = clockRef.current;
+    let rawPos = c.basePosMs;
+    if (c.isPlaying) {
+      rawPos += performance.now() - c.basePerfMs;
+      if (c.durationMs > 0 && rawPos > c.durationMs) rawPos = c.durationMs;
+    }
+    setDisplayPosMs(Math.max(0, Math.round(rawPos + c.effectiveOffsetMs)));
     setViewMode("edit");
     setModeTransition("idle");
   };
@@ -214,6 +221,10 @@ export default function App() {
   useEffect(() => {
     editingSongRef.current = editingSong;
   }, [editingSong]);
+  const playingSongRef = useRef<LoadedSong | null>(null);
+  useEffect(() => {
+    playingSongRef.current = playingSong;
+  }, [playingSong]);
 
   // Search tab state
   const [searchQuery, setSearchQuery] = useState("");
@@ -299,22 +310,10 @@ export default function App() {
       })
       .catch((e) => showToast(`初始化失败: ${e}`));
 
+    let lastUiSec = -1;
+    let lastUiLineIdx = -2;
     const uTick = listen<PlayerTickPayload>("player-tick", (ev) => {
       const p = ev.payload;
-      setPlayer((prev) => ({
-        connected: p.connected,
-        app_id: p.app_id,
-        title: p.title,
-        artist: p.artist,
-        album: p.album,
-        is_playing: p.is_playing,
-        position_ms: p.position_ms,
-        duration_ms: p.duration_ms,
-        has_timeline: p.has_timeline,
-        thumbnail_data_url: prev?.thumbnail_data_url ?? null,
-        smtc_sessions: prev?.smtc_sessions ?? [],
-        active_session_filter: prev?.active_session_filter ?? "qqmusic",
-      }));
       clockRef.current = {
         basePosMs: p.position_ms,
         basePerfMs: performance.now(),
@@ -322,7 +321,55 @@ export default function App() {
         effectiveOffsetMs: p.effective_offset_ms,
         durationMs: p.duration_ms,
       };
-      setDisplayPosMs(Math.max(0, p.position_ms + p.effective_offset_ms));
+
+      // Only update React `player` state when metadata/playstate/duration actually changed!
+      // (Live progress is tracked via `clockRef` / `displayPosMs`, eliminating constant tree re-renders!)
+      setPlayer((prev) => {
+        if (
+          prev &&
+          prev.connected === p.connected &&
+          prev.app_id === p.app_id &&
+          prev.title === p.title &&
+          prev.artist === p.artist &&
+          prev.album === p.album &&
+          prev.is_playing === p.is_playing &&
+          prev.duration_ms === p.duration_ms &&
+          prev.has_timeline === p.has_timeline
+        ) {
+          return prev;
+        }
+        return {
+          connected: p.connected,
+          app_id: p.app_id,
+          title: p.title,
+          artist: p.artist,
+          album: p.album,
+          is_playing: p.is_playing,
+          position_ms: p.position_ms,
+          duration_ms: p.duration_ms,
+          has_timeline: p.has_timeline,
+          thumbnail_data_url: prev?.thumbnail_data_url ?? null,
+          smtc_sessions: prev?.smtc_sessions ?? [],
+          active_session_filter: prev?.active_session_filter ?? "qqmusic",
+        };
+      });
+
+      // In Viewing Mode, `ViewingMode.tsx` drives all animation directly from `clockRef` with 0 React renders!
+      if (viewModeRef.current === "viewing") {
+        return;
+      }
+
+      const effPos = Math.max(0, p.position_ms + p.effective_offset_ms);
+      const secNow = Math.floor(effPos / 1000);
+      const lineIdxNow = findActiveLineIndex(
+        playingSongRef.current?.lines ?? [],
+        effPos,
+      );
+      if (secNow !== lastUiSec || lineIdxNow !== lastUiLineIdx) {
+        lastUiSec = secNow;
+        lastUiLineIdx = lineIdxNow;
+        setDisplayPosMs(effPos);
+      }
     });
 
     const uMeta = listen<PlayerSnapshot>("player-meta-updated", (ev) => {
@@ -333,6 +380,7 @@ export default function App() {
         );
         setImportTitle(ev.payload.title);
         setImportArtist(ev.payload.artist);
+        setPreviewCache({});
       }
     });
 
@@ -533,7 +581,14 @@ export default function App() {
         "preview_search_candidate",
         { candidate: cand },
       );
-      setPreviewCache((prev) => ({ ...prev, [key]: payload }));
+      setPreviewCache((prev) => {
+        const next: Record<string, LyricPreviewPayload> = { ...prev, [key]: payload };
+        const keys = Object.keys(next);
+        if (keys.length > 8) {
+          delete next[keys[0]];
+        }
+        return next;
+      });
     } catch (e) {
       showToast(fmt(t.toastPreviewFailed, { err: String(e) }));
       setExpandedPreviewKey(null);

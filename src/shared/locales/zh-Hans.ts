@@ -172,6 +172,9 @@ export const ZH_HANS: Messages = {
   closeActionDesc: "最小化到托盘后桌面歌词继续运行，点击右下角系统托盘图标可重新打开主界面",
   closeActionTray: "最小化到托盘",
   closeActionExit: "退出程序",
+  fpsLimitTitle: "动画渲染帧率上限",
+  fpsLimitDesc: "限制观看模式与桌面歌词的刷新上限，高刷屏（如 240Hz/300Hz）建议设为 60 或 120 以大幅降低显卡占用",
+  fpsLimitNative: "不限",
   smtcTargetTitle: "SMTC 捕获目标",
   smtcTargetDesc:
     "自动识别优先监听音乐播放器（QQ / 网易云 / Apple Music），避免被浏览器抢占；Apple Music 跨区英文/音译歌名自动反查原名",

@@ -210,6 +210,9 @@ export interface Messages {
   closeActionDesc: string;
   closeActionTray: string;
   closeActionExit: string;
+  fpsLimitTitle: string;
+  fpsLimitDesc: string;
+  fpsLimitNative: string;
   smtcTargetTitle: string;
   smtcTargetDesc: string;
   smtcAuto: string;

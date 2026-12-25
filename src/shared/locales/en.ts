@@ -172,6 +172,9 @@ export const EN: Messages = {
   closeActionDesc: "Minimizing to tray keeps desktop lyrics running; click the tray icon to restore",
   closeActionTray: "Minimize to Tray",
   closeActionExit: "Exit App",
+  fpsLimitTitle: "Animation FPS Cap",
+  fpsLimitDesc: "Caps Viewing Mode & Overlay render rate; setting 60 or 120 drastically lowers GPU usage on 240Hz/300Hz displays",
+  fpsLimitNative: "Native",
   smtcTargetTitle: "SMTC Capture Target",
   smtcTargetDesc:
     "Auto prefers music apps (QQ / NetEase / Apple Music) over browser tabs; Apple Music translated/romanized titles auto-resolve to originals",
