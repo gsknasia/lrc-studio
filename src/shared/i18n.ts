@@ -52,6 +52,8 @@ export interface Messages {
   switchToViewingBtn: string;
   switchToEditBtn: string;
   switchToEditShort: string;
+  viewingMainLabel: string;
+  viewingMainSizeTitle: string;
   viewingTransSizeTitle: string;
   viewingBlurBtn: string;
   smtcHintPrefix: string;
@@ -313,6 +315,8 @@ const ZH_HANS: Messages = {
   switchToViewingBtn: "观看模式",
   switchToEditBtn: "编辑模式",
   switchToEditShort: "编辑",
+  viewingMainLabel: "词",
+  viewingMainSizeTitle: "调节观看页主歌词与注音大小（支持 Ctrl+滚轮）",
   viewingTransSizeTitle: "调节翻译中文字号（同时同步桌面歌词）",
   viewingBlurBtn: "景深",
   smtcHintPrefix: "若播放器正在播放却未连接，请确认已开启",
@@ -569,6 +573,8 @@ const ZH_HANT: Messages = {
   switchToViewingBtn: "觀看模式",
   switchToEditBtn: "編輯模式",
   switchToEditShort: "編輯",
+  viewingMainLabel: "詞",
+  viewingMainSizeTitle: "調整觀看頁主歌詞與注音大小（支援 Ctrl+滾輪）",
   viewingTransSizeTitle: "調整翻譯中文字號（同時同步桌面歌詞）",
   viewingBlurBtn: "景深",
   smtcHintPrefix: "若播放器正在播放卻未連線，請確認已開啟",
@@ -825,6 +831,8 @@ const JA: Messages = {
   switchToViewingBtn: "鑑賞モード",
   switchToEditBtn: "編集モード",
   switchToEditShort: "編集",
+  viewingMainLabel: "詞",
+  viewingMainSizeTitle: "鑑賞画面のメイン歌詞サイズを調整（Ctrl+ホイール対応）",
   viewingTransSizeTitle: "翻訳フォントサイズを調整（デスクトップ歌詞にも反映）",
   viewingBlurBtn: "ぼかし",
   smtcHintPrefix: "再生中なのに連携されない場合は、プレイヤー設定で",
@@ -1081,6 +1089,8 @@ const EN: Messages = {
   switchToViewingBtn: "Viewing",
   switchToEditBtn: "Edit Mode",
   switchToEditShort: "Edit",
+  viewingMainLabel: "Text",
+  viewingMainSizeTitle: "Adjust Viewing Mode main lyric & furigana size (Ctrl+Wheel supported)",
   viewingTransSizeTitle: "Adjust translation font size (syncs with Desktop Overlay)",
   viewingBlurBtn: "Blur",
   smtcHintPrefix: "If your player is playing but not detected, ensure",

@@ -158,6 +158,43 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
 
   const [controlsOpen, setControlsOpen] = useState(false);
   const [blurEnabled, setBlurEnabled] = useState(true);
+  const [mainScale, setMainScale] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem("lrcstudio_vm_main_scale"));
+      if (Number.isFinite(saved) && saved >= 0.7 && saved <= 1.6) {
+        return saved;
+      }
+    } catch {
+      // ignore storage access errors
+    }
+    return 1.0;
+  });
+
+  const nudgeMainScale = (delta: number) => {
+    setMainScale((prev) => {
+      const next = Math.max(0.7, Math.min(1.6, Number((prev + delta).toFixed(2))));
+      try {
+        window.localStorage.setItem("lrcstudio_vm_main_scale", String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  // Support Ctrl + Wheel inside Viewing Mode to smoothly scale main lyrics
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      nudgeMainScale(e.deltaY < 0 ? 0.05 : -0.05);
+    };
+    window.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    return () => {
+      window.removeEventListener("wheel", onWheel, { capture: true });
+    };
+  }, []);
   const blurEnabledRef = useRef(true);
   useEffect(() => {
     blurEnabledRef.current = blurEnabled;
@@ -390,6 +427,29 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       >
         {t.overlayTrans}
       </button>
+      <div className="vm-size-pill" title={t.viewingMainSizeTitle}>
+        <button type="button" className="vm-size-btn" onClick={() => nudgeMainScale(-0.1)}>
+          {t.viewingMainLabel}-
+        </button>
+        <button
+          type="button"
+          className="vm-size-val vm-size-reset"
+          title={t.uiZoomResetTooltip}
+          onClick={() => {
+            setMainScale(1.0);
+            try {
+              window.localStorage.setItem("lrcstudio_vm_main_scale", "1");
+            } catch {
+              // ignore
+            }
+          }}
+        >
+          {Math.round(mainScale * 100)}%
+        </button>
+        <button type="button" className="vm-size-btn" onClick={() => nudgeMainScale(0.1)}>
+          {t.viewingMainLabel}+
+        </button>
+      </div>
       <div className="vm-size-pill" title={t.viewingTransSizeTitle}>
         <button type="button" className="vm-size-btn" onClick={() => nudgeTransSize(-2)}>
           {t.overlayTrans}-
@@ -418,7 +478,11 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   );
 
   return (
-    <div ref={shellRef} className="vm-shell">
+    <div
+      ref={shellRef}
+      className="vm-shell"
+      style={{ "--vm-main-scale": mainScale } as React.CSSProperties}
+    >
       {/* Dynamic Ambient Blurred Album Art Backdrop */}
       <div className="vm-backdrop" aria-hidden="true">
         {coverSrc && !coverFailed ? (

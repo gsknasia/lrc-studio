@@ -1520,7 +1520,7 @@ input[type="range"] {
 }
 
 .vm-corner-drawer.open {
-  max-width: 560px;
+  max-width: 760px;
   opacity: 1;
   pointer-events: auto;
   transform: translateX(0);
@@ -1635,6 +1635,16 @@ input[type="range"] {
   font-size: 11px;
   color: rgba(255, 255, 255, 0.72);
   padding: 0 3px;
+}
+
+.vm-size-reset {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.vm-size-reset:hover {
+  color: #ffffff;
 }
 
 .vm-grid {
@@ -1805,7 +1815,7 @@ input[type="range"] {
 }
 
 .vm-main {
-  font-size: clamp(24px, min(2.9cqi, 4.6cqh), 54px);
+  font-size: calc(clamp(24px, min(2.9cqi, 4.6cqh), 54px) * var(--vm-main-scale, 1));
   font-weight: 700;
   letter-spacing: 0.02em;
   line-height: 1.9;
