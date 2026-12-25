@@ -110,15 +110,41 @@ function parseFileNameMeta(fileName: string): {
 
 export default function App() {
   const [viewMode, setViewMode] = useState<"edit" | "viewing">("edit");
+  const [modeTransition, setModeTransition] = useState<
+    "idle" | "exiting-edit" | "exiting-viewing" | "switching-zoom"
+  >("idle");
   const viewModeRef = useRef<"edit" | "viewing">("edit");
   useEffect(() => {
     viewModeRef.current = viewMode;
-    // Keep Viewing Mode at native 1.0 WebView zoom so Edit Mode's 120%+ UI scale
-    // never double-scales Viewing Mode's proportional typography!
-    invoke("set_main_window_zoom_override", {
-      zoom: viewMode === "viewing" ? 1.0 : null,
-    }).catch(() => {});
   }, [viewMode]);
+
+  // Two-phase choreographed mode transition:
+  // 1) Animate out current view cleanly at its current WebView zoom
+  // 2) Switch WebView zoom (120% <-> 100%) behind a brief dark veil so zero zoom snap is visible
+  // 3) Mount & animate in target view already settled at its exact zoom!
+  const handleEnterViewingMode = async () => {
+    if (viewModeRef.current === "viewing" || modeTransition !== "idle") return;
+    setModeTransition("exiting-edit");
+    await new Promise((r) => window.setTimeout(r, 155));
+    setModeTransition("switching-zoom");
+    await invoke("set_main_window_zoom_override", { zoom: 1.0 }).catch(() => {});
+    await new Promise((r) => window.setTimeout(r, 40));
+    viewModeRef.current = "viewing";
+    setViewMode("viewing");
+    setModeTransition("idle");
+  };
+
+  const handleExitViewingMode = async () => {
+    if (viewModeRef.current === "edit" || modeTransition !== "idle") return;
+    setModeTransition("exiting-viewing");
+    await new Promise((r) => window.setTimeout(r, 185));
+    setModeTransition("switching-zoom");
+    await invoke("set_main_window_zoom_override", { zoom: null }).catch(() => {});
+    await new Promise((r) => window.setTimeout(r, 45));
+    viewModeRef.current = "edit";
+    setViewMode("edit");
+    setModeTransition("idle");
+  };
 
   const [tab, setTab] = useState<TabId>("lyrics");
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -827,6 +853,10 @@ export default function App() {
       ? Math.min(100, (displayPosMs / player.duration_ms) * 100)
       : 0;
 
+  if (modeTransition === "switching-zoom") {
+    return <div className="mode-switching-veil" />;
+  }
+
   if (viewMode === "viewing" && settings) {
     return (
       <>
@@ -839,7 +869,8 @@ export default function App() {
           onCoverError={() => setCoverFailed(true)}
           clockRef={clockRef}
           t={t}
-          onExitViewing={() => setViewMode("edit")}
+          exiting={modeTransition === "exiting-viewing"}
+          onExitViewing={handleExitViewingMode}
           onPatchOverlay={(patch: Partial<OverlaySettings>) =>
             saveSettings({
               ...settings,
@@ -854,7 +885,9 @@ export default function App() {
   }
 
   return (
-    <div className="app-layout">
+    <div
+      className={`app-layout ${modeTransition === "exiting-edit" ? "studio-exiting" : ""}`}
+    >
       <Sidebar
         tab={tab}
         onSelectTab={setTab}
@@ -904,7 +937,7 @@ export default function App() {
             {settings && (
               <button
                 className="btn sm primary"
-                onClick={() => setViewMode("viewing")}
+                onClick={handleEnterViewingMode}
               >
                 <Maximize2 size={12} /> {t.switchToViewingBtn}
               </button>

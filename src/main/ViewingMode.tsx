@@ -36,6 +36,7 @@ interface ViewingModeProps {
   onCoverError: () => void;
   clockRef: React.MutableRefObject<LiveClockRef>;
   t: Messages;
+  exiting?: boolean;
   onExitViewing: () => void;
   onPatchOverlay: (patch: Partial<OverlaySettings>) => void;
   onToggleOverlayVisible: () => void;
@@ -137,6 +138,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   onCoverError,
   clockRef,
   t,
+  exiting = false,
   onExitViewing,
   onPatchOverlay,
   onToggleOverlayVisible,
@@ -148,7 +150,9 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
   const springsRef = useRef<LineSpring[]>([]);
+  const initializedRef = useRef<boolean>(false);
   const activeIdxRef = useRef<number>(-1);
+  const jumpDeltaRef = useRef<number>(1);
   const switchAtRef = useRef<number>(performance.now());
   const hoveredIdxRef = useRef<number>(-1);
   const peekIdxRef = useRef<{ idx: number; until: number } | null>(null);
@@ -257,7 +261,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     });
   }, [lines, overlay.show_ruby]);
 
-  // Reset springs cleanly whenever song or line count changes
+  // Reset springs cleanly whenever song or line count changes (first frame snaps to exact active position!)
   useEffect(() => {
     lineRefs.current = lineRefs.current.slice(0, renderedLines.length);
     springsRef.current = renderedLines.map((_, idx) => ({
@@ -270,7 +274,9 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       blur: idx === 0 ? 0 : 1.5,
       vBlur: 0,
     }));
+    initializedRef.current = false;
     activeIdxRef.current = -1;
+    jumpDeltaRef.current = 1;
     switchAtRef.current = performance.now();
     peekIdxRef.current = null;
   }, [song?.folder_path, renderedLines.length]);
@@ -324,6 +330,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         }
 
         if (focusIdx !== activeIdxRef.current) {
+          jumpDeltaRef.current =
+            activeIdxRef.current < 0 ? 999 : Math.abs(focusIdx - activeIdxRef.current);
           activeIdxRef.current = focusIdx;
           switchAtRef.current = now;
         }
@@ -355,21 +363,20 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         const elapsedSinceSwitch = now - switchAtRef.current;
         const useBlur = blurEnabledRef.current;
         const hovered = hoveredIdxRef.current;
+        const isFirstFrame = !initializedRef.current;
+        // Disable staggered wave on large seeks (>2 lines) so lines glide in formation without crossing
+        const allowStagger = !isFirstFrame && jumpDeltaRef.current <= 2;
 
+        // 1. Advance all springs
         for (let i = 0; i < count; i++) {
-          const el = lineRefs.current[i];
           const sp = springsRef.current[i];
-          if (!el || !sp) continue;
+          if (!sp) continue;
 
           const dist = Math.abs(i - focusIdx);
           const isFocus = i === focusIdx;
-          const isRealActive = i === realActive;
           const isHover = i === hovered;
 
-          // Apple Music signature staggered wave scroll (~32ms per line away from active line)
-          const staggerMs = Math.min(dist, 6) * 32;
           const targetY = cumY[i] + baseShift;
-          // Active whole line slightly larger (1.06x) vs inactive (0.93x); NO per-character zoom!
           const targetScale = isFocus ? 1.06 : isHover ? 0.99 : 0.93;
           const targetOpacity = isFocus
             ? 1.0
@@ -381,18 +388,54 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
               ? 0
               : Math.min(3.2, dist === 1 ? 0.85 : dist === 2 ? 1.8 : 2.8);
 
-          if (elapsedSinceSwitch >= staggerMs) {
-            [sp.y, sp.vy] = stepSpring(sp.y, sp.vy, targetY, 165, 23.5, dt);
+          if (isFirstFrame) {
+            // Snap cleanly on initial frame so entering Viewing Mode mid-song NEVER causes a line pileup!
+            sp.y = targetY;
+            sp.vy = 0;
+            sp.scale = targetScale;
+            sp.vScale = 0;
+            sp.opacity = targetOpacity;
+            sp.vOpacity = 0;
+            sp.blur = targetBlur;
+            sp.vBlur = 0;
+          } else {
+            const staggerMs = allowStagger ? Math.min(dist, 5) * 24 : 0;
+            if (elapsedSinceSwitch >= staggerMs) {
+              [sp.y, sp.vy] = stepSpring(sp.y, sp.vy, targetY, 175, 25, dt);
+            }
+            [sp.scale, sp.vScale] = stepSpring(sp.scale, sp.vScale, targetScale, 210, 26, dt);
+            [sp.opacity, sp.vOpacity] = stepSpring(sp.opacity, sp.vOpacity, targetOpacity, 185, 26, dt);
+            [sp.blur, sp.vBlur] = stepSpring(sp.blur, sp.vBlur, targetBlur, 175, 26, dt);
           }
-          [sp.scale, sp.vScale] = stepSpring(sp.scale, sp.vScale, targetScale, 210, 25, dt);
-          [sp.opacity, sp.vOpacity] = stepSpring(sp.opacity, sp.vOpacity, targetOpacity, 185, 25, dt);
-          [sp.blur, sp.vBlur] = stepSpring(sp.blur, sp.vBlur, targetBlur, 175, 25, dt);
+        }
 
+        // 2. Enforce strict non-overlap floor so adjacent lyric lines can NEVER physically collide or overlap
+        if (!isFirstFrame) {
+          const minGap = gap * 0.78;
+          for (let i = 1; i < count; i++) {
+            const prevSp = springsRef.current[i - 1];
+            const curSp = springsRef.current[i];
+            if (!prevSp || !curSp) continue;
+            const minAllowedY = prevSp.y + heights[i - 1] + minGap;
+            if (curSp.y < minAllowedY) {
+              curSp.y = minAllowedY;
+              if (curSp.vy < prevSp.vy) curSp.vy = prevSp.vy;
+            }
+          }
+        }
+        initializedRef.current = true;
+
+        // 3. Commit transforms & verbatim karaoke sweep to DOM
+        for (let i = 0; i < count; i++) {
+          const el = lineRefs.current[i];
+          const sp = springsRef.current[i];
+          if (!el || !sp) continue;
+
+          const isRealActive = i === realActive;
           el.style.transform = `translate3d(0, ${sp.y.toFixed(2)}px, 0) scale(${sp.scale.toFixed(4)})`;
           el.style.opacity = sp.opacity.toFixed(3);
           el.style.filter = sp.blur > 0.08 ? `blur(${sp.blur.toFixed(2)}px)` : "none";
 
-          // Per-character / per-<ruby> verbatim sweep (clean sweep + soft glow, zero per-char scaling)
           const sweepEls = el.querySelectorAll<HTMLElement>("[data-sw-s]");
           if (sweepEls.length > 0) {
             for (let k = 0; k < sweepEls.length; k++) {
@@ -514,7 +557,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   return (
     <div
       ref={shellRef}
-      className="vm-shell"
+      className={`vm-shell ${exiting ? "vm-exiting" : ""}`}
       style={{ "--vm-main-scale": mainScale } as React.CSSProperties}
     >
       {/* Dynamic Ambient Blurred Album Art Backdrop */}

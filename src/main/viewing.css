@@ -16,11 +16,24 @@
 @keyframes vmEnter {
   from {
     opacity: 0;
-    transform: scale(0.985);
+    transform: scale(0.97);
   }
   to {
     opacity: 1;
     transform: scale(1);
+  }
+}
+
+@keyframes vmExit {
+  from {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96);
+    filter: blur(6px);
   }
 }
 
@@ -35,6 +48,11 @@
   color: #ffffff;
   user-select: none;
   animation: vmEnter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.vm-shell.vm-exiting {
+  animation: vmExit 190ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+  pointer-events: none;
 }
 
 .vm-backdrop {
