@@ -335,6 +335,20 @@ select {
   border-color: rgba(56, 249, 215, 0.35);
 }
 
+.lib-row.jump-flash {
+  background: rgba(56, 249, 215, 0.24);
+  border-color: rgba(56, 249, 215, 0.72);
+}
+
+.lib-num {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+  opacity: 0.85;
+  margin-right: 5px;
+}
+
 .lib-item {
   flex: 1;
   min-width: 0;

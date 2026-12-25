@@ -59,6 +59,8 @@ pub struct SongMeta {
     pub offset_ms: i64,
     pub lyric_type: LyricType,
     pub folder_name: String,
+    #[serde(default)]
+    pub song_number: Option<u32>,
     pub updated_at: String,
     #[serde(default)]
     pub cover_url: Option<String>,

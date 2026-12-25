@@ -8,6 +8,7 @@ import {
   FileCode2,
   FolderOpen,
   Languages,
+  LocateFixed,
   Lock,
   Music2,
   Play,
@@ -348,7 +349,21 @@ export default function App() {
   }, [coverSrc]);
 
   const activeRowRef = useRef<HTMLDivElement | null>(null);
+  const playingLibRowRef = useRef<HTMLDivElement | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const flashTimer = useRef<number | null>(null);
+  const [jumpFlash, setJumpFlash] = useState(false);
+
+  const handleJumpToPlayingInLibrary = () => {
+    if (!playingSong) return;
+    playingLibRowRef.current?.scrollIntoView({
+      behavior: "smooth",
+      block: "center",
+    });
+    setJumpFlash(true);
+    if (flashTimer.current) window.clearTimeout(flashTimer.current);
+    flashTimer.current = window.setTimeout(() => setJumpFlash(false), 1200);
+  };
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -944,16 +959,28 @@ export default function App() {
         <div className="library-section">
           <div className="section-header">
             <span>{fmt(t.libraryTitle, { count: localSongs.length })}</span>
-            <button
-              className="btn sm"
-              title={t.openLyricsRootTitle}
-              onClick={() =>
-                settings &&
-                invoke("open_path_in_explorer", { path: settings.lyrics_dir })
-              }
-            >
-              <FolderOpen size={12} />
-            </button>
+            <div style={{ display: "flex", gap: 4 }}>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={!playingSong}
+                title={t.jumpToPlayingTitle}
+                onClick={handleJumpToPlayingInLibrary}
+              >
+                <LocateFixed size={12} />
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                title={t.openLyricsRootTitle}
+                onClick={() =>
+                  settings &&
+                  invoke("open_path_in_explorer", { path: settings.lyrics_dir })
+                }
+              >
+                <FolderOpen size={12} />
+              </button>
+            </div>
           </div>
           <div className="library-list">
             {localSongs.length === 0 ? (
@@ -967,7 +994,10 @@ export default function App() {
                 return (
                   <div
                     key={item.folder_name}
-                    className={`lib-row ${isEditingItem ? "editing" : ""}`}
+                    ref={isPlayingItem ? playingLibRowRef : null}
+                    className={`lib-row ${isEditingItem ? "editing" : ""} ${
+                      isPlayingItem && jumpFlash ? "jump-flash" : ""
+                    }`}
                   >
                     <button
                       type="button"
@@ -995,7 +1025,14 @@ export default function App() {
                           )
                       }
                     >
-                      <div className="lib-item-title">{item.title}</div>
+                      <div className="lib-item-title">
+                        {item.song_number != null && (
+                          <span className="lib-num">
+                            #{String(item.song_number).padStart(3, "0")}
+                          </span>
+                        )}
+                        {item.title}
+                      </div>
                       <div className="lib-item-sub">
                         <span>{item.artist || t.unknownArtist}</span>
                         <span>

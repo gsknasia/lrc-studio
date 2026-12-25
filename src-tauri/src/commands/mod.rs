@@ -458,6 +458,7 @@ pub async fn apply_search_candidate(
         offset_ms: 0,
         lyric_type: fetched.lyric_type,
         folder_name,
+        song_number: None,
         updated_at: Utc::now().to_rfc3339(),
         cover_url: fetched.cover_url,
     };
@@ -532,6 +533,7 @@ pub fn import_local_lrc(
         offset_ms: 0,
         lyric_type,
         folder_name,
+        song_number: None,
         updated_at: Utc::now().to_rfc3339(),
         cover_url: None,
     };
@@ -1083,6 +1085,7 @@ pub async fn handle_track_changed(
                 offset_ms: 0,
                 lyric_type: fetched.lyric_type,
                 folder_name,
+                song_number: None,
                 updated_at: Utc::now().to_rfc3339(),
                 cover_url: fetched.cover_url,
             };

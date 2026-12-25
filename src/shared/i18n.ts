@@ -54,6 +54,7 @@ export interface Messages {
   navFiles: string;
   navSettings: string;
   libraryTitle: string;
+  jumpToPlayingTitle: string;
   openLyricsRootTitle: string;
   libraryEmpty: string;
 
@@ -304,6 +305,7 @@ const ZH_HANS: Messages = {
   navFiles: "文件导入",
   navSettings: "桌面设置",
   libraryTitle: "本地已保存歌词 ({count})",
+  jumpToPlayingTitle: "跳转到当前播放歌曲",
   openLyricsRootTitle: "打开本地歌词根目录",
   libraryEmpty: "暂无本地缓存，播放歌曲或手动导入后将自动保存到本地。",
 
@@ -549,6 +551,7 @@ const ZH_HANT: Messages = {
   navFiles: "檔案匯入",
   navSettings: "桌面設定",
   libraryTitle: "本機已儲存歌詞 ({count})",
+  jumpToPlayingTitle: "跳轉至目前播放歌曲",
   openLyricsRootTitle: "開啟本機歌詞根目錄",
   libraryEmpty: "尚無本機快取，播放歌曲或手動匯入後將自動儲存至本機。",
 
@@ -794,6 +797,7 @@ const JA: Messages = {
   navFiles: "ファイル",
   navSettings: "設定",
   libraryTitle: "ローカル保存済み ({count})",
+  jumpToPlayingTitle: "再生中の曲へジャンプ",
   openLyricsRootTitle: "ローカル歌詞フォルダを開く",
   libraryEmpty: "保存済みの歌詞はありません。再生または手動インポートで自動保存されます。",
 
@@ -1039,6 +1043,7 @@ const EN: Messages = {
   navFiles: "Local Files",
   navSettings: "Settings",
   libraryTitle: "Saved Lyrics ({count})",
+  jumpToPlayingTitle: "Jump to currently playing song",
   openLyricsRootTitle: "Open local lyrics directory",
   libraryEmpty: "No local lyrics yet. Tracks are saved automatically once matched or imported.",
 

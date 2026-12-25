@@ -42,6 +42,7 @@ export interface SongMeta {
   offset_ms: number;
   lyric_type: LyricType;
   folder_name: string;
+  song_number?: number | null;
   updated_at: string;
   cover_url?: string | null;
 }

@@ -879,6 +879,7 @@ mod tests {
             offset_ms: 0,
             lyric_type: LyricType::Verbatim,
             folder_name: "YOASOBI - 夜に駆ける".into(),
+            song_number: None,
             updated_at: "2026-01-01".into(),
             cover_url: None,
         };
