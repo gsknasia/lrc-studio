@@ -133,12 +133,20 @@ export interface OverlaySettings {
   bottom_margin: number;
 }
 
+export interface PlayerGlobalOffsets {
+  qqmusic: number;
+  cloudmusic: number;
+  applemusic: number;
+  other: number;
+}
+
 export interface AppSettings {
   lyrics_dir: string;
   preferred_player: string;
   preferred_lyric_source: "netease" | "qqmusic" | string;
   language: "auto" | "zh-Hans" | "zh-Hant" | "ja" | "en" | string;
   global_offset_ms: number;
+  player_offsets?: PlayerGlobalOffsets;
   auto_generate_ruby: boolean;
   auto_generate_romaji: boolean;
   toggle_lock_shortcut: string;
@@ -159,6 +167,7 @@ export interface InitialStatePayload {
 export interface PlayerTickPayload {
   connected: boolean;
   app_id: string;
+  active_player_key: string;
   title: string;
   artist: string;
   album: string;
@@ -166,5 +175,6 @@ export interface PlayerTickPayload {
   position_ms: number;
   duration_ms: number;
   has_timeline: boolean;
+  player_global_offset_ms: number;
   effective_offset_ms: number;
 }

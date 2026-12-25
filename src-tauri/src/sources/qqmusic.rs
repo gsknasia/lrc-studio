@@ -758,6 +758,7 @@ fn build_qq_lyrics(
         };
         let filtered: Vec<(u64, String)> = trans_pairs
             .into_iter()
+            .map(|(ts, t)| (ts, sanitize_qq_qrc_text(&t)))
             .filter(|(_, t)| !t.is_empty() && t != "//")
             .collect();
         merge_companion_lines(&mut lines, &filtered, true);
@@ -776,6 +777,7 @@ fn build_qq_lyrics(
         };
         let filtered: Vec<(u64, String)> = roma_pairs
             .into_iter()
+            .map(|(ts, t)| (ts, sanitize_qq_qrc_text(&t)))
             .filter(|(_, t)| !t.is_empty() && t != "//")
             .collect();
         merge_companion_lines(&mut lines, &filtered, false);
@@ -794,6 +796,29 @@ fn build_qq_lyrics(
     })
 }
 
+/// Strip orphan QQ Music QRC timing artifacts such as `(14974,283)` or `<14974,283>`
+/// that frequently leak into QQ's `roma` / `trans` / `lyric` payloads (e.g. English lines
+/// inside K-pop songs like `Gee`), while preserving legitimate parenthesized lyrics like `(Yeah)`.
+pub fn sanitize_qq_qrc_text(text: &str) -> String {
+    let timing_paren_re = Regex::new(r"\(\s*\d+\s*,\s*\d+(?:\s*,\s*\d+)?\s*\)").unwrap();
+    let timing_angle_re = Regex::new(r"<\s*\d+\s*,\s*\d+(?:\s*,\s*\d+)?\s*>").unwrap();
+    let step1 = timing_paren_re.replace_all(text, "");
+    let step2 = timing_angle_re.replace_all(&step1, "");
+    let mut cleaned = String::with_capacity(step2.len());
+    let mut prev_space = false;
+    for ch in step2.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+            }
+            prev_space = true;
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    cleaned
+}
 pub fn looks_like_qrc(content: &str) -> bool {
     let re = Regex::new(r"(?m)^\[\d+,\d+\]").unwrap();
     re.is_match(content)
@@ -839,11 +864,11 @@ pub fn parse_qrc_content(content: &str) -> Vec<LyricLine> {
         }
 
         if plain.trim().is_empty() {
-            let fallback = body.trim();
+            let fallback = sanitize_qq_qrc_text(body);
             if fallback.is_empty() {
                 continue;
             }
-            plain = fallback.to_string();
+            plain = fallback;
         }
 
         lines.push(LyricLine {
@@ -881,5 +906,19 @@ mod tests {
         assert_eq!(lines[0].words[0].char_end, 1);
         assert_eq!(lines[0].words[2].start_ms, 2474);
         assert_eq!(lines[0].words[2].duration_ms, 400);
+    }
+
+    #[test]
+    fn test_qq_qrc_orphan_timing_tag_sanitized() {
+        // Reproduces QQ Music `Gee` bug where roma line contains bare `(14974,283)`
+        assert_eq!(sanitize_qq_qrc_text("(14974,283)"), "");
+        assert_eq!(
+            sanitize_qq_qrc_text("My angel (14974,283) (Yeah)"),
+            "My angel (Yeah)"
+        );
+        let qrc_roma = "[14974,283](14974,283)\n[16000,1500]neo(16000,500)mu(16500,500)\n";
+        let parsed = parse_qrc_content(qrc_roma);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].text, "neomu");
     }
 }

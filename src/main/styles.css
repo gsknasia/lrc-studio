@@ -1387,3 +1387,522 @@ input[type="range"] {
   align-items: center;
   gap: 10px;
 }
+
+.offset-row.global-offset {
+  border-color: rgba(56, 249, 215, 0.2);
+  background: rgba(56, 249, 215, 0.05);
+}
+
+.offset-label-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.offset-pending-dot {
+  font-size: 10px;
+  color: var(--warn);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+/* ============================================================
+   Apple Music-style 120fps Adaptive Viewing Mode (Landscape & Portrait)
+   ============================================================ */
+@keyframes vmDriftA {
+  0%   { transform: translate3d(-6%, -4%, 0) scale(1.22) rotate(0deg); }
+  50%  { transform: translate3d(5%, 6%, 0) scale(1.32) rotate(10deg); }
+  100% { transform: translate3d(-6%, -4%, 0) scale(1.22) rotate(0deg); }
+}
+
+@keyframes vmDriftB {
+  0%   { transform: translate3d(7%, 5%, 0) scale(1.28) rotate(0deg); }
+  50%  { transform: translate3d(-6%, -5%, 0) scale(1.18) rotate(-12deg); }
+  100% { transform: translate3d(7%, 5%, 0) scale(1.28) rotate(0deg); }
+}
+
+.vm-shell {
+  container-type: inline-size;
+  container-name: vmstage;
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: #0b101d;
+  color: #ffffff;
+  user-select: none;
+}
+
+.vm-backdrop {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.vm-bg-img {
+  position: absolute;
+  inset: -14%;
+  width: 128%;
+  height: 128%;
+  object-fit: cover;
+  will-change: transform;
+}
+
+.vm-bg-a {
+  filter: blur(72px) saturate(1.45) brightness(0.56);
+  animation: vmDriftA 24s ease-in-out infinite;
+}
+
+.vm-bg-b {
+  opacity: 0.52;
+  mix-blend-mode: screen;
+  filter: blur(92px) saturate(1.6) brightness(0.46);
+  animation: vmDriftB 30s ease-in-out infinite;
+}
+
+.vm-bg-fallback {
+  position: absolute;
+  inset: -15%;
+  background:
+    radial-gradient(circle at 22% 30%, rgba(56, 249, 215, 0.28), transparent 48%),
+    radial-gradient(circle at 78% 72%, rgba(96, 165, 250, 0.34), transparent 52%),
+    linear-gradient(135deg, #0b1224 0%, #171530 52%, #0a101d 100%);
+  animation: vmDriftA 26s ease-in-out infinite;
+}
+
+.vm-bg-scrim {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 24% 48%, rgba(6, 10, 18, 0.16), rgba(6, 10, 18, 0.62) 86%);
+}
+
+.vm-corner-bar {
+  position: absolute;
+  top: 16px;
+  right: 20px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0.72;
+  transition: opacity 180ms ease;
+}
+
+.vm-corner-bar:hover {
+  opacity: 1;
+}
+
+.vm-glass-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 23, 42, 0.38);
+  backdrop-filter: blur(16px);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.vm-glass-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.vm-glass-btn.active {
+  background: rgba(56, 249, 215, 0.22);
+  border-color: rgba(56, 249, 215, 0.55);
+  color: #a7f3d0;
+}
+
+.vm-glass-btn.primary {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.3);
+  color: #ffffff;
+}
+
+.vm-glass-btn.sm {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.vm-size-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 23, 42, 0.38);
+  backdrop-filter: blur(16px);
+  overflow: hidden;
+}
+
+.vm-size-btn {
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 5px 8px;
+  cursor: pointer;
+}
+
+.vm-size-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.vm-size-val {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.72);
+  padding: 0 3px;
+}
+
+.vm-grid {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: minmax(290px, 42%) 1fr;
+  grid-template-rows: 1fr;
+  gap: 36px;
+  padding: 36px 48px;
+}
+
+.vm-left-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 20px;
+  min-width: 0;
+}
+
+.vm-cover-lg {
+  width: min(100%, 340px);
+  aspect-ratio: 1 / 1;
+  border-radius: 16px;
+  overflow: hidden;
+  background: rgba(15, 23, 42, 0.65);
+  box-shadow: 0 26px 64px rgba(0, 0, 0, 0.55);
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 420ms ease;
+}
+
+.vm-cover-lg.paused {
+  transform: scale(0.92);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+}
+
+.vm-cover-lg img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.vm-cover-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, rgba(56, 249, 215, 0.14), rgba(96, 165, 250, 0.18));
+}
+
+.vm-desktop-meta {
+  width: min(100%, 340px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vm-title-lg {
+  font-size: 18px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.96);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vm-artist-lg {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.68);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vm-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.vm-prog-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.2);
+  overflow: hidden;
+}
+
+.vm-prog-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+}
+
+.vm-prog-times {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.62);
+  font-variant-numeric: tabular-nums;
+}
+
+.vm-play-pill {
+  font-family: var(--ui-font);
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.vm-portrait-header,
+.vm-portrait-footer {
+  display: none;
+}
+
+.vm-lyric-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.92) 12%,
+    #000 23%,
+    #000 77%,
+    rgba(0, 0, 0, 0.86) 89%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.92) 12%,
+    #000 23%,
+    #000 77%,
+    rgba(0, 0, 0, 0.86) 89%,
+    transparent 100%
+  );
+}
+
+.vm-empty {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: rgba(255, 255, 255, 0.58);
+  font-size: 15px;
+}
+
+.vm-line {
+  position: absolute;
+  left: 0;
+  right: 14px;
+  top: 0;
+  transform-origin: left center;
+  cursor: pointer;
+  padding: 8px 14px;
+  border-radius: 14px;
+  will-change: transform, opacity, filter;
+  transition: background-color 180ms ease;
+}
+
+.vm-line:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.vm-main {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.92;
+  word-break: break-word;
+}
+
+.vm-main ruby {
+  ruby-position: over;
+  ruby-align: center;
+}
+
+.vm-main rt {
+  font-size: 0.42em;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  line-height: 1.1;
+  transform: translateY(-1px);
+}
+
+.vm-unit {
+  display: inline-block;
+  white-space: pre;
+}
+
+.vm-space {
+  display: inline-block;
+  width: 0.36em;
+}
+
+.vm-sweep {
+  background: linear-gradient(
+    90deg,
+    #ffffff var(--ps, 0%),
+    rgba(255, 255, 255, 0.36) var(--pe, 0%)
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.vm-rt-sweep {
+  display: inline-block;
+  white-space: nowrap;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.96) var(--ps, 0%),
+    rgba(255, 255, 255, 0.34) var(--pe, 0%)
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.vm-roma {
+  font-weight: 500;
+  letter-spacing: 0.015em;
+  color: rgba(196, 224, 255, 0.86);
+  margin-top: 6px;
+  line-height: 1.45;
+}
+
+.vm-trans {
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: rgba(255, 255, 255, 0.78);
+  margin-top: 5px;
+  line-height: 1.5;
+}
+
+/* Portrait / Narrow Adaptive Layout (< 720px — matches Fig 4) */
+@container vmstage (max-width: 720px) {
+  .vm-corner-bar {
+    display: none;
+  }
+
+  .vm-grid {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr auto;
+    gap: 10px;
+    padding: 16px 18px 20px;
+  }
+
+  .vm-left-col {
+    display: none;
+  }
+
+  .vm-portrait-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .vm-portrait-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .vm-cover-sm {
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+    overflow: hidden;
+    flex-shrink: 0;
+    background: rgba(15, 23, 42, 0.7);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.4);
+  }
+
+  .vm-cover-sm img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .vm-portrait-texts {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .vm-title-sm {
+    font-size: 14px;
+    font-weight: 700;
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .vm-artist-sm {
+    font-size: 11.5px;
+    color: rgba(255, 255, 255, 0.68);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .vm-portrait-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .vm-portrait-footer {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 6px;
+  }
+
+  .vm-main {
+    font-size: 22px;
+    line-height: 1.96;
+  }
+}

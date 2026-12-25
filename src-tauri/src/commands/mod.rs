@@ -7,8 +7,10 @@ use reqwest::Client;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::annotator::korean::{contains_hangul, hangul_to_romaji};
 use crate::annotator::{
-    annotate_line, annotate_song_lines, generate_line_romaji, is_japanese_song,
+    annotate_line, annotate_song_lines, annotate_song_lines_with_options, detect_song_language,
+    generate_line_romaji, DetectedLanguage,
 };
 use crate::model::lrc::{classify_lyric_quality, parse_lrc, LyricQualityIssue};
 use crate::model::{
@@ -51,6 +53,7 @@ pub struct InitialStatePayload {
 pub struct PlayerTickPayload {
     pub connected: bool,
     pub app_id: String,
+    pub active_player_key: String,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -58,6 +61,7 @@ pub struct PlayerTickPayload {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub has_timeline: bool,
+    pub player_global_offset_ms: i64,
     pub effective_offset_ms: i64,
 }
 
@@ -694,7 +698,27 @@ pub fn regenerate_ruby(
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
     let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
 
+    let detected = detect_song_language(&song.lines);
+    if !force_japanese && matches!(detected, DetectedLanguage::Chinese | DetectedLanguage::Other) {
+        return Err("当前歌曲识别为中文或非日语歌曲，已跳过注音以防误标".to_string());
+    }
+
     let custom_readings = load_custom_readings(&lyrics_dir);
+    if !force_japanese && detected == DetectedLanguage::Korean {
+        // Korean songs only generate clean romaji (no top ruby)
+        annotate_song_lines_with_options(
+            &mut song.lines,
+            &custom_readings,
+            false,
+            false,
+            false,
+            true,
+            true,
+        )?;
+        save_roma_file(&folder, &song.lines)?;
+        return reload_after_edit(&app, &state, &folder);
+    }
+
     let sync_roma = settings.auto_generate_romaji
         || song.lines.iter().any(|l| {
             l.romaji
@@ -703,10 +727,12 @@ pub fn regenerate_ruby(
                 .unwrap_or(false)
         });
 
-    annotate_song_lines(
+    // Explicit user refresh/calibration overwrites ruby with latest dictionary & custom readings
+    annotate_song_lines_with_options(
         &mut song.lines,
         &custom_readings,
         force_japanese,
+        true,
         true,
         sync_roma,
         sync_roma,
@@ -755,13 +781,33 @@ pub fn regenerate_romaji(
 ) -> Result<LoadedSong, String> {
     let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
 
-    if !is_japanese_song(&song.lines) && !song.lines.iter().any(|l| !l.rubies.is_empty()) {
-        return Err("当前歌曲未检测到日语假名或注音，无需生成日语罗马音".to_string());
-    }
+    let lang = detect_song_language(&song.lines);
+    let has_ruby = song.lines.iter().any(|l| !l.rubies.is_empty());
 
-    for line in &mut song.lines {
-        if !line.text.trim().is_empty() {
-            line.romaji = Some(generate_line_romaji(&line.text, &line.rubies));
+    match lang {
+        DetectedLanguage::Korean => {
+            for line in &mut song.lines {
+                if !line.text.trim().is_empty() && contains_hangul(&line.text) {
+                    line.romaji = Some(hangul_to_romaji(&line.text));
+                }
+            }
+        }
+        DetectedLanguage::Japanese => {
+            for line in &mut song.lines {
+                if !line.text.trim().is_empty() {
+                    line.romaji = Some(generate_line_romaji(&line.text, &line.rubies));
+                }
+            }
+        }
+        _ if has_ruby => {
+            for line in &mut song.lines {
+                if !line.text.trim().is_empty() {
+                    line.romaji = Some(generate_line_romaji(&line.text, &line.rubies));
+                }
+            }
+        }
+        _ => {
+            return Err("当前歌曲识别为中文或非日/韩语歌曲，无需生成罗马音".to_string());
         }
     }
 
@@ -849,6 +895,23 @@ pub fn set_song_offset(
     let (_, folder) = load_target_song(&state, folder_path.as_deref())?;
     update_song_offset(&folder, offset_ms)?;
     reload_after_edit(&app, &state, &folder)
+}
+
+#[tauri::command]
+pub fn set_player_global_offset(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    player_key: String,
+    offset_ms: i64,
+) -> Result<AppSettings, String> {
+    let updated = {
+        let mut guard = state.settings.lock().unwrap();
+        guard.set_player_offset(&player_key, offset_ms);
+        guard.clone()
+    };
+    save_settings(&state.data_root, &updated)?;
+    let _ = app.emit("settings-updated", &updated);
+    Ok(updated)
 }
 
 #[tauri::command]

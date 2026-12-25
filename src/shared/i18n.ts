@@ -46,6 +46,14 @@ export interface Messages {
   lyricTypeLine: string;
   lyricTypePlain: string;
   offsetLabel: string;
+  playerGlobalOffsetLabel: string;
+  playerOtherLabel: string;
+  offsetPendingHint: string;
+  switchToViewingBtn: string;
+  switchToEditBtn: string;
+  switchToEditShort: string;
+  viewingTransSizeTitle: string;
+  viewingBlurBtn: string;
   smtcHintPrefix: string;
   smtcHintBold: string;
   smtcHintSuffix: string;
@@ -299,6 +307,14 @@ const ZH_HANS: Messages = {
   lyricTypeLine: "逐行",
   lyricTypePlain: "纯文本",
   offsetLabel: "时间轴偏移: {offset}ms",
+  playerGlobalOffsetLabel: "{player} 全局: {offset}ms",
+  playerOtherLabel: "通用播放器",
+  offsetPendingHint: "待保存",
+  switchToViewingBtn: "观看模式",
+  switchToEditBtn: "编辑模式",
+  switchToEditShort: "编辑",
+  viewingTransSizeTitle: "调节翻译中文字号（同时同步桌面歌词）",
+  viewingBlurBtn: "景深",
   smtcHintPrefix: "若播放器正在播放却未连接，请确认已开启",
   smtcHintBold: "「系统媒体传输控件 (SMTC)」",
   smtcHintSuffix: "，或在设置中切换监听目标。",
@@ -547,6 +563,14 @@ const ZH_HANT: Messages = {
   lyricTypeLine: "逐行",
   lyricTypePlain: "純文字",
   offsetLabel: "時間軸偏移: {offset}ms",
+  playerGlobalOffsetLabel: "{player} 全域: {offset}ms",
+  playerOtherLabel: "一般播放器",
+  offsetPendingHint: "待儲存",
+  switchToViewingBtn: "觀看模式",
+  switchToEditBtn: "編輯模式",
+  switchToEditShort: "編輯",
+  viewingTransSizeTitle: "調整翻譯中文字號（同時同步桌面歌詞）",
+  viewingBlurBtn: "景深",
   smtcHintPrefix: "若播放器正在播放卻未連線，請確認已開啟",
   smtcHintBold: "「系統媒體傳輸控制 (SMTC)」",
   smtcHintSuffix: "，或在設定中切換監聽目標。",
@@ -795,6 +819,14 @@ const JA: Messages = {
   lyricTypeLine: "行単位",
   lyricTypePlain: "テキスト",
   offsetLabel: "タイミング補正: {offset}ms",
+  playerGlobalOffsetLabel: "{player} 全体: {offset}ms",
+  playerOtherLabel: "その他プレイヤー",
+  offsetPendingHint: "保存待ち",
+  switchToViewingBtn: "鑑賞モード",
+  switchToEditBtn: "編集モード",
+  switchToEditShort: "編集",
+  viewingTransSizeTitle: "翻訳フォントサイズを調整（デスクトップ歌詞にも反映）",
+  viewingBlurBtn: "ぼかし",
   smtcHintPrefix: "再生中なのに連携されない場合は、プレイヤー設定で",
   smtcHintBold: "「システムメディアコントロール (SMTC)」",
   smtcHintSuffix: "を有効にするか、設定で監視対象を切り替えてください。",
@@ -1043,6 +1075,14 @@ const EN: Messages = {
   lyricTypeLine: "Line",
   lyricTypePlain: "Plain",
   offsetLabel: "Offset: {offset}ms",
+  playerGlobalOffsetLabel: "{player} Global: {offset}ms",
+  playerOtherLabel: "Other Player",
+  offsetPendingHint: "Pending",
+  switchToViewingBtn: "Viewing",
+  switchToEditBtn: "Edit Mode",
+  switchToEditShort: "Edit",
+  viewingTransSizeTitle: "Adjust translation font size (syncs with Desktop Overlay)",
+  viewingBlurBtn: "Blur",
   smtcHintPrefix: "If your player is playing but not detected, ensure",
   smtcHintBold: "System Media Transport Controls (SMTC)",
   smtcHintSuffix: "is enabled, or switch the SMTC target in Settings.",

@@ -243,6 +243,38 @@ fn default_language() -> String {
     "auto".to_string()
 }
 
+/// Independent global lyric timing offsets (ms) per music player so switching
+/// between Apple Music, QQ Music, and NetEase Cloud Music keeps each player's
+/// latency compensation intact.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlayerGlobalOffsets {
+    #[serde(default)]
+    pub qqmusic: i64,
+    #[serde(default)]
+    pub cloudmusic: i64,
+    #[serde(default)]
+    pub applemusic: i64,
+    #[serde(default)]
+    pub other: i64,
+}
+
+/// Map a Windows SMTC `SourceAppUserModelId` into a normalized player bucket key.
+pub fn detect_player_key(app_id: &str) -> &'static str {
+    let lower = app_id.to_ascii_lowercase();
+    if lower.contains("qqmusic") {
+        "qqmusic"
+    } else if lower.contains("cloudmusic") || lower.contains("netease") {
+        "cloudmusic"
+    } else if lower.contains("applemusic")
+        || lower.contains("appleinc.applemusic")
+        || lower.contains("itunes")
+    {
+        "applemusic"
+    } else {
+        "other"
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub lyrics_dir: String,
@@ -252,6 +284,8 @@ pub struct AppSettings {
     #[serde(default = "default_language")]
     pub language: String,
     pub global_offset_ms: i64,
+    #[serde(default)]
+    pub player_offsets: PlayerGlobalOffsets,
     pub auto_generate_ruby: bool,
     pub auto_generate_romaji: bool,
     pub toggle_lock_shortcut: String,
@@ -262,4 +296,39 @@ pub struct AppSettings {
     #[serde(default = "default_close_action")]
     pub close_action: String,
     pub overlay: OverlaySettings,
+}
+
+impl AppSettings {
+    /// Return the active player's global offset (falling back to legacy `global_offset_ms`
+    /// for `"other"` if `player_offsets.other` is unset).
+    pub fn global_offset_for_key(&self, key: &str) -> i64 {
+        match key {
+            "qqmusic" => self.player_offsets.qqmusic,
+            "cloudmusic" => self.player_offsets.cloudmusic,
+            "applemusic" => self.player_offsets.applemusic,
+            _ => {
+                if self.player_offsets.other != 0 {
+                    self.player_offsets.other
+                } else {
+                    self.global_offset_ms
+                }
+            }
+        }
+    }
+
+    pub fn global_offset_for_app(&self, app_id: &str) -> i64 {
+        self.global_offset_for_key(detect_player_key(app_id))
+    }
+
+    pub fn set_player_offset(&mut self, key: &str, offset_ms: i64) {
+        match key {
+            "qqmusic" => self.player_offsets.qqmusic = offset_ms,
+            "cloudmusic" => self.player_offsets.cloudmusic = offset_ms,
+            "applemusic" => self.player_offsets.applemusic = offset_ms,
+            _ => {
+                self.player_offsets.other = offset_ms;
+                self.global_offset_ms = offset_ms;
+            }
+        }
+    }
 }

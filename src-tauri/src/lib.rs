@@ -87,6 +87,7 @@ pub fn run() {
             commands::update_ruby_span,
             commands::export_translation_template,
             commands::set_song_offset,
+            commands::set_player_global_offset,
             commands::manual_sync_position,
             commands::open_path_in_explorer,
             commands::open_search_log,
@@ -313,7 +314,12 @@ pub fn run() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     let state = tick_handle.state::<AppState>();
                     let snap = state.player.snapshot();
-                    let global_off = state.settings.lock().unwrap().global_offset_ms;
+                    let active_player_key = model::detect_player_key(&snap.app_id).to_string();
+                    let global_off = state
+                        .settings
+                        .lock()
+                        .unwrap()
+                        .global_offset_for_key(&active_player_key);
                     let song_off = state
                         .current_song
                         .lock()
@@ -325,6 +331,7 @@ pub fn run() {
                     let tick = PlayerTickPayload {
                         connected: snap.connected,
                         app_id: snap.app_id.clone(),
+                        active_player_key,
                         title: snap.title.clone(),
                         artist: snap.artist.clone(),
                         album: snap.album.clone(),
@@ -332,6 +339,7 @@ pub fn run() {
                         position_ms: snap.position_ms,
                         duration_ms: snap.duration_ms,
                         has_timeline: snap.has_timeline,
+                        player_global_offset_ms: global_off,
                         effective_offset_ms: global_off + song_off,
                     };
                     let _ = tick_handle.emit("player-tick", &tick);

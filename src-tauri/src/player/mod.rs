@@ -19,6 +19,13 @@ struct ClockAnchor {
     anchor_instant: Instant,
     last_smtc_position_ms: u64,
     last_smtc_updated_ticks: i64,
+    /// When a track just switched, Windows SMTC frequently reports the *previous* track's
+    /// tail position (e.g. `03:18`) for 200-1200ms before resetting to `0:00`.
+    /// Holding `awaiting_zero_reset = true` gates position at `0:00` until SMTC resets,
+    /// preventing the jarring flash of the song's last lyric line!
+    awaiting_zero_reset: bool,
+    track_changed_at: Instant,
+    prev_track_tail_pos_ms: u64,
     thumbnail_data_url: Option<String>,
     smtc_sessions: Vec<String>,
     preferred_filter: String,
@@ -39,6 +46,9 @@ impl Default for ClockAnchor {
             anchor_instant: Instant::now(),
             last_smtc_position_ms: 0,
             last_smtc_updated_ticks: 0,
+            awaiting_zero_reset: false,
+            track_changed_at: Instant::now(),
+            prev_track_tail_pos_ms: 0,
             thumbnail_data_url: None,
             smtc_sessions: Vec::new(),
             preferred_filter: "auto".to_string(),
@@ -78,7 +88,7 @@ impl PlayerMonitor {
     pub fn snapshot(&self) -> PlayerSnapshot {
         let guard = self.anchor.lock().unwrap();
         let mut pos = guard.base_position_ms;
-        if guard.connected && guard.is_playing {
+        if guard.connected && guard.is_playing && !guard.awaiting_zero_reset {
             let elapsed = guard.anchor_instant.elapsed().as_millis() as u64;
             pos = pos.saturating_add(elapsed);
             if guard.duration_ms > 0 && pos > guard.duration_ms {
@@ -225,6 +235,13 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                 let now_ticks = now_windows_ticks();
 
                 if let Ok(mut g) = anchor.lock() {
+                    let prev_local_pos = if g.connected && g.is_playing && !g.awaiting_zero_reset {
+                        g.base_position_ms
+                            .saturating_add(g.anchor_instant.elapsed().as_millis() as u64)
+                    } else {
+                        g.base_position_ms
+                    };
+                    let prev_updated_ticks = g.last_smtc_updated_ticks;
                     let track_changed = g.title != title || g.artist != artist || g.app_id != app_id;
                     let play_state_changed = g.is_playing != is_playing;
                     let smtc_timeline_updated = smtc_pos_ms != g.last_smtc_position_ms
@@ -248,8 +265,41 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                             is_playing,
                             end_ms,
                         );
-                        g.base_position_ms = extrapolated;
+                        g.track_changed_at = now_inst;
+                        g.prev_track_tail_pos_ms = prev_local_pos;
+                        // Detect stale previous-track tail timestamp: if SMTC still shows a high
+                        // position (> 3500ms) right on track change (especially matching/near the
+                        // previous song's tail or with an un-updated timestamp), gate at 0:00 until
+                        // SMTC resets to 0:00!
+                        let looks_stale_tail = extrapolated > 3_500
+                            && (updated_ticks == prev_updated_ticks
+                                || prev_local_pos > 3_500
+                                || (end_ms > 0 && extrapolated + 2_000 >= end_ms));
+                        if looks_stale_tail {
+                            g.awaiting_zero_reset = true;
+                            g.base_position_ms = 0;
+                        } else {
+                            g.awaiting_zero_reset = false;
+                            g.base_position_ms = extrapolated;
+                        }
                         g.anchor_instant = now_inst;
+                        g.last_smtc_position_ms = smtc_pos_ms;
+                        g.last_smtc_updated_ticks = updated_ticks;
+                    } else if g.awaiting_zero_reset {
+                        let extrapolated = extrapolate_from_ticks(
+                            smtc_pos_ms,
+                            updated_ticks,
+                            now_ticks,
+                            is_playing,
+                            end_ms,
+                        );
+                        let reset_to_start = extrapolated <= 3_500;
+                        let timed_out = g.track_changed_at.elapsed() >= Duration::from_millis(2600);
+                        if reset_to_start || timed_out {
+                            g.awaiting_zero_reset = false;
+                            g.base_position_ms = if reset_to_start { extrapolated } else { 0 };
+                            g.anchor_instant = now_inst;
+                        }
                         g.last_smtc_position_ms = smtc_pos_ms;
                         g.last_smtc_updated_ticks = updated_ticks;
                     } else if has_timeline && smtc_timeline_updated {
@@ -260,7 +310,24 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                             is_playing,
                             end_ms,
                         );
-                        g.base_position_ms = extrapolated;
+                        // SMTC timeline smoothing:
+                        // - Ignore micro-jitter <= 65ms so monotonic 120fps clock stays silky smooth
+                        // - Gently blend small 65..450ms drift (35% step) to avoid visible stutter
+                        // - Snap immediately on real seeks (> 450ms) or paused state
+                        let smoothed = if is_playing {
+                            let diff = extrapolated as i64 - prev_local_pos as i64;
+                            let abs_diff = diff.abs();
+                            if abs_diff <= 65 {
+                                prev_local_pos
+                            } else if abs_diff <= 450 {
+                                ((prev_local_pos as i64) + (diff * 35 / 100)).max(0) as u64
+                            } else {
+                                extrapolated
+                            }
+                        } else {
+                            extrapolated
+                        };
+                        g.base_position_ms = smoothed;
                         g.anchor_instant = now_inst;
                         g.last_smtc_position_ms = smtc_pos_ms;
                         g.last_smtc_updated_ticks = updated_ticks;
@@ -293,10 +360,11 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
             } else if let Ok(mut g) = anchor.lock() {
                 g.connected = false;
                 g.is_playing = false;
+                g.awaiting_zero_reset = false;
                 g.smtc_sessions = session_ids;
             }
 
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(150));
         }
     }
 }

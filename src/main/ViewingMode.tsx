@@ -1,0 +1,663 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Eye, EyeOff, Music2, SlidersHorizontal } from "lucide-react";
+
+import type { Messages } from "../shared/i18n";
+import {
+  buildRenderSegments,
+  computeSweepProgress,
+  findActiveLineIndex,
+  formatCssFontFamily,
+  formatTimeClock,
+  type TimedCharChunk,
+} from "../shared/lyricRender";
+import type {
+  AppSettings,
+  LoadedSong,
+  OverlaySettings,
+  PlayerSnapshot,
+} from "../shared/types";
+
+export interface LiveClockRef {
+  basePosMs: number;
+  basePerfMs: number;
+  isPlaying: boolean;
+  effectiveOffsetMs: number;
+  durationMs: number;
+}
+
+interface ViewingModeProps {
+  song: LoadedSong | null;
+  player: PlayerSnapshot | null;
+  settings: AppSettings;
+  coverSrc: string;
+  coverFailed: boolean;
+  onCoverError: () => void;
+  clockRef: React.MutableRefObject<LiveClockRef>;
+  t: Messages;
+  onExitViewing: () => void;
+  onPatchOverlay: (patch: Partial<OverlaySettings>) => void;
+  onToggleOverlayVisible: () => void;
+}
+
+interface LineSpring {
+  y: number;
+  vy: number;
+  scale: number;
+  vScale: number;
+  opacity: number;
+  vOpacity: number;
+  blur: number;
+  vBlur: number;
+}
+
+interface SweepUnit {
+  kind: "char" | "space" | "ruby";
+  text: string;
+  reading?: string;
+  startMs: number;
+  endMs: number;
+  isVerbatim: boolean;
+}
+
+const LATIN_WORD_RE = /[A-Za-z0-9'’\-]/;
+
+function splitPlainChunk(chunk: TimedCharChunk): SweepUnit[] {
+  const chars = Array.from(chunk.text);
+  const total = Math.max(1, chars.length);
+  const dur = Math.max(1, chunk.endMs - chunk.startMs);
+  const units: SweepUnit[] = [];
+
+  let i = 0;
+  while (i < chars.length) {
+    const ch = chars[i];
+    if (ch === " " || ch === "\u3000") {
+      units.push({
+        kind: "space",
+        text: " ",
+        startMs: chunk.startMs + (i / total) * dur,
+        endMs: chunk.startMs + ((i + 1) / total) * dur,
+        isVerbatim: chunk.isVerbatim,
+      });
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    if (LATIN_WORD_RE.test(ch)) {
+      while (j < chars.length && LATIN_WORD_RE.test(chars[j])) j++;
+    }
+    units.push({
+      kind: "char",
+      text: chars.slice(i, j).join(""),
+      startMs: chunk.startMs + (i / total) * dur,
+      endMs: chunk.startMs + (j / total) * dur,
+      isVerbatim: chunk.isVerbatim,
+    });
+    i = j;
+  }
+  return units;
+}
+
+function stepSpring(
+  val: number,
+  vel: number,
+  target: number,
+  stiffness: number,
+  damping: number,
+  dt: number,
+): [number, number] {
+  const force = (target - val) * stiffness - vel * damping;
+  const nextVel = vel + force * dt;
+  const nextVal = val + nextVel * dt;
+  return [nextVal, nextVel];
+}
+
+function applySweepVars(el: HTMLElement, pct: number) {
+  if (pct <= 0.01) {
+    el.style.setProperty("--ps", "0%");
+    el.style.setProperty("--pe", "0%");
+  } else if (pct >= 99.99) {
+    el.style.setProperty("--ps", "100%");
+    el.style.setProperty("--pe", "100%");
+  } else {
+    const ps = Math.max(0, pct - 4.5);
+    const pe = Math.min(100, pct + 1.2);
+    el.style.setProperty("--ps", `${ps.toFixed(1)}%`);
+    el.style.setProperty("--pe", `${pe.toFixed(1)}%`);
+  }
+}
+
+export const ViewingMode: React.FC<ViewingModeProps> = ({
+  song,
+  player,
+  settings,
+  coverSrc,
+  coverFailed,
+  onCoverError,
+  clockRef,
+  t,
+  onExitViewing,
+  onPatchOverlay,
+  onToggleOverlayVisible,
+}) => {
+  const overlay = settings.overlay;
+  const lines = song?.lines ?? [];
+
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const springsRef = useRef<LineSpring[]>([]);
+  const activeIdxRef = useRef<number>(-1);
+  const switchAtRef = useRef<number>(performance.now());
+  const hoveredIdxRef = useRef<number>(-1);
+  const peekIdxRef = useRef<{ idx: number; until: number } | null>(null);
+
+  // Direct DOM refs for progress bars & clocks so 120fps loop causes ZERO React re-renders!
+  const dProgFillRef = useRef<HTMLDivElement | null>(null);
+  const pProgFillRef = useRef<HTMLDivElement | null>(null);
+  const dCurTimeRef = useRef<HTMLSpanElement | null>(null);
+  const pCurTimeRef = useRef<HTMLSpanElement | null>(null);
+  const dRemTimeRef = useRef<HTMLSpanElement | null>(null);
+  const pRemTimeRef = useRef<HTMLSpanElement | null>(null);
+
+  const [blurEnabled, setBlurEnabled] = useState(true);
+  const blurEnabledRef = useRef(true);
+  useEffect(() => {
+    blurEnabledRef.current = blurEnabled;
+  }, [blurEnabled]);
+
+  const transSize = overlay.translation_font_size ?? overlay.sub_font_size ?? 17;
+  const romaSize = overlay.romaji_font_size ?? 14;
+  const mainFont = formatCssFontFamily(overlay.font_family);
+  const rubyFont = formatCssFontFamily(overlay.ruby_font_family || overlay.font_family);
+  const romaFont = formatCssFontFamily(overlay.romaji_font_family || overlay.font_family);
+  const transFont = formatCssFontFamily(overlay.translation_font_family || overlay.font_family);
+
+  // Precompute atomic per-character & <ruby> sweep units per lyric line
+  const renderedLines = useMemo(() => {
+    return lines.map((line) => {
+      const segs = buildRenderSegments(line, overlay.show_ruby);
+      const units: SweepUnit[] = [];
+      for (const seg of segs) {
+        if (seg.kind === "plain") {
+          for (const ch of seg.chunks) {
+            units.push(...splitPlainChunk(ch));
+          }
+        } else {
+          units.push({
+            kind: "ruby",
+            text: seg.ruby.base,
+            reading: seg.reading,
+            startMs: seg.startMs,
+            endMs: seg.endMs,
+            isVerbatim: seg.isVerbatim,
+          });
+        }
+      }
+      return { line, units };
+    });
+  }, [lines, overlay.show_ruby]);
+
+  // Reset springs cleanly whenever song or line count changes
+  useEffect(() => {
+    lineRefs.current = lineRefs.current.slice(0, renderedLines.length);
+    springsRef.current = renderedLines.map((_, idx) => ({
+      y: idx * 92 + 120,
+      vy: 0,
+      scale: idx === 0 ? 1.06 : 0.94,
+      vScale: 0,
+      opacity: idx === 0 ? 1 : 0.34,
+      vOpacity: 0,
+      blur: idx === 0 ? 0 : 1.5,
+      vBlur: 0,
+    }));
+    activeIdxRef.current = -1;
+    switchAtRef.current = performance.now();
+    peekIdxRef.current = null;
+  }, [song?.folder_path, renderedLines.length]);
+
+  // Native 120fps / display-refresh-rate spring & karaoke sweep loop (dt-independent)
+  useEffect(() => {
+    let rafId = 0;
+    let lastNow = performance.now();
+    let lastTimeTextSec = -1;
+
+    const tick = (now: number) => {
+      const rawDt = (now - lastNow) / 1000;
+      lastNow = now;
+      const dt = Math.min(Math.max(rawDt, 0.001), 0.032);
+
+      const c = clockRef.current;
+      let rawPos = c.basePosMs;
+      if (c.isPlaying) {
+        rawPos += now - c.basePerfMs;
+        if (c.durationMs > 0 && rawPos > c.durationMs) {
+          rawPos = c.durationMs;
+        }
+      }
+      const posMs = Math.max(0, rawPos + c.effectiveOffsetMs);
+
+      // Update progress bars & timers without React state churn
+      const dur = c.durationMs;
+      const pct = dur > 0 ? Math.min(100, (rawPos / dur) * 100) : 0;
+      if (dProgFillRef.current) dProgFillRef.current.style.width = `${pct.toFixed(2)}%`;
+      if (pProgFillRef.current) pProgFillRef.current.style.width = `${pct.toFixed(2)}%`;
+
+      const secNow = Math.floor(rawPos / 1000);
+      if (secNow !== lastTimeTextSec) {
+        lastTimeTextSec = secNow;
+        const curStr = formatTimeClock(rawPos);
+        const remStr = dur > 0 ? `-${formatTimeClock(Math.max(0, dur - rawPos))}` : "--:--";
+        if (dCurTimeRef.current) dCurTimeRef.current.textContent = curStr;
+        if (pCurTimeRef.current) pCurTimeRef.current.textContent = curStr;
+        if (dRemTimeRef.current) dRemTimeRef.current.textContent = remStr;
+        if (pRemTimeRef.current) pRemTimeRef.current.textContent = remStr;
+      }
+
+      const vp = viewportRef.current;
+      const count = lines.length;
+      if (vp && count > 0) {
+        const realActive = Math.max(0, findActiveLineIndex(lines, posMs));
+        let focusIdx = realActive;
+        if (peekIdxRef.current) {
+          if (now < peekIdxRef.current.until) {
+            focusIdx = peekIdxRef.current.idx;
+          } else {
+            peekIdxRef.current = null;
+          }
+        }
+
+        if (focusIdx !== activeIdxRef.current) {
+          activeIdxRef.current = focusIdx;
+          switchAtRef.current = now;
+        }
+
+        const vpH = vp.clientHeight || 540;
+        const gap = 22;
+        const heights: number[] = new Array(count);
+        const cumY: number[] = new Array(count);
+        let acc = 0;
+        for (let i = 0; i < count; i++) {
+          const el = lineRefs.current[i];
+          const h = el ? el.offsetHeight : 76;
+          heights[i] = h;
+          cumY[i] = acc;
+          acc += h + gap;
+        }
+
+        const anchorY = vpH * 0.34 - (heights[focusIdx] || 76) * 0.5;
+        const baseShift = anchorY - (cumY[focusIdx] || 0);
+        const elapsedSinceSwitch = now - switchAtRef.current;
+        const useBlur = blurEnabledRef.current;
+        const hovered = hoveredIdxRef.current;
+
+        for (let i = 0; i < count; i++) {
+          const el = lineRefs.current[i];
+          const sp = springsRef.current[i];
+          if (!el || !sp) continue;
+
+          const dist = Math.abs(i - focusIdx);
+          const isFocus = i === focusIdx;
+          const isRealActive = i === realActive;
+          const isHover = i === hovered;
+
+          // Apple Music signature staggered wave scroll (~32ms per line away from active line)
+          const staggerMs = Math.min(dist, 6) * 32;
+          const targetY = cumY[i] + baseShift;
+          // Active whole line slightly larger (1.06x) vs inactive (0.93x); NO per-character zoom!
+          const targetScale = isFocus ? 1.06 : isHover ? 0.99 : 0.93;
+          const targetOpacity = isFocus
+            ? 1.0
+            : isHover
+              ? 0.9
+              : Math.max(0.2, 0.54 - dist * 0.085);
+          const targetBlur =
+            !useBlur || isFocus || isHover
+              ? 0
+              : Math.min(3.2, dist === 1 ? 0.85 : dist === 2 ? 1.8 : 2.8);
+
+          if (elapsedSinceSwitch >= staggerMs) {
+            [sp.y, sp.vy] = stepSpring(sp.y, sp.vy, targetY, 165, 23.5, dt);
+          }
+          [sp.scale, sp.vScale] = stepSpring(sp.scale, sp.vScale, targetScale, 210, 25, dt);
+          [sp.opacity, sp.vOpacity] = stepSpring(sp.opacity, sp.vOpacity, targetOpacity, 185, 25, dt);
+          [sp.blur, sp.vBlur] = stepSpring(sp.blur, sp.vBlur, targetBlur, 175, 25, dt);
+
+          el.style.transform = `translate3d(0, ${sp.y.toFixed(2)}px, 0) scale(${sp.scale.toFixed(4)})`;
+          el.style.opacity = sp.opacity.toFixed(3);
+          el.style.filter = sp.blur > 0.08 ? `blur(${sp.blur.toFixed(2)}px)` : "none";
+
+          // Per-character / per-<ruby> verbatim sweep (clean sweep + soft glow, zero per-char scaling)
+          const sweepEls = el.querySelectorAll<HTMLElement>("[data-sw-s]");
+          if (sweepEls.length > 0) {
+            for (let k = 0; k < sweepEls.length; k++) {
+              const sw = sweepEls[k];
+              const ws = Number(sw.dataset.swS);
+              const we = Number(sw.dataset.swE);
+              const isV = sw.dataset.swV === "1";
+              let prog = 0;
+              if (isRealActive) {
+                prog = isV ? computeSweepProgress(ws, we, posMs) : 1;
+              } else if (i < realActive) {
+                prog = 1;
+              }
+              applySweepVars(sw, prog * 100);
+            }
+          }
+        }
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [lines, clockRef]);
+
+  const titleText =
+    song?.meta.title || (player?.connected && player.title ? player.title : t.waitingPlayback);
+  const artistText =
+    song?.meta.artist || (player?.connected && player.artist ? player.artist : t.openPlayerHint);
+
+  const nudgeTransSize = (delta: number) => {
+    const next = Math.max(12, Math.min(36, transSize + delta));
+    onPatchOverlay({ translation_font_size: next, sub_font_size: next });
+  };
+
+  return (
+    <div className="vm-shell">
+      {/* Dynamic Ambient Blurred Album Art Backdrop */}
+      <div className="vm-backdrop" aria-hidden="true">
+        {coverSrc && !coverFailed ? (
+          <>
+            <img
+              src={coverSrc}
+              alt=""
+              referrerPolicy="no-referrer"
+              className="vm-bg-img vm-bg-a"
+              onError={onCoverError}
+            />
+            <img
+              src={coverSrc}
+              alt=""
+              referrerPolicy="no-referrer"
+              className="vm-bg-img vm-bg-b"
+              onError={onCoverError}
+            />
+          </>
+        ) : (
+          <div className="vm-bg-fallback" />
+        )}
+        <div className="vm-bg-scrim" />
+      </div>
+
+      {/* Top-right Controls (Wide / Landscape Mode) */}
+      <div className="vm-corner-bar">
+        <button
+          type="button"
+          className={`vm-glass-btn ${overlay.show_ruby ? "active" : ""}`}
+          onClick={() => onPatchOverlay({ show_ruby: !overlay.show_ruby })}
+        >
+          {t.overlayRuby}
+        </button>
+        <button
+          type="button"
+          className={`vm-glass-btn ${overlay.show_romaji ? "active" : ""}`}
+          onClick={() => onPatchOverlay({ show_romaji: !overlay.show_romaji })}
+        >
+          {t.overlayRomaji}
+        </button>
+        <button
+          type="button"
+          className={`vm-glass-btn ${overlay.show_translation ? "active" : ""}`}
+          onClick={() => onPatchOverlay({ show_translation: !overlay.show_translation })}
+        >
+          {t.overlayTrans}
+        </button>
+        <div className="vm-size-pill" title={t.viewingTransSizeTitle}>
+          <button type="button" className="vm-size-btn" onClick={() => nudgeTransSize(-2)}>
+            {t.overlayTrans}-
+          </button>
+          <span className="vm-size-val">{transSize}</span>
+          <button type="button" className="vm-size-btn" onClick={() => nudgeTransSize(2)}>
+            {t.overlayTrans}+
+          </button>
+        </div>
+        <button
+          type="button"
+          className={`vm-glass-btn ${blurEnabled ? "active" : ""}`}
+          onClick={() => setBlurEnabled((v) => !v)}
+        >
+          {t.viewingBlurBtn}
+        </button>
+        <button
+          type="button"
+          className={`vm-glass-btn ${overlay.visible ? "active" : ""}`}
+          title={t.overlayToggleTitle}
+          onClick={onToggleOverlayVisible}
+        >
+          {overlay.visible ? <Eye size={13} /> : <EyeOff size={13} />}
+        </button>
+        <button
+          type="button"
+          className="vm-glass-btn primary"
+          onClick={onExitViewing}
+        >
+          <SlidersHorizontal size={13} /> {t.switchToEditBtn}
+        </button>
+      </div>
+
+      {/* Adaptive Responsive Grid (Landscape Fig 3 <-> Portrait Fig 4) */}
+      <div className="vm-grid">
+        {/* Portrait Compact Header (< 720px) */}
+        <div className="vm-portrait-header">
+          <div className="vm-portrait-meta">
+            <div className="vm-cover-sm">
+              {coverSrc && !coverFailed ? (
+                <img
+                  src={coverSrc}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  onError={onCoverError}
+                />
+              ) : (
+                <Music2 size={20} />
+              )}
+            </div>
+            <div className="vm-portrait-texts">
+              <div className="vm-title-sm">{titleText}</div>
+              <div className="vm-artist-sm">{artistText}</div>
+            </div>
+          </div>
+          <div className="vm-portrait-actions">
+            <button
+              type="button"
+              className={`vm-glass-btn sm ${overlay.show_romaji ? "active" : ""}`}
+              onClick={() => onPatchOverlay({ show_romaji: !overlay.show_romaji })}
+            >
+              {t.overlayRomaji}
+            </button>
+            <button
+              type="button"
+              className="vm-glass-btn sm"
+              title={t.viewingTransSizeTitle}
+              onClick={() => nudgeTransSize(-2)}
+            >
+              A-
+            </button>
+            <button
+              type="button"
+              className="vm-glass-btn sm"
+              title={t.viewingTransSizeTitle}
+              onClick={() => nudgeTransSize(2)}
+            >
+              A+
+            </button>
+            <button
+              type="button"
+              className="vm-glass-btn sm primary"
+              onClick={onExitViewing}
+            >
+              <SlidersHorizontal size={12} /> {t.switchToEditShort}
+            </button>
+          </div>
+        </div>
+
+        {/* Landscape Left Artwork & Progress Column (>= 720px) */}
+        <div className="vm-left-col">
+          <div className={`vm-cover-lg ${player && !player.is_playing ? "paused" : ""}`}>
+            {coverSrc && !coverFailed ? (
+              <img
+                src={coverSrc}
+                alt=""
+                referrerPolicy="no-referrer"
+                onError={onCoverError}
+              />
+            ) : (
+              <div className="vm-cover-placeholder">
+                <Music2 size={56} opacity={0.45} />
+              </div>
+            )}
+          </div>
+
+          <div className="vm-desktop-meta">
+            <div className="vm-title-lg" title={titleText}>
+              {titleText}
+            </div>
+            <div className="vm-artist-lg" title={artistText}>
+              {artistText}
+            </div>
+            <div className="vm-progress-wrap">
+              <div className="vm-prog-track">
+                <div ref={dProgFillRef} className="vm-prog-fill" />
+              </div>
+              <div className="vm-prog-times">
+                <span ref={dCurTimeRef}>00:00</span>
+                <span className="vm-play-pill">
+                  {player?.connected
+                    ? player.is_playing
+                      ? t.statusPlaying
+                      : t.statusPaused
+                    : t.statusNoSmtc}
+                </span>
+                <span ref={dRemTimeRef}>--:--</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Apple Music 120fps Spring-Physics Lyric Stream */}
+        <div ref={viewportRef} className="vm-lyric-viewport">
+          {renderedLines.length === 0 ? (
+            <div className="vm-empty">
+              <Music2 size={42} opacity={0.45} />
+              <div>{t.emptyLyricsTitle}</div>
+            </div>
+          ) : (
+            renderedLines.map(({ line, units }, idx) => (
+              <div
+                key={`${line.index}-${line.start_ms}`}
+                ref={(el) => {
+                  lineRefs.current[idx] = el;
+                }}
+                className="vm-line"
+                onMouseEnter={() => {
+                  hoveredIdxRef.current = idx;
+                }}
+                onMouseLeave={() => {
+                  if (hoveredIdxRef.current === idx) hoveredIdxRef.current = -1;
+                }}
+                onClick={() => {
+                  peekIdxRef.current = { idx, until: performance.now() + 2600 };
+                  switchAtRef.current = performance.now();
+                }}
+              >
+                <div className="vm-main" style={{ fontFamily: mainFont }}>
+                  {units.map((u, ui) => {
+                    if (u.kind === "space") {
+                      return (
+                        <span key={ui} className="vm-space">
+                          {" "}
+                        </span>
+                      );
+                    }
+                    if (u.kind === "ruby") {
+                      return (
+                        <span key={ui} className="vm-unit">
+                          <ruby>
+                            <span
+                              className="vm-sweep"
+                              data-sw-s={u.startMs}
+                              data-sw-e={u.endMs}
+                              data-sw-v={u.isVerbatim ? "1" : "0"}
+                            >
+                              {u.text}
+                            </span>
+                            <rt style={{ fontFamily: rubyFont }}>
+                              <span
+                                className="vm-rt-sweep"
+                                data-sw-s={u.startMs}
+                                data-sw-e={u.endMs}
+                                data-sw-v={u.isVerbatim ? "1" : "0"}
+                              >
+                                {u.reading}
+                              </span>
+                            </rt>
+                          </ruby>
+                        </span>
+                      );
+                    }
+                    return (
+                      <span
+                        key={ui}
+                        className="vm-unit vm-sweep"
+                        data-sw-s={u.startMs}
+                        data-sw-e={u.endMs}
+                        data-sw-v={u.isVerbatim ? "1" : "0"}
+                      >
+                        {u.text}
+                      </span>
+                    );
+                  })}
+                </div>
+
+                {overlay.show_romaji && line.romaji && (
+                  <div
+                    className="vm-roma"
+                    style={{
+                      fontSize: `${romaSize}px`,
+                      fontFamily: romaFont,
+                    }}
+                  >
+                    {line.romaji}
+                  </div>
+                )}
+
+                {overlay.show_translation && line.translation && (
+                  <div
+                    className="vm-trans"
+                    style={{
+                      fontSize: `${transSize}px`,
+                      fontFamily: transFont,
+                    }}
+                  >
+                    {line.translation}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+
+        {/* Portrait Compact Footer (< 720px) */}
+        <div className="vm-portrait-footer">
+          <div className="vm-prog-track">
+            <div ref={pProgFillRef} className="vm-prog-fill" />
+          </div>
+          <div className="vm-prog-times">
+            <span ref={pCurTimeRef}>00:00</span>
+            <span ref={pRemTimeRef}>--:--</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

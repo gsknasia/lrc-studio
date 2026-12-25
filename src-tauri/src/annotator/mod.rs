@@ -1,3 +1,4 @@
+pub mod korean;
 pub mod romaji;
 
 use std::collections::BTreeMap;
@@ -9,7 +10,8 @@ use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 
 use crate::model::{LyricLine, RubySpan, RubyValidationStatus};
-use romaji::{contains_kanji, is_kana, is_kanji, kana_to_romaji, katakana_to_hiragana};
+use korean::{contains_hangul, hangul_to_romaji, is_hangul_syllable};
+use romaji::{contains_kanji, is_hiragana, is_kana, is_kanji, is_katakana, kana_to_romaji, katakana_to_hiragana};
 
 static TOKENIZER: OnceLock<Result<Arc<Tokenizer>, String>> = OnceLock::new();
 static JMDICT_READY: OnceLock<()> = OnceLock::new();
@@ -33,25 +35,72 @@ fn get_tokenizer() -> Result<Arc<Tokenizer>, String> {
         .clone()
 }
 
-/// Determine whether a song's lyrics are Japanese (contains Hiragana/Katakana).
-/// Prevents accidentally applying Japanese readings to Chinese or pure English songs!
-pub fn is_japanese_song(lines: &[LyricLine]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedLanguage {
+    Japanese,
+    Korean,
+    Chinese,
+    Other,
+}
+
+/// Detect the primary lyric language across the whole song so:
+/// - Pure Chinese songs (even with a few stray `ー` or loanwords) are NEVER falsely marked Japanese!
+/// - Korean songs get clean Revised Romanization (`roma.lrc`) with NO top ruby clutter.
+/// - Japanese songs get Kanji furigana (`ruby.lrc`) + Hepburn romaji (`roma.lrc`).
+pub fn detect_song_language(lines: &[LyricLine]) -> DetectedLanguage {
     let mut kana_count = 0usize;
+    let mut hangul_count = 0usize;
+    let mut kanji_count = 0usize;
+
     for line in lines {
+        if crate::model::lrc::is_credit_or_meta_line(&line.text) {
+            continue;
+        }
         for c in line.text.chars() {
-            if is_kana(c) {
+            if is_hangul_syllable(c) {
+                hangul_count += 1;
+            } else if is_hiragana(c) || (is_katakana(c) && c != 'ー' && c != '・') {
                 kana_count += 1;
-                if kana_count >= 3 {
-                    return true;
-                }
+            } else if is_kanji(c) {
+                kanji_count += 1;
             }
         }
     }
-    false
+
+    if hangul_count >= 6 && hangul_count >= kana_count {
+        return DetectedLanguage::Korean;
+    }
+
+    // Real Japanese songs have a high proportion of kana relative to kanji (typically 40–80%).
+    // Requiring either `kana >= 15` or (`kana >= 6` and `kana * 8 >= kanji`) prevents a 200-char
+    // Chinese song with a couple of stray Japanese particles from being misclassified!
+    if kana_count >= 15 || (kana_count >= 6 && kana_count * 8 >= kanji_count) {
+        return DetectedLanguage::Japanese;
+    }
+
+    if kanji_count >= 4 {
+        return DetectedLanguage::Chinese;
+    }
+
+    DetectedLanguage::Other
 }
 
-/// Annotate all lines in a song with verified Japanese Kanji furigana (`rubies`)
-/// and optionally generate Hepburn romaji (`romaji`) when missing or forced.
+/// Determine whether a song's lyrics are Japanese.
+pub fn is_japanese_song(lines: &[LyricLine]) -> bool {
+    detect_song_language(lines) == DetectedLanguage::Japanese
+}
+
+/// Determine whether a song's lyrics are Korean.
+pub fn is_korean_song(lines: &[LyricLine]) -> bool {
+    detect_song_language(lines) == DetectedLanguage::Korean
+}
+
+/// Annotate all lines in a song:
+/// - **Japanese**: verified Kanji furigana (`rubies`) + Hepburn romaji (`romaji`), preserving
+///   source-provided `rubies` and `romaji` by default unless missing or explicitly forced.
+/// - **Korean**: clean Revised Romanization (`romaji`) only (no top ruby), preserving
+///   source-provided `romaji` unless missing or explicitly overwritten.
+/// - **Chinese / Other**: never auto-generates Japanese ruby or romaji (unless `force_japanese`).
 pub fn annotate_song_lines(
     lines: &mut [LyricLine],
     custom_readings: &BTreeMap<String, String>,
@@ -60,35 +109,89 @@ pub fn annotate_song_lines(
     generate_romaji: bool,
     overwrite_existing_romaji: bool,
 ) -> Result<(), String> {
-    if !force_japanese && !is_japanese_song(lines) {
-        return Ok(());
-    }
+    annotate_song_lines_with_options(
+        lines,
+        custom_readings,
+        force_japanese,
+        generate_ruby,
+        false,
+        generate_romaji,
+        overwrite_existing_romaji,
+    )
+}
 
-    for line in lines.iter_mut() {
-        if line.text.trim().is_empty() {
-            continue;
-        }
-        if generate_ruby {
-            let rubies = annotate_line(&line.text, custom_readings)?;
-            line.rubies = rubies;
-            line.ruby_status = if line.rubies.is_empty() {
-                RubyValidationStatus::None
-            } else {
-                RubyValidationStatus::Verified
-            };
-        }
-        if generate_romaji
-            && (overwrite_existing_romaji
-                || line
-                    .romaji
-                    .as_deref()
-                    .map(|s| s.trim().is_empty())
-                    .unwrap_or(true))
-        {
-            let roma = generate_line_romaji(&line.text, &line.rubies);
-            if !roma.trim().is_empty() {
-                line.romaji = Some(roma);
+pub fn annotate_song_lines_with_options(
+    lines: &mut [LyricLine],
+    custom_readings: &BTreeMap<String, String>,
+    force_japanese: bool,
+    generate_ruby: bool,
+    overwrite_existing_ruby: bool,
+    generate_romaji: bool,
+    overwrite_existing_romaji: bool,
+) -> Result<(), String> {
+    let lang = if force_japanese {
+        DetectedLanguage::Japanese
+    } else {
+        detect_song_language(lines)
+    };
+
+    match lang {
+        DetectedLanguage::Japanese => {
+            for line in lines.iter_mut() {
+                if line.text.trim().is_empty() {
+                    continue;
+                }
+                let has_existing_ruby = !line.rubies.is_empty()
+                    && matches!(line.ruby_status, RubyValidationStatus::Verified);
+                if generate_ruby && (overwrite_existing_ruby || !has_existing_ruby) {
+                    let rubies = annotate_line(&line.text, custom_readings)?;
+                    line.rubies = rubies;
+                    line.ruby_status = if line.rubies.is_empty() {
+                        RubyValidationStatus::None
+                    } else {
+                        RubyValidationStatus::Verified
+                    };
+                }
+                if generate_romaji
+                    && (overwrite_existing_romaji
+                        || line
+                            .romaji
+                            .as_deref()
+                            .map(|s| s.trim().is_empty())
+                            .unwrap_or(true))
+                {
+                    let roma = generate_line_romaji(&line.text, &line.rubies);
+                    if !roma.trim().is_empty() {
+                        line.romaji = Some(roma);
+                    }
+                }
             }
+        }
+        DetectedLanguage::Korean => {
+            // Korean songs do NOT need top furigana; only fill clean Revised Romanization
+            // when the lyric source did not provide one (or when explicitly regenerating).
+            for line in lines.iter_mut() {
+                if line.text.trim().is_empty() || !contains_hangul(&line.text) {
+                    continue;
+                }
+                if generate_romaji
+                    && (overwrite_existing_romaji
+                        || line
+                            .romaji
+                            .as_deref()
+                            .map(|s| s.trim().is_empty())
+                            .unwrap_or(true))
+                {
+                    let roma = hangul_to_romaji(&line.text);
+                    if !roma.trim().is_empty() {
+                        line.romaji = Some(roma);
+                    }
+                }
+            }
+        }
+        DetectedLanguage::Chinese | DetectedLanguage::Other => {
+            // Never auto-annotate Chinese or English songs!
+            return Ok(());
         }
     }
     Ok(())
@@ -557,5 +660,80 @@ mod tests {
         annotate_song_lines(&mut lines, &BTreeMap::new(), false, true, true, false).unwrap();
         assert!(lines[0].rubies.is_empty());
         assert!(lines[0].romaji.is_none());
+
+        // Even a Chinese song with a few stray `ー` or Japanese particles must NOT be annotated as Japanese
+        let mut zh_lines = vec![
+            LyricLine {
+                index: 0,
+                start_ms: 0,
+                duration_ms: None,
+                text: "我不说 过于多余多余的 概括一切都".to_string(),
+                words: vec![],
+                translation: None,
+                romaji: None,
+                rubies: vec![],
+                ruby_status: RubyValidationStatus::None,
+            },
+            LyricLine {
+                index: 1,
+                start_ms: 3000,
+                duration_ms: None,
+                text: "过去或许看不清 冬天的夜晚 啦ー啦ー啦ー".to_string(),
+                words: vec![],
+                translation: None,
+                romaji: None,
+                rubies: vec![],
+                ruby_status: RubyValidationStatus::None,
+            },
+        ];
+        assert_eq!(detect_song_language(&zh_lines), DetectedLanguage::Chinese);
+        annotate_song_lines(&mut zh_lines, &BTreeMap::new(), false, true, true, false).unwrap();
+        assert!(zh_lines.iter().all(|l| l.rubies.is_empty() && l.romaji.is_none()));
+    }
+
+    #[test]
+    fn test_korean_song_generates_romaji_without_top_ruby() {
+        let mut kr_lines = vec![LyricLine {
+            index: 0,
+            start_ms: 0,
+            duration_ms: None,
+            text: "너무 반짝반짝 눈이 부셔 No No No".to_string(),
+            words: vec![],
+            translation: None,
+            romaji: None,
+            rubies: vec![],
+            ruby_status: RubyValidationStatus::None,
+        }];
+        assert_eq!(detect_song_language(&kr_lines), DetectedLanguage::Korean);
+        annotate_song_lines(&mut kr_lines, &BTreeMap::new(), false, true, true, false).unwrap();
+        assert!(kr_lines[0].rubies.is_empty(), "Korean must not add top ruby");
+        assert_eq!(
+            kr_lines[0].romaji.as_deref(),
+            Some("neomu banjjakbanjjak nuni busyeo No No No")
+        );
+    }
+
+    #[test]
+    fn test_existing_source_ruby_and_romaji_preserved_by_default() {
+        let mut lines = vec![LyricLine {
+            index: 0,
+            start_ms: 0,
+            duration_ms: None,
+            text: "青い宇宙を見上げて 沈むように溶けてゆく".to_string(),
+            words: vec![],
+            translation: None,
+            romaji: Some("aoi sora wo miagete".to_string()),
+            rubies: vec![RubySpan {
+                char_start: 2,
+                char_end: 4,
+                base: "宇宙".to_string(),
+                reading: "そら".to_string(),
+            }],
+            ruby_status: RubyValidationStatus::Verified,
+        }];
+        annotate_song_lines(&mut lines, &BTreeMap::new(), false, true, true, false).unwrap();
+        assert_eq!(lines[0].rubies.len(), 1);
+        assert_eq!(lines[0].rubies[0].reading, "そら");
+        assert_eq!(lines[0].romaji.as_deref(), Some("aoi sora wo miagete"));
     }
 }

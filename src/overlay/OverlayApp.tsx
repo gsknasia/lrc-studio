@@ -53,6 +53,28 @@ interface ClockRef {
   durationMs: number;
 }
 
+function detectOverlayPlayerKey(appId: string | undefined | null): string {
+  const lower = (appId || "").toLowerCase();
+  if (lower.includes("qqmusic")) return "qqmusic";
+  if (lower.includes("cloudmusic") || lower.includes("netease")) return "cloudmusic";
+  if (lower.includes("applemusic") || lower.includes("appleinc.applemusic") || lower.includes("itunes")) {
+    return "applemusic";
+  }
+  return "other";
+}
+
+function getOverlayGlobalOffset(settings: AppSettings, appId: string): number {
+  const key = detectOverlayPlayerKey(appId);
+  const po = settings.player_offsets;
+  if (po) {
+    if (key === "qqmusic") return po.qqmusic ?? 0;
+    if (key === "cloudmusic") return po.cloudmusic ?? 0;
+    if (key === "applemusic") return po.applemusic ?? 0;
+    if ((po.other ?? 0) !== 0) return po.other;
+  }
+  return settings.global_offset_ms ?? 0;
+}
+
 export default function OverlayApp() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [song, setSong] = useState<LoadedSong | null>(null);
@@ -93,7 +115,8 @@ export default function OverlayApp() {
             : "",
         );
         const effOff =
-          init.settings.global_offset_ms + (init.current_song?.meta.offset_ms ?? 0);
+          getOverlayGlobalOffset(init.settings, init.player.app_id) +
+          (init.current_song?.meta.offset_ms ?? 0);
         clockRef.current = {
           basePosMs: init.player.position_ms,
           basePerfMs: performance.now(),
@@ -176,11 +199,42 @@ export default function OverlayApp() {
     await invoke("update_settings", { newSettings: updated }).catch(() => {});
   };
 
-  const nudgeOffset = async (delta: number) => {
+  const pendingOffsetRef = useRef<number | null>(null);
+  const offsetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (offsetTimerRef.current) {
+      window.clearTimeout(offsetTimerRef.current);
+      offsetTimerRef.current = null;
+    }
+    pendingOffsetRef.current = null;
+  }, [song?.folder_path]);
+
+  const nudgeOffset = (delta: number) => {
     if (!song) return;
-    await invoke("set_song_offset", {
-      offsetMs: song.meta.offset_ms + delta,
-    }).catch(() => {});
+    const base = pendingOffsetRef.current ?? song.meta.offset_ms;
+    const next = base + delta;
+    pendingOffsetRef.current = next;
+    const folderPath = song.folder_path;
+
+    if (offsetTimerRef.current) {
+      window.clearTimeout(offsetTimerRef.current);
+    }
+    offsetTimerRef.current = window.setTimeout(() => {
+      const toCommit = pendingOffsetRef.current;
+      offsetTimerRef.current = null;
+      if (toCommit === null) return;
+      invoke("set_song_offset", {
+        offsetMs: toCommit,
+        folderPath,
+      })
+        .catch(() => {})
+        .finally(() => {
+          if (pendingOffsetRef.current === toCommit) {
+            pendingOffsetRef.current = null;
+          }
+        });
+    }, 400);
   };
 
   const handleToggleLock = async () => {

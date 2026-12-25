@@ -10,6 +10,7 @@ import {
   Languages,
   LocateFixed,
   Lock,
+  Maximize2,
   Music2,
   Play,
   RefreshCw,
@@ -32,15 +33,39 @@ import type {
   InitialStatePayload,
   LoadedSong,
   LyricPreviewPayload,
+  OverlaySettings,
   PlayerSnapshot,
   PlayerTickPayload,
   RubySpan,
   SearchCandidate,
   SongMeta,
 } from "../shared/types";
+import { ViewingMode, type LiveClockRef } from "./ViewingMode";
 
 type TabId = "lyrics" | "search" | "files" | "settings";
 type RawFileKind = "lyric" | "trans" | "ruby" | "roma";
+
+function detectPlayerKeyClient(appId: string | undefined | null): string {
+  const lower = (appId || "").toLowerCase();
+  if (lower.includes("qqmusic")) return "qqmusic";
+  if (lower.includes("cloudmusic") || lower.includes("netease")) return "cloudmusic";
+  if (lower.includes("applemusic") || lower.includes("appleinc.applemusic") || lower.includes("itunes")) {
+    return "applemusic";
+  }
+  return "other";
+}
+
+function getPlayerOffsetFromSettings(settings: AppSettings | null, key: string): number {
+  if (!settings) return 0;
+  const po = settings.player_offsets;
+  if (po) {
+    if (key === "qqmusic") return po.qqmusic ?? 0;
+    if (key === "cloudmusic") return po.cloudmusic ?? 0;
+    if (key === "applemusic") return po.applemusic ?? 0;
+    if ((po.other ?? 0) !== 0) return po.other;
+  }
+  return settings.global_offset_ms ?? 0;
+}
 
 interface EditingRubyState {
   lineIndex: number;
@@ -302,6 +327,7 @@ function buildCleanSearchBoxText(title: string, artist: string): string {
 }
 
 export default function App() {
+  const [viewMode, setViewMode] = useState<"edit" | "viewing">("edit");
   const [tab, setTab] = useState<TabId>("lyrics");
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [player, setPlayer] = useState<PlayerSnapshot | null>(null);
@@ -311,6 +337,54 @@ export default function App() {
   const [fetchStatus, setFetchStatus] = useState("idle");
   const [displayPosMs, setDisplayPosMs] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
+
+  // Live 120fps monotonic clock ref shared with ViewingMode
+  const clockRef = useRef<LiveClockRef>({
+    basePosMs: 0,
+    basePerfMs: performance.now(),
+    isPlaying: false,
+    effectiveOffsetMs: 0,
+    durationMs: 0,
+  });
+
+  // Optimistic debounced offsets (zero rapid-click snapback!)
+  const [pendingSongOffset, setPendingSongOffset] = useState<number | null>(null);
+  const [pendingGlobalOffset, setPendingGlobalOffset] = useState<number | null>(null);
+  const pendingSongOffsetRef = useRef<number | null>(null);
+  const pendingGlobalOffsetRef = useRef<number | null>(null);
+  const songOffsetTimerRef = useRef<number | null>(null);
+  const globalOffsetTimerRef = useRef<number | null>(null);
+
+  const activePlayerKey = useMemo(() => {
+    if (player?.connected && player.app_id) {
+      return detectPlayerKeyClient(player.app_id);
+    }
+    const pref = settings?.preferred_player || "auto";
+    if (pref === "qqmusic" || pref === "cloudmusic" || pref === "applemusic") {
+      return pref;
+    }
+    return "other";
+  }, [player?.connected, player?.app_id, settings?.preferred_player]);
+
+  // Clear pending song offset when switching to another playing song
+  useEffect(() => {
+    if (songOffsetTimerRef.current) {
+      window.clearTimeout(songOffsetTimerRef.current);
+      songOffsetTimerRef.current = null;
+    }
+    pendingSongOffsetRef.current = null;
+    setPendingSongOffset(null);
+  }, [playingSong?.folder_path]);
+
+  // Clear pending global offset when active player changes
+  useEffect(() => {
+    if (globalOffsetTimerRef.current) {
+      window.clearTimeout(globalOffsetTimerRef.current);
+      globalOffsetTimerRef.current = null;
+    }
+    pendingGlobalOffsetRef.current = null;
+    setPendingGlobalOffset(null);
+  }, [activePlayerKey]);
 
   // Active song shown & edited in Main Window (follows playingSong unless detached via sidebar click)
   const song = editingSong ?? playingSong;
@@ -379,8 +453,17 @@ export default function App() {
         setPlayingSong(init.current_song);
         setLocalSongs(init.local_songs);
         setFetchStatus(init.fetch_status);
+        const initKey = detectPlayerKeyClient(init.player.app_id);
         const effOff =
-          init.settings.global_offset_ms + (init.current_song?.meta.offset_ms ?? 0);
+          getPlayerOffsetFromSettings(init.settings, initKey) +
+          (init.current_song?.meta.offset_ms ?? 0);
+        clockRef.current = {
+          basePosMs: init.player.position_ms,
+          basePerfMs: performance.now(),
+          isPlaying: init.player.is_playing,
+          effectiveOffsetMs: effOff,
+          durationMs: init.player.duration_ms,
+        };
         setDisplayPosMs(Math.max(0, init.player.position_ms + effOff));
         if (init.player.title) {
           setSearchQuery(
@@ -406,6 +489,13 @@ export default function App() {
         smtc_sessions: prev?.smtc_sessions ?? [],
         active_session_filter: prev?.active_session_filter ?? "qqmusic",
       }));
+      clockRef.current = {
+        basePosMs: p.position_ms,
+        basePerfMs: performance.now(),
+        isPlaying: p.is_playing,
+        effectiveOffsetMs: p.effective_offset_ms,
+        durationMs: p.duration_ms,
+      };
       setDisplayPosMs(Math.max(0, p.position_ms + p.effective_offset_ms));
     });
 
@@ -853,22 +943,112 @@ export default function App() {
     }
   };
 
-  const handleOffsetChange = async (delta: number) => {
+  const displayedSongOffset =
+    pendingSongOffset ?? playingSong?.meta.offset_ms ?? 0;
+  const displayedGlobalOffset =
+    pendingGlobalOffset ?? getPlayerOffsetFromSettings(settings, activePlayerKey);
+
+  const handleOffsetChange = (delta: number) => {
     if (!playingSong) return;
-    try {
-      await invoke("set_song_offset", {
-        offsetMs: playingSong.meta.offset_ms + delta,
-        folderPath: playingSong.folder_path,
-      });
-    } catch (e) {
-      showToast(fmt(t.toastOffsetFailed, { err: String(e) }));
+    const base = pendingSongOffsetRef.current ?? playingSong.meta.offset_ms;
+    const next = base + delta;
+    pendingSongOffsetRef.current = next;
+    setPendingSongOffset(next);
+    const folderPath = playingSong.folder_path;
+
+    if (songOffsetTimerRef.current) {
+      window.clearTimeout(songOffsetTimerRef.current);
     }
+    songOffsetTimerRef.current = window.setTimeout(async () => {
+      const toCommit = pendingSongOffsetRef.current;
+      songOffsetTimerRef.current = null;
+      if (toCommit === null) return;
+      try {
+        await invoke("set_song_offset", {
+          offsetMs: toCommit,
+          folderPath,
+        });
+      } catch (e) {
+        showToast(fmt(t.toastOffsetFailed, { err: String(e) }));
+      } finally {
+        if (pendingSongOffsetRef.current === toCommit) {
+          pendingSongOffsetRef.current = null;
+          setPendingSongOffset(null);
+        }
+      }
+    }, 400);
   };
+
+  const handlePlayerGlobalOffsetChange = (delta: number) => {
+    const key = activePlayerKey;
+    const base =
+      pendingGlobalOffsetRef.current ?? getPlayerOffsetFromSettings(settings, key);
+    const next = base + delta;
+    pendingGlobalOffsetRef.current = next;
+    setPendingGlobalOffset(next);
+
+    if (globalOffsetTimerRef.current) {
+      window.clearTimeout(globalOffsetTimerRef.current);
+    }
+    globalOffsetTimerRef.current = window.setTimeout(async () => {
+      const toCommit = pendingGlobalOffsetRef.current;
+      globalOffsetTimerRef.current = null;
+      if (toCommit === null) return;
+      try {
+        await invoke("set_player_global_offset", {
+          playerKey: key,
+          offsetMs: toCommit,
+        });
+      } catch (e) {
+        showToast(fmt(t.toastOffsetFailed, { err: String(e) }));
+      } finally {
+        if (pendingGlobalOffsetRef.current === toCommit) {
+          pendingGlobalOffsetRef.current = null;
+          setPendingGlobalOffset(null);
+        }
+      }
+    }, 400);
+  };
+
+  const activePlayerDisplayName =
+    activePlayerKey === "applemusic"
+      ? t.smtcApple
+      : activePlayerKey === "qqmusic"
+        ? t.smtcQQ
+        : activePlayerKey === "cloudmusic"
+          ? t.smtcNetEase
+          : t.playerOtherLabel;
 
   const progressPct =
     player && player.duration_ms > 0
       ? Math.min(100, (displayPosMs / player.duration_ms) * 100)
       : 0;
+
+  if (viewMode === "viewing" && settings) {
+    return (
+      <>
+        <ViewingMode
+          song={playingSong}
+          player={player}
+          settings={settings}
+          coverSrc={coverSrc}
+          coverFailed={coverFailed}
+          onCoverError={() => setCoverFailed(true)}
+          clockRef={clockRef}
+          t={t}
+          onExitViewing={() => setViewMode("edit")}
+          onPatchOverlay={(patch: Partial<OverlaySettings>) =>
+            saveSettings({
+              ...settings,
+              overlay: { ...settings.overlay, ...patch },
+            })
+          }
+          onToggleOverlayVisible={() => invoke("toggle_overlay_visible")}
+        />
+        {toast && <div className="toast">{toast}</div>}
+      </>
+    );
+  }
 
   return (
     <div className="app-layout">
@@ -952,15 +1132,18 @@ export default function App() {
 
           {playingSong && (
             <div className="offset-row">
-              <span>
+              <span className="offset-label-wrap">
                 {fmt(t.offsetLabel, {
                   offset:
-                    playingSong.meta.offset_ms >= 0
-                      ? `+${playingSong.meta.offset_ms}`
-                      : playingSong.meta.offset_ms,
+                    displayedSongOffset >= 0
+                      ? `+${displayedSongOffset}`
+                      : displayedSongOffset,
                 })}
+                {pendingSongOffset !== null && (
+                  <span className="offset-pending-dot">· {t.offsetPendingHint}</span>
+                )}
               </span>
-              <div style={{ display: "flex", gap: 4 }}>
+              <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
                 <button
                   className="btn sm"
                   onClick={() => handleOffsetChange(-100)}
@@ -970,6 +1153,37 @@ export default function App() {
                 <button
                   className="btn sm"
                   onClick={() => handleOffsetChange(100)}
+                >
+                  +100
+                </button>
+              </div>
+            </div>
+          )}
+
+          {settings && (
+            <div className="offset-row global-offset">
+              <span className="offset-label-wrap">
+                {fmt(t.playerGlobalOffsetLabel, {
+                  player: activePlayerDisplayName,
+                  offset:
+                    displayedGlobalOffset >= 0
+                      ? `+${displayedGlobalOffset}`
+                      : displayedGlobalOffset,
+                })}
+                {pendingGlobalOffset !== null && (
+                  <span className="offset-pending-dot">· {t.offsetPendingHint}</span>
+                )}
+              </span>
+              <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                <button
+                  className="btn sm"
+                  onClick={() => handlePlayerGlobalOffsetChange(-100)}
+                >
+                  -100
+                </button>
+                <button
+                  className="btn sm"
+                  onClick={() => handlePlayerGlobalOffsetChange(100)}
                 >
                   +100
                 </button>
@@ -1171,6 +1385,14 @@ export default function App() {
           </div>
 
           <div className="topbar-actions">
+            {settings && (
+              <button
+                className="btn sm primary"
+                onClick={() => setViewMode("viewing")}
+              >
+                <Maximize2 size={12} /> {t.switchToViewingBtn}
+              </button>
+            )}
             {song && (
               <button
                 className="btn sm"
@@ -1283,7 +1505,7 @@ export default function App() {
                     <div className="pill-group">
                       <button
                         className="btn"
-                        onClick={() => handleRegenerateRuby(true)}
+                        onClick={() => handleRegenerateRuby(false)}
                       >
                         <Sparkles size={12} /> {t.refreshRubyBtn}
                       </button>
@@ -1313,7 +1535,7 @@ export default function App() {
                       </span>
                       <button
                         className="btn sm"
-                        onClick={() => handleRegenerateRuby(true)}
+                        onClick={() => handleRegenerateRuby(false)}
                       >
                         {t.regenerateAllRubyBtn}
                       </button>

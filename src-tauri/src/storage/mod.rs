@@ -9,8 +9,8 @@ use crate::model::lrc::{
     serialize_companion_lrc, serialize_elrc, serialize_ruby_lrc,
 };
 use crate::model::{
-    AppSettings, LoadedSong, LyricLine, LyricType, OverlaySettings, RawFilesPresent,
-    RubyValidationStatus, SongMeta,
+    AppSettings, LoadedSong, LyricLine, LyricType, OverlaySettings, PlayerGlobalOffsets,
+    RawFilesPresent, RubyValidationStatus, SongMeta,
 };
 
 pub const LYRIC_FILE: &str = "lyric.lrc";
@@ -110,6 +110,7 @@ pub fn load_settings(data_root: &Path) -> AppSettings {
         preferred_lyric_source: "netease".to_string(),
         language: "auto".to_string(),
         global_offset_ms: 0,
+        player_offsets: PlayerGlobalOffsets::default(),
         auto_generate_ruby: true,
         auto_generate_romaji: true,
         toggle_lock_shortcut: "Ctrl+Shift+L".to_string(),
