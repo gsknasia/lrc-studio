@@ -249,6 +249,28 @@ export default function OverlayApp() {
     return buildRenderSegments(currentLine, overlay.show_ruby);
   }, [currentLine, overlay.show_ruby]);
 
+  const songTrackFlags = useMemo(() => {
+    let hasRuby = false;
+    let hasRomaji = false;
+    let hasTranslation = false;
+    for (const l of lines) {
+      if (!hasRuby && l.ruby_status.status === "verified" && l.rubies.length > 0) {
+        hasRuby = true;
+      }
+      if (!hasRomaji && Boolean(l.romaji?.trim())) {
+        hasRomaji = true;
+      }
+      if (!hasTranslation && Boolean(l.translation?.trim())) {
+        hasTranslation = true;
+      }
+      if (hasRuby && hasRomaji && hasTranslation) break;
+    }
+    return { hasRuby, hasRomaji, hasTranslation };
+  }, [lines]);
+
+  const isTopPinned = overlay.position_mode === "top_center";
+  const reserveRubySlot = overlay.show_ruby && songTrackFlags.hasRuby;
+
   const shadowFilter = `drop-shadow(0 0 2px ${overlay.stroke_color}) drop-shadow(0 2px 5px ${overlay.stroke_color})`;
 
   const patchOverlay = async (patch: Partial<OverlaySettings>) => {
@@ -341,7 +363,9 @@ export default function OverlayApp() {
 
   return (
     <div
-      className={`overlay-shell ${overlay.locked ? "locked" : "unlocked"}`}
+      className={`overlay-shell ${overlay.locked ? "locked" : "unlocked"}${
+        isTopPinned ? " pos-top" : ""
+      }`}
       style={{
         fontFamily: formatCssFontFamily(overlay.font_family),
         backgroundColor: overlay.locked
@@ -470,6 +494,27 @@ export default function OverlayApp() {
                 fontFamily: formatCssFontFamily(overlay.font_family),
               }}
             >
+              {reserveRubySlot && (
+                <span className="lyric-ruby lyric-ruby-strut" aria-hidden="true">
+                  <span className="lyric-ruby-base">{"\u00A0"}</span>
+                  <span
+                    className="lyric-rt"
+                    style={{
+                      fontSize: `${overlay.ruby_font_size}px`,
+                      fontFamily: formatCssFontFamily(
+                        overlay.ruby_font_family || overlay.font_family,
+                      ),
+                    }}
+                  >
+                    {"\u00A0"}
+                  </span>
+                </span>
+              )}
+              {segments.length === 0 && !reserveRubySlot && (
+                <span className="karaoke-chunk lyric-slot-empty" aria-hidden="true">
+                  {"\u00A0"}
+                </span>
+              )}
               {segments.map((seg, idx) => {
                 if (seg.kind === "plain") {
                   return (
@@ -511,44 +556,53 @@ export default function OverlayApp() {
               })}
             </div>
 
-            {overlay.show_romaji && currentLine.romaji && (
-              <div
-                className="lyric-sub-line lyric-roma-line"
-                style={{
-                  fontSize: `${overlay.romaji_font_size ?? Math.max(12, overlay.sub_font_size - 2)}px`,
-                  fontFamily: formatCssFontFamily(
-                    overlay.romaji_font_family || overlay.font_family,
-                  ),
-                }}
-              >
-                {currentLine.romaji}
-              </div>
-            )}
+            {overlay.show_romaji &&
+              (currentLine.romaji || songTrackFlags.hasRomaji) && (
+                <div
+                  className={`lyric-sub-line lyric-roma-line${
+                    currentLine.romaji ? "" : " lyric-slot-empty"
+                  }`}
+                  aria-hidden={!currentLine.romaji || undefined}
+                  style={{
+                    fontSize: `${overlay.romaji_font_size ?? Math.max(12, overlay.sub_font_size - 2)}px`,
+                    fontFamily: formatCssFontFamily(
+                      overlay.romaji_font_family || overlay.font_family,
+                    ),
+                  }}
+                >
+                  {currentLine.romaji || "\u00A0"}
+                </div>
+              )}
 
-            {overlay.show_translation && currentLine.translation && (
-              <div
-                className="lyric-sub-line lyric-trans-line"
-                style={{
-                  fontSize: `${overlay.translation_font_size ?? overlay.sub_font_size}px`,
-                  fontFamily: formatCssFontFamily(
-                    overlay.translation_font_family || overlay.font_family,
-                  ),
-                }}
-              >
-                {currentLine.translation}
-              </div>
-            )}
+            {overlay.show_translation &&
+              (currentLine.translation || songTrackFlags.hasTranslation) && (
+                <div
+                  className={`lyric-sub-line lyric-trans-line${
+                    currentLine.translation ? "" : " lyric-slot-empty"
+                  }`}
+                  aria-hidden={!currentLine.translation || undefined}
+                  style={{
+                    fontSize: `${overlay.translation_font_size ?? overlay.sub_font_size}px`,
+                    fontFamily: formatCssFontFamily(
+                      overlay.translation_font_family || overlay.font_family,
+                    ),
+                  }}
+                >
+                  {currentLine.translation || "\u00A0"}
+                </div>
+              )}
 
-            {overlay.dual_line && nextLine && (
+            {overlay.dual_line && (nextLine || lines.length > 1) && (
               <div
-                className="lyric-next-line"
+                className={`lyric-next-line${nextLine ? "" : " lyric-slot-empty"}`}
+                aria-hidden={!nextLine || undefined}
                 style={{
                   fontSize: `${overlay.next_line_font_size ?? Math.max(16, Math.round(overlay.font_size * 0.62))}px`,
                   fontFamily: formatCssFontFamily(overlay.font_family),
                   color: overlay.inactive_color,
                 }}
               >
-                {nextLine.text}
+                {nextLine?.text || "\u00A0"}
               </div>
             )}
           </>
