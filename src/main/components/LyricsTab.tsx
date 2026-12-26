@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   FileCode2,
@@ -113,6 +113,12 @@ export const LyricsTab: React.FC<LyricsTabProps> = ({
     return () => window.removeEventListener("resize", onResize);
   }, [activeIdx, activeRowRef]);
 
+  // Precompute ruby/plain render segments once per loaded song (avoids recomputing on every active line change!)
+  const precomputedSegments = useMemo(
+    () => (song?.lines ?? []).map((line) => buildRenderSegments(line, true)),
+    [song],
+  );
+
   if (!song) {
     return (
       <div className="empty-state tab-panel-anim">
@@ -183,7 +189,7 @@ export const LyricsTab: React.FC<LyricsTabProps> = ({
         {song.lines.map((line, i) => {
           const isActive = i === activeIdx;
           const isMismatch = line.ruby_status.status === "mismatch";
-          const segments = buildRenderSegments(line, true);
+          const segments = precomputedSegments[i] ?? [];
 
           return (
             <div

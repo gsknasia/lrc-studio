@@ -97,6 +97,21 @@ pub struct InitialStatePayload {
     pub local_songs: Vec<SongMeta>,
 }
 
+/// Lightweight initial state for the Desktop Overlay window: omits `local_songs` (300+ items)
+/// and `thumbnail_data_url` (multi-hundred-KB base64 cover) so the overlay renderer stays tiny!
+#[derive(Debug, Clone, Serialize)]
+pub struct OverlayInitialStatePayload {
+    pub settings: AppSettings,
+    pub connected: bool,
+    pub app_id: String,
+    pub title: String,
+    pub artist: String,
+    pub is_playing: bool,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub current_song: Option<LoadedSong>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PlayerTickPayload {
     pub connected: bool,
@@ -118,7 +133,7 @@ pub fn broadcast_library_and_song(app: &AppHandle, state: &AppState, song: Optio
     let lib = list_local_songs(&lyrics_dir);
     *state.current_song.lock().unwrap() = song.clone();
     let _ = app.emit("song-loaded", &song);
-    let _ = app.emit("library-updated", &lib);
+    let _ = app.emit_to("main", "library-updated", &lib);
 }
 
 /// Emit only `song-loaded` when switching to an already-existing local song
@@ -126,6 +141,24 @@ pub fn broadcast_library_and_song(app: &AppHandle, state: &AppState, song: Optio
 pub fn broadcast_song_only(app: &AppHandle, state: &AppState, song: Option<LoadedSong>) {
     *state.current_song.lock().unwrap() = song.clone();
     let _ = app.emit("song-loaded", &song);
+}
+
+#[tauri::command]
+pub fn get_overlay_initial_state(state: State<'_, AppState>) -> OverlayInitialStatePayload {
+    let settings = state.settings.lock().unwrap().clone();
+    let snap = state.player.snapshot_light();
+    let current_song = state.current_song.lock().unwrap().clone();
+    OverlayInitialStatePayload {
+        settings,
+        connected: snap.connected,
+        app_id: snap.app_id,
+        title: snap.title,
+        artist: snap.artist,
+        is_playing: snap.is_playing,
+        position_ms: snap.position_ms,
+        duration_ms: snap.duration_ms,
+        current_song,
+    }
 }
 
 #[tauri::command]

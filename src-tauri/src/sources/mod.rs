@@ -38,6 +38,8 @@ pub fn build_http_client() -> Client {
     Client::builder()
         .timeout(Duration::from_secs(5))
         .connect_timeout(Duration::from_secs(3))
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
         .build()
         .expect("failed to build reqwest client")
 }

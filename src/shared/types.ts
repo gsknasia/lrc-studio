@@ -165,6 +165,18 @@ export interface InitialStatePayload {
   local_songs: SongMeta[];
 }
 
+export interface OverlayInitialStatePayload {
+  settings: AppSettings;
+  connected: boolean;
+  app_id: string;
+  title: string;
+  artist: string;
+  is_playing: boolean;
+  position_ms: number;
+  duration_ms: number;
+  current_song: LoadedSong | null;
+}
+
 export interface PlayerTickPayload {
   connected: boolean;
   app_id: string;

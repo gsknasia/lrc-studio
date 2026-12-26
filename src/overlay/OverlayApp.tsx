@@ -14,8 +14,8 @@ import {
 } from "../shared/lyricRender";
 import type {
   AppSettings,
-  InitialStatePayload,
   LoadedSong,
+  OverlayInitialStatePayload,
   OverlaySettings,
   PlayerTickPayload,
 } from "../shared/types";
@@ -117,35 +117,44 @@ export default function OverlayApp() {
   useEffect(() => {
     let mounted = true;
 
-    invoke<InitialStatePayload>("get_initial_state")
+    invoke<OverlayInitialStatePayload>("get_overlay_initial_state")
       .then((init) => {
         if (!mounted) return;
         setSettings(init.settings);
         setSong(init.current_song);
-        setConnected(init.player.connected);
+        setConnected(init.connected);
         setTrackHint(
-          init.player.title
-            ? `${init.player.title}${init.player.artist ? ` - ${init.player.artist}` : ""}`
+          init.title
+            ? `${init.title}${init.artist ? ` - ${init.artist}` : ""}`
             : "",
         );
         const effOff =
-          getOverlayGlobalOffset(init.settings, init.player.app_id) +
+          getOverlayGlobalOffset(init.settings, init.app_id) +
           (init.current_song?.meta.offset_ms ?? 0);
         clockRef.current = {
-          basePosMs: init.player.position_ms,
+          basePosMs: init.position_ms,
           basePerfMs: performance.now(),
-          isPlaying: init.player.is_playing,
+          isPlaying: init.is_playing,
           effectiveOffsetMs: effOff,
-          durationMs: init.player.duration_ms,
+          durationMs: init.duration_ms,
         };
-        setDisplayPosMs(Math.max(0, init.player.position_ms + effOff));
+        setDisplayPosMs(Math.max(0, init.position_ms + effOff));
       })
       .catch(() => {});
 
+    let lastConnected: boolean | null = null;
+    let lastHint: string | null = null;
     const unlistenTick = listen<PlayerTickPayload>("player-tick", (ev) => {
       const p = ev.payload;
-      setConnected(p.connected);
-      setTrackHint(p.title ? `${p.title}${p.artist ? ` - ${p.artist}` : ""}` : "");
+      if (p.connected !== lastConnected) {
+        lastConnected = p.connected;
+        setConnected(p.connected);
+      }
+      const nextHint = p.title ? `${p.title}${p.artist ? ` - ${p.artist}` : ""}` : "";
+      if (nextHint !== lastHint) {
+        lastHint = nextHint;
+        setTrackHint(nextHint);
+      }
       clockRef.current = {
         basePosMs: p.position_ms,
         basePerfMs: performance.now(),

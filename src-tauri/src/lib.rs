@@ -71,6 +71,7 @@ pub fn run() {
         )
         .invoke_handler(tauri::generate_handler![
             commands::get_initial_state,
+            commands::get_overlay_initial_state,
             commands::get_player_snapshot,
             commands::update_settings,
             commands::toggle_overlay_lock,
@@ -307,14 +308,22 @@ pub fn run() {
                 let mut last_meta_sig = String::new();
                 let mut last_tick_state_sig = String::new();
                 let mut last_emit_at = Instant::now() - Duration::from_secs(5);
+                let mut last_trim_check_at = Instant::now();
                 let mut last_emit_pos_ms: u64 = 0;
                 let mut last_emit_playing = false;
+                let mut last_main_visible = true;
+                let mut last_overlay_visible = true;
                 let mut pending_track: Option<(String, String, String, String, String, u64, Instant)> =
                     None;
                 let mut prev_track_duration_ms: u64 = 0;
 
                 loop {
                     tokio::time::sleep(Duration::from_millis(80)).await;
+                    if last_trim_check_at.elapsed() >= Duration::from_secs(15) {
+                        last_trim_check_at = Instant::now();
+                        annotator::trim_idle_tokenizer(Duration::from_secs(60));
+                    }
+
                     let state = tick_handle.state::<AppState>();
                     let snap = state.player.snapshot_light();
                     let active_player_key = model::detect_player_key(&snap.app_id).to_string();
@@ -331,6 +340,19 @@ pub fn run() {
                         .map(|s| s.meta.offset_ms)
                         .unwrap_or(0);
                     let eff_off = global_off + song_off;
+
+                    let main_visible = tick_handle
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    let overlay_visible = tick_handle
+                        .get_webview_window("overlay")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    let visibility_resumed = (main_visible && !last_main_visible)
+                        || (overlay_visible && !last_overlay_visible);
+                    last_main_visible = main_visible;
+                    last_overlay_visible = overlay_visible;
 
                     let state_sig = format!(
                         "{}|{}|{}|{}|{}|{}|{}|{}",
@@ -358,7 +380,9 @@ pub fn run() {
                         elapsed_ms >= 1000
                     };
 
-                    if state_changed || seek_detected || due_interval {
+                    if (main_visible || overlay_visible)
+                        && (state_changed || seek_detected || visibility_resumed || due_interval)
+                    {
                         last_tick_state_sig = state_sig;
                         last_emit_at = Instant::now();
                         last_emit_pos_ms = snap.position_ms;
@@ -378,7 +402,12 @@ pub fn run() {
                             player_global_offset_ms: global_off,
                             effective_offset_ms: eff_off,
                         };
-                        let _ = tick_handle.emit("player-tick", &tick);
+                        if main_visible {
+                            let _ = tick_handle.emit_to("main", "player-tick", &tick);
+                        }
+                        if overlay_visible {
+                            let _ = tick_handle.emit_to("overlay", "player-tick", &tick);
+                        }
                     }
 
                     let meta_sig = format!(
@@ -393,7 +422,8 @@ pub fn run() {
                     if meta_sig != last_meta_sig {
                         last_meta_sig = meta_sig;
                         let full_snap = state.player.snapshot();
-                        let _ = tick_handle.emit("player-meta-updated", &full_snap);
+                        // Only Main Window uses cover art & SMTC session list — never send base64 art to Overlay!
+                        let _ = tick_handle.emit_to("main", "player-meta-updated", &full_snap);
                     }
 
                     if snap.connected && !snap.title.trim().is_empty() {
@@ -524,7 +554,8 @@ pub fn run() {
                         for p in &ev.paths {
                             if let Some(parent) = p.parent() {
                                 if parent.join("lyric.lrc").exists() {
-                                    let _ = watch_handle.emit(
+                                    let _ = watch_handle.emit_to(
+                                        "main",
                                         "local-song-file-changed",
                                         parent.to_string_lossy().to_string(),
                                     );
@@ -540,7 +571,7 @@ pub fn run() {
                         }
                         let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
                         let lib = storage::list_local_songs(&lyrics_dir);
-                        let _ = watch_handle.emit("library-updated", &lib);
+                        let _ = watch_handle.emit_to("main", "library-updated", &lib);
                     }
                 })
                 .ok();

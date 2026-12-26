@@ -2,7 +2,8 @@ pub mod korean;
 pub mod romaji;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use lindera::analysis::tokenizer::Tokenizer;
 use lindera::dictionary::load_dictionary;
@@ -13,7 +14,10 @@ use crate::model::{LyricLine, RubySpan, RubyValidationStatus};
 use korean::{contains_hangul, hangul_to_romaji, is_hangul_syllable};
 use romaji::{contains_kanji, is_hiragana, is_kana, is_kanji, is_katakana, kana_to_romaji, katakana_to_hiragana};
 
-static TOKENIZER: OnceLock<Result<Arc<Tokenizer>, String>> = OnceLock::new();
+/// Idle-reclaimable Lindera IPADIC tokenizer cache (~70–90MB when loaded).
+/// Automatically dropped after idle timeout via `trim_idle_tokenizer` so pure playback
+/// does not hold the full Japanese dictionary in RAM forever!
+static TOKENIZER_CACHE: Mutex<Option<(Arc<Tokenizer>, Instant)>> = Mutex::new(None);
 static JMDICT_READY: OnceLock<()> = OnceLock::new();
 
 pub async fn init_annotator_async() {
@@ -24,15 +28,36 @@ pub async fn init_annotator_async() {
     let _ = get_tokenizer();
 }
 
+/// Drop the cached Lindera IPADIC tokenizer if it has been idle for at least `max_idle`.
+pub fn trim_idle_tokenizer(max_idle: Duration) -> bool {
+    if let Ok(mut guard) = TOKENIZER_CACHE.lock() {
+        if let Some((_, last_used)) = guard.as_ref() {
+            if last_used.elapsed() >= max_idle {
+                *guard = None;
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn get_tokenizer() -> Result<Arc<Tokenizer>, String> {
-    TOKENIZER
-        .get_or_init(|| {
-            let dict = load_dictionary("embedded://ipadic")
-                .map_err(|e| format!("加载 Lindera IPADIC 词典失败: {e}"))?;
-            let segmenter = Segmenter::new(Mode::Normal, dict, None);
-            Ok(Arc::new(Tokenizer::new(segmenter)))
-        })
-        .clone()
+    if let Ok(mut guard) = TOKENIZER_CACHE.lock() {
+        if let Some((tok, last_used)) = guard.as_mut() {
+            *last_used = Instant::now();
+            return Ok(Arc::clone(tok));
+        }
+    }
+
+    let dict = load_dictionary("embedded://ipadic")
+        .map_err(|e| format!("加载 Lindera IPADIC 词典失败: {e}"))?;
+    let segmenter = Segmenter::new(Mode::Normal, dict, None);
+    let tok = Arc::new(Tokenizer::new(segmenter));
+
+    if let Ok(mut guard) = TOKENIZER_CACHE.lock() {
+        *guard = Some((Arc::clone(&tok), Instant::now()));
+    }
+    Ok(tok)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

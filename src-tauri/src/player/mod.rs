@@ -26,7 +26,7 @@ struct ClockAnchor {
     awaiting_zero_reset: bool,
     track_changed_at: Instant,
     prev_track_tail_pos_ms: u64,
-    thumbnail_data_url: Option<String>,
+    thumbnail_data_url: Option<Arc<str>>,
     smtc_sessions: Vec<String>,
     preferred_filter: String,
 }
@@ -147,7 +147,7 @@ impl PlayerMonitor {
             position_ms: pos,
             duration_ms: guard.duration_ms,
             has_timeline: guard.has_timeline,
-            thumbnail_data_url: guard.thumbnail_data_url.clone(),
+            thumbnail_data_url: guard.thumbnail_data_url.as_deref().map(str::to_string),
             smtc_sessions: guard.smtc_sessions.clone(),
             active_session_filter: guard.preferred_filter.clone(),
         }
@@ -182,7 +182,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
     };
 
     let mut last_track_key = String::new();
-    let mut cached_thumb: Option<String> = None;
+    let mut cached_thumb: Option<Arc<str>> = None;
 
     loop {
         let manager_res = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
@@ -249,14 +249,19 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     .unwrap_or_default();
 
                 let track_key = format!("{}|{}|{}", app_id, title, artist);
+                let mut thumb_changed = false;
                 if track_key != last_track_key {
                     last_track_key = track_key.clone();
                     cached_thumb = None;
+                    thumb_changed = true;
                 }
                 // Retry reading SMTC thumbnail if it arrived slightly after Title/Artist
                 if cached_thumb.is_none() {
                     if let Some(tref) = thumb_ref {
-                        cached_thumb = read_smtc_thumbnail(&tref, &STANDARD);
+                        if let Some(data_url) = read_smtc_thumbnail(&tref, &STANDARD) {
+                            cached_thumb = Some(Arc::<str>::from(data_url));
+                            thumb_changed = true;
+                        }
                     }
                 }
 
@@ -296,7 +301,9 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     g.album = album;
                     g.duration_ms = end_ms;
                     g.has_timeline = has_timeline;
-                    g.thumbnail_data_url = cached_thumb.clone();
+                    if thumb_changed || track_changed {
+                        g.thumbnail_data_url = cached_thumb.clone();
+                    }
                     g.smtc_sessions = session_ids;
 
                     if track_changed {

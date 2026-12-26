@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -51,6 +51,108 @@ interface SidebarProps {
   t: Messages;
 }
 
+interface LibraryListProps {
+  localSongs: SongMeta[];
+  editingFolder: string | undefined;
+  playingFolder: string | undefined;
+  jumpFlash: boolean;
+  playingLibRowRef: React.MutableRefObject<HTMLDivElement | null>;
+  inspectRef: React.MutableRefObject<(folderName: string) => void>;
+  playRef: React.MutableRefObject<(folderName: string) => void>;
+  t: Messages;
+}
+
+const LibraryList = React.memo<LibraryListProps>(
+  ({
+    localSongs,
+    editingFolder,
+    playingFolder,
+    jumpFlash,
+    playingLibRowRef,
+    inspectRef,
+    playRef,
+    t,
+  }) => {
+    if (localSongs.length === 0) {
+      return (
+        <div style={{ color: "var(--muted)", fontSize: 12, padding: 8 }}>
+          {t.libraryEmpty}
+        </div>
+      );
+    }
+
+    return (
+      <>
+        {localSongs.map((item) => {
+          const isEditingItem = editingFolder === item.folder_name;
+          const isPlayingItem = playingFolder === item.folder_name;
+          return (
+            <div
+              key={item.folder_name}
+              ref={isPlayingItem ? playingLibRowRef : null}
+              className={`lib-row ${isEditingItem ? "editing" : ""} ${
+                isPlayingItem && jumpFlash ? "jump-flash" : ""
+              }`}
+            >
+              <button
+                type="button"
+                className="lib-item"
+                title={t.libraryEditTitle}
+                onClick={() => inspectRef.current(item.folder_name)}
+              >
+                <div
+                  className="lib-item-title"
+                  title={
+                    item.song_number != null
+                      ? `#${String(item.song_number).padStart(5, "0")} ${item.title}`
+                      : item.title
+                  }
+                >
+                  {item.song_number != null && (
+                    <span className="lib-num">
+                      #{String(item.song_number).padStart(5, "0")}
+                    </span>
+                  )}
+                  {item.title}
+                </div>
+                <div className="lib-item-sub">
+                  <span
+                    className="lib-item-artist"
+                    title={item.artist || t.unknownArtist}
+                  >
+                    {item.artist || t.unknownArtist}
+                  </span>
+                  <span className="lib-item-type">
+                    {item.lyric_type === "verbatim"
+                      ? t.lyricTypeVerbatim
+                      : t.lyricTypeLine}
+                  </span>
+                </div>
+              </button>
+              <button
+                type="button"
+                className={`lib-play-btn ${isPlayingItem ? "playing" : ""}`}
+                title={
+                  isPlayingItem ? t.libraryPlayingTitle : t.libraryPlayTitle
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  playRef.current(item.folder_name);
+                }}
+              >
+                <Play
+                  size={12}
+                  fill={isPlayingItem ? "currentColor" : "none"}
+                />
+              </button>
+            </div>
+          );
+        })}
+      </>
+    );
+  },
+);
+
 export const Sidebar: React.FC<SidebarProps> = ({
   tab,
   onSelectTab,
@@ -78,6 +180,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onPlayLocalSong,
   t,
 }) => {
+  const inspectRef = useRef(onInspectLocalSong);
+  inspectRef.current = onInspectLocalSong;
+  const playRef = useRef(onPlayLocalSong);
+  playRef.current = onPlayLocalSong;
   return (
     <aside className="sidebar">
       <div
@@ -286,79 +392,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
         <div className="library-list">
-          {localSongs.length === 0 ? (
-            <div style={{ color: "var(--muted)", fontSize: 12, padding: 8 }}>
-              {t.libraryEmpty}
-            </div>
-          ) : (
-            localSongs.map((item) => {
-              const isEditingItem = song?.meta.folder_name === item.folder_name;
-              const isPlayingItem = playingSong?.meta.folder_name === item.folder_name;
-              return (
-                <div
-                  key={item.folder_name}
-                  ref={isPlayingItem ? playingLibRowRef : null}
-                  className={`lib-row ${isEditingItem ? "editing" : ""} ${
-                    isPlayingItem && jumpFlash ? "jump-flash" : ""
-                  }`}
-                >
-                  <button
-                    type="button"
-                    className="lib-item"
-                    title={t.libraryEditTitle}
-                    onClick={() => onInspectLocalSong(item.folder_name)}
-                  >
-                    <div
-                      className="lib-item-title"
-                      title={
-                        item.song_number != null
-                          ? `#${String(item.song_number).padStart(5, "0")} ${item.title}`
-                          : item.title
-                      }
-                    >
-                      {item.song_number != null && (
-                        <span className="lib-num">
-                          #{String(item.song_number).padStart(5, "0")}
-                        </span>
-                      )}
-                      {item.title}
-                    </div>
-                    <div className="lib-item-sub">
-                      <span
-                        className="lib-item-artist"
-                        title={item.artist || t.unknownArtist}
-                      >
-                        {item.artist || t.unknownArtist}
-                      </span>
-                      <span className="lib-item-type">
-                        {item.lyric_type === "verbatim"
-                          ? t.lyricTypeVerbatim
-                          : t.lyricTypeLine}
-                      </span>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    className={`lib-play-btn ${isPlayingItem ? "playing" : ""}`}
-                    title={
-                      isPlayingItem
-                        ? t.libraryPlayingTitle
-                        : t.libraryPlayTitle
-                    }
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onPlayLocalSong(item.folder_name);
-                    }}
-                  >
-                    <Play
-                      size={12}
-                      fill={isPlayingItem ? "currentColor" : "none"}
-                    />
-                  </button>
-                </div>
-              );
-            })
-          )}
+          <LibraryList
+            localSongs={localSongs}
+            editingFolder={song?.meta.folder_name}
+            playingFolder={playingSong?.meta.folder_name}
+            jumpFlash={jumpFlash}
+            playingLibRowRef={playingLibRowRef}
+            inspectRef={inspectRef}
+            playRef={playRef}
+            t={t}
+          />
         </div>
       </div>
     </aside>
