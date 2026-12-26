@@ -114,6 +114,19 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
           <div className="setting-row">
             <div className="setting-row-info">
+              <span className="setting-row-title">{t.globalShortcutTitle}</span>
+              <span className="setting-row-desc">{t.globalShortcutDesc}</span>
+            </div>
+            <ToggleSwitch
+              checked={settings.global_shortcut_enabled ?? false}
+              onChange={(v) =>
+                onSaveSettings({ ...settings, global_shortcut_enabled: v })
+              }
+            />
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-info">
               <span className="setting-row-title">{t.closeActionTitle}</span>
               <span className="setting-row-desc">{t.closeActionDesc}</span>
             </div>

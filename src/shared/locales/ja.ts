@@ -170,6 +170,8 @@ export const JA: Messages = {
   uiFontDesc: "メインウィンドウ全体の表示フォントを設定",
   closeActionTitle: "メイン画面を閉じる時の動作",
   closeActionDesc: "トレイに最小化するとデスクトップ歌詞はそのまま継続し、トレイアイコンから再表示できます",
+  globalShortcutTitle: "グローバルショートカット (Ctrl + Shift + L)",
+  globalShortcutDesc: "どこからでもデスクトップ歌詞のクリックスルーロックを切り替えます。他アプリと競合する場合はオフにしてください。トレイメニューやトップバーからは引き続き操作できます",
   closeActionTray: "トレイに最小化",
   closeActionExit: "アプリを終了",
   fpsLimitTitle: "アニメーション FPS 上限",

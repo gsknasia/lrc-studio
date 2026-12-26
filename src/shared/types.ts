@@ -152,6 +152,7 @@ export interface AppSettings {
   toggle_lock_shortcut: string;
   ui_scale: number;
   ui_font_family: string;
+  global_shortcut_enabled?: boolean;
   close_action: "tray" | "exit" | string;
   animation_fps_limit?: number;
   overlay: OverlaySettings;

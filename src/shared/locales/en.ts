@@ -170,6 +170,8 @@ export const EN: Messages = {
   uiFontDesc: "Customize the global UI font of the main studio window",
   closeActionTitle: "When Closing Main Window",
   closeActionDesc: "Minimizing to tray keeps desktop lyrics running; click the tray icon to restore",
+  globalShortcutTitle: "Global shortcut (Ctrl + Shift + L)",
+  globalShortcutDesc: "Toggle desktop lyrics click-through lock from anywhere. Turn off to avoid conflicts with other apps; the tray menu and top bar still work",
   closeActionTray: "Minimize to Tray",
   closeActionExit: "Exit App",
   fpsLimitTitle: "Animation FPS Cap",

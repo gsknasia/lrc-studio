@@ -231,6 +231,10 @@ fn default_ui_font_family() -> String {
     "'Microsoft YaHei UI', 'Segoe UI', 'Yu Gothic UI', sans-serif".to_string()
 }
 
+fn default_global_shortcut_enabled() -> bool {
+    false
+}
+
 fn default_close_action() -> String {
     "tray".to_string()
 }
@@ -297,6 +301,8 @@ pub struct AppSettings {
     pub ui_scale: f64,
     #[serde(default = "default_ui_font_family")]
     pub ui_font_family: String,
+    #[serde(default = "default_global_shortcut_enabled")]
+    pub global_shortcut_enabled: bool,
     #[serde(default = "default_close_action")]
     pub close_action: String,
     #[serde(default = "default_animation_fps_limit")]

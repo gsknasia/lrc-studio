@@ -170,6 +170,8 @@ export const ZH_HANT: Messages = {
   uiFontDesc: "自訂主視窗全域顯示字體",
   closeActionTitle: "關閉主面板時",
   closeActionDesc: "最小化至系統匣後桌面歌詞會繼續運作，點擊右下角系統匣圖示即可重新開啟主介面",
+  globalShortcutTitle: "全域快速鍵 (Ctrl + Shift + L)",
+  globalShortcutDesc: "在任何畫面一鍵鎖定／解鎖桌面歌詞穿透。不需要或與其他軟體衝突時可關閉，系統匣選單與頂部列按鈕仍可操作",
   closeActionTray: "最小化至系統匣",
   closeActionExit: "結束程式",
   fpsLimitTitle: "動畫渲染幀率上限",

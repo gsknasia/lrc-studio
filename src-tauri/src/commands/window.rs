@@ -141,6 +141,20 @@ pub fn set_main_window_zoom_override(
     }
 }
 
+/// Register or unregister the global lock-toggle shortcut (Ctrl+Shift+L) according to the setting.
+pub fn apply_global_shortcut(app: &AppHandle, enabled: bool) {
+    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
+    let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
+    let gs = app.global_shortcut();
+    if enabled {
+        if !gs.is_registered(shortcut) {
+            let _ = gs.register(shortcut);
+        }
+    } else if gs.is_registered(shortcut) {
+        let _ = gs.unregister(shortcut);
+    }
+}
+
 pub fn apply_overlay_window_state(app: &AppHandle, settings: &AppSettings) {
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.set_always_on_top(true);

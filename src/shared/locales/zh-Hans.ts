@@ -170,6 +170,8 @@ export const ZH_HANS: Messages = {
   uiFontDesc: "自定义应用主窗口全局显示字体",
   closeActionTitle: "关闭主面板时",
   closeActionDesc: "最小化到托盘后桌面歌词继续运行，点击右下角系统托盘图标可重新打开主界面",
+  globalShortcutTitle: "全局快捷键 (Ctrl + Shift + L)",
+  globalShortcutDesc: "在任意界面一键锁定/解锁桌面歌词穿透。不需要或与其他软件冲突时可关闭，托盘菜单与顶部栏按钮仍可操作",
   closeActionTray: "最小化到托盘",
   closeActionExit: "退出程序",
   fpsLimitTitle: "动画渲染帧率上限",

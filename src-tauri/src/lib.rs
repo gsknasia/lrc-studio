@@ -171,7 +171,9 @@ pub fn run() {
             };
 
             // 2. Register global shortcut Ctrl+Shift+L for toggling overlay click-through lock
-            let _ = app.global_shortcut().register(lock_shortcut);
+            if handle.state::<AppState>().settings.lock().unwrap().global_shortcut_enabled {
+                let _ = app.global_shortcut().register(lock_shortcut);
+            }
 
             // 3. Build System Tray (localized to configured or OS UI language)
             let (lbl_show, lbl_overlay, lbl_lock, lbl_dir, lbl_quit, lbl_tip) =

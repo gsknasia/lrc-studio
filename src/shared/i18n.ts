@@ -208,6 +208,8 @@ export interface Messages {
   uiFontDesc: string;
   closeActionTitle: string;
   closeActionDesc: string;
+  globalShortcutTitle: string;
+  globalShortcutDesc: string;
   closeActionTray: string;
   closeActionExit: string;
   fpsLimitTitle: string;
