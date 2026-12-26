@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   FileCode2,
@@ -46,6 +46,73 @@ export const LyricsTab: React.FC<LyricsTabProps> = ({
   onEditRuby,
   t,
 }) => {
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const lastSongPathRef = useRef<string>("");
+  const [pillRect, setPillRect] = useState<{
+    top: number;
+    height: number;
+    visible: boolean;
+    instant: boolean;
+  }>({ top: 0, height: 0, visible: false, instant: true });
+
+  useLayoutEffect(() => {
+    const songChanged = lastSongPathRef.current !== (song?.folder_path ?? "");
+    lastSongPathRef.current = song?.folder_path ?? "";
+
+    const updatePill = (forceInstant: boolean) => {
+      const listEl = listRef.current;
+      const rowEl = activeRowRef.current;
+      if (!listEl || !rowEl || activeIdx < 0) {
+        setPillRect((prev) =>
+          prev.visible ? { ...prev, visible: false, instant: false } : prev,
+        );
+        return;
+      }
+      const nextTop = rowEl.offsetTop;
+      const nextHeight = rowEl.offsetHeight;
+      setPillRect((prev) => {
+        const shouldSnap = forceInstant || !prev.visible;
+        if (
+          prev.visible &&
+          prev.top === nextTop &&
+          prev.height === nextHeight &&
+          prev.instant === shouldSnap
+        ) {
+          return prev;
+        }
+        return {
+          top: nextTop,
+          height: nextHeight,
+          visible: true,
+          instant: shouldSnap,
+        };
+      });
+    };
+
+    updatePill(songChanged);
+    const listEl = listRef.current;
+    if (!listEl) return;
+    const ro = new ResizeObserver(() => updatePill(true));
+    ro.observe(listEl);
+    return () => ro.disconnect();
+  }, [activeIdx, song?.folder_path, song?.lines.length, activeRowRef]);
+
+  // Also refresh pill geometry when window resizes
+  useEffect(() => {
+    const onResize = () => {
+      const rowEl = activeRowRef.current;
+      if (!rowEl || activeIdx < 0) return;
+      setPillRect({
+        top: rowEl.offsetTop,
+        height: rowEl.offsetHeight,
+        visible: true,
+        instant: true,
+      });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [activeIdx, activeRowRef]);
+
   if (!song) {
     return (
       <div className="empty-state tab-panel-anim">
@@ -98,7 +165,21 @@ export const LyricsTab: React.FC<LyricsTabProps> = ({
         </div>
       )}
 
-      <div className="lyric-list">
+      <div
+        key={song.folder_path}
+        ref={listRef}
+        className="lyric-list lyric-list-fade"
+      >
+        <div
+          className={`lyric-active-pill ${pillRect.visible ? "visible" : ""} ${
+            pillRect.instant ? "instant" : ""
+          }`}
+          style={{
+            transform: `translate3d(0, ${pillRect.top}px, 0)`,
+            height: `${pillRect.height}px`,
+          }}
+          aria-hidden="true"
+        />
         {song.lines.map((line, i) => {
           const isActive = i === activeIdx;
           const isMismatch = line.ruby_status.status === "mismatch";

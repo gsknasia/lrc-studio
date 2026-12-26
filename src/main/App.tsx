@@ -280,6 +280,7 @@ export default function App() {
     setCoverFailed(false);
   }, [coverSrc]);
 
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
   const activeRowRef = useRef<HTMLDivElement | null>(null);
   const playingLibRowRef = useRef<HTMLDivElement | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -497,13 +498,83 @@ export default function App() {
     [song, displayPosMs, isDetachedEditing],
   );
 
+  // Silky damped ease-out auto-scroll for LyricsTab (cancels cleanly if user scrolls manually)
+  const smoothScrollRafRef = useRef<number>(0);
+  const userScrolledUntilRef = useRef<number>(0);
   useEffect(() => {
-    if (tab === "lyrics" && !isDetachedEditing && activeRowRef.current) {
-      activeRowRef.current.scrollIntoView({
-        behavior: "smooth",
-        block: "center",
-      });
+    const sc = contentScrollRef.current;
+    if (!sc) return;
+    const onUserInteract = () => {
+      if (smoothScrollRafRef.current) {
+        cancelAnimationFrame(smoothScrollRafRef.current);
+        smoothScrollRafRef.current = 0;
+      }
+      userScrolledUntilRef.current = performance.now() + 2600;
+    };
+    sc.addEventListener("wheel", onUserInteract, { passive: true });
+    sc.addEventListener("pointerdown", onUserInteract, { passive: true });
+    return () => {
+      sc.removeEventListener("wheel", onUserInteract);
+      sc.removeEventListener("pointerdown", onUserInteract);
+    };
+  }, [viewMode]);
+
+  useEffect(() => {
+    if (
+      tab !== "lyrics" ||
+      isDetachedEditing ||
+      activeIdx < 0 ||
+      !activeRowRef.current ||
+      !contentScrollRef.current
+    ) {
+      return;
     }
+    if (performance.now() < userScrolledUntilRef.current) {
+      return;
+    }
+
+    const container = contentScrollRef.current;
+    const row = activeRowRef.current;
+    const containerRect = container.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    const targetTop = Math.max(
+      0,
+      Math.min(
+        container.scrollHeight - container.clientHeight,
+        container.scrollTop +
+          (rowRect.top - containerRect.top) -
+          (container.clientHeight - rowRect.height) * 0.45,
+      ),
+    );
+    const startTop = container.scrollTop;
+    const delta = targetTop - startTop;
+    if (Math.abs(delta) < 2) return;
+
+    if (smoothScrollRafRef.current) {
+      cancelAnimationFrame(smoothScrollRafRef.current);
+    }
+    const startTime = performance.now();
+    const duration = Math.min(560, Math.max(320, Math.abs(delta) * 0.65));
+
+    const step = (now: number) => {
+      const tNorm = Math.min(1, (now - startTime) / duration);
+      // Quintic ease-out: silky fast glide, ultra-gentle landing
+      const eased = 1 - Math.pow(1 - tNorm, 4);
+      container.scrollTop = startTop + delta * eased;
+      if (tNorm < 1) {
+        smoothScrollRafRef.current = requestAnimationFrame(step);
+      } else {
+        smoothScrollRafRef.current = 0;
+      }
+    };
+    smoothScrollRafRef.current = requestAnimationFrame(step);
+
+    return () => {
+      if (smoothScrollRafRef.current) {
+        cancelAnimationFrame(smoothScrollRafRef.current);
+        smoothScrollRafRef.current = 0;
+      }
+    };
   }, [activeIdx, tab, isDetachedEditing]);
 
   const saveSettings = async (next: AppSettings) => {
@@ -1161,7 +1232,7 @@ export default function App() {
           </div>
         </header>
 
-        <div className="content-scroll">
+        <div ref={contentScrollRef} className="content-scroll">
           {isDetachedEditing && (tab === "lyrics" || tab === "files") && (
             <div className="detached-banner">
               <span>
