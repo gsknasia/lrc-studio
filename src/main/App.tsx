@@ -845,7 +845,13 @@ export default function App() {
       songOffsetTimerRef.current = null;
       if (toCommit === null) return;
       try {
-        await invoke("set_song_offset", { offsetMs: toCommit, folderPath });
+        const updated = await invoke<LoadedSong>("set_song_offset", {
+          offsetMs: toCommit,
+          folderPath,
+        });
+        setPlayingSong((prev) =>
+          prev && prev.folder_path === updated.folder_path ? updated : prev,
+        );
       } catch (e) {
         showToast(fmt(t.toastOffsetFailed, { err: String(e) }));
       } finally {
@@ -874,10 +880,11 @@ export default function App() {
       globalOffsetTimerRef.current = null;
       if (toCommit === null) return;
       try {
-        await invoke("set_player_global_offset", {
+        const updated = await invoke<AppSettings>("set_player_global_offset", {
           playerKey: key,
           offsetMs: toCommit,
         });
+        setSettings(updated);
       } catch (e) {
         showToast(fmt(t.toastOffsetFailed, { err: String(e) }));
       } finally {

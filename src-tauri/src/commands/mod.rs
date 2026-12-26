@@ -66,6 +66,8 @@ fn safe_child_folder(lyrics_dir: &Path, folder_name: &str) -> Result<PathBuf, St
 }
 
 /// Verify that `folder_path` stays inside `lyrics_dir` (guards against arbitrary filesystem reads/writes).
+/// Returns the original clean `folder_path` (without Windows `\\?\` extended-length prefix from
+/// `fs::canonicalize`) so path comparisons with `current_song.folder_path` stay consistent!
 fn verify_folder_within_library(lyrics_dir: &Path, folder_path: &Path) -> Result<PathBuf, String> {
     let canon_root = fs::canonicalize(lyrics_dir).unwrap_or_else(|_| lyrics_dir.to_path_buf());
     let canon_target = fs::canonicalize(folder_path)
@@ -73,7 +75,17 @@ fn verify_folder_within_library(lyrics_dir: &Path, folder_path: &Path) -> Result
     if !canon_target.starts_with(&canon_root) {
         return Err("拒绝访问歌词库目录之外的路径".to_string());
     }
-    Ok(canon_target)
+    Ok(folder_path.to_path_buf())
+}
+
+fn paths_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -540,7 +552,7 @@ fn reload_after_edit(
         .lock()
         .unwrap()
         .as_ref()
-        .map(|s| Path::new(&s.folder_path) == folder)
+        .map(|s| paths_same_dir(Path::new(&s.folder_path), folder))
         .unwrap_or(false);
 
     if is_playing_song {

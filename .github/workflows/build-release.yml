@@ -61,25 +61,9 @@ jobs:
           name: LrcStudio-windows-x64-portable
           path: LrcStudio-windows-x64-portable.zip
 
-      - name: Resolve release notes
-        if: startsWith(github.ref, 'refs/tags/v')
-        id: release_notes
-        shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $path = ".github/release-notes/$tag.md"
-          if (Test-Path $path) {
-            "body_path=$path" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "auto_notes=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            "body_path=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "auto_notes=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          }
-
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: LrcStudio-windows-x64-portable.zip
-          body_path: ${{ steps.release_notes.outputs.body_path }}
-          generate_release_notes: ${{ steps.release_notes.outputs.auto_notes }}
+          generate_release_notes: true
