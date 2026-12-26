@@ -13,6 +13,8 @@ interface FilesTabProps {
   rawKind: RawFileKind;
   onRawKindChange: (kind: RawFileKind) => void;
   rawContent: string;
+  rawBusy: boolean;
+  onReloadRaw: () => void;
   onRawContentChange: (text: string) => void;
   onExportTransTemplate: () => void;
   onCopyRawContent: () => void;
@@ -34,6 +36,8 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   rawKind,
   onRawKindChange,
   rawContent,
+  rawBusy,
+  onReloadRaw,
   onRawContentChange,
   onExportTransTemplate,
   onCopyRawContent,
@@ -97,6 +101,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
           <textarea
             className="textarea"
             rows={12}
+            disabled={rawBusy}
             value={rawContent}
             onChange={(e) => onRawContentChange(e.target.value)}
             placeholder={t.rawTextareaPlaceholder}
@@ -118,10 +123,11 @@ export const FilesTab: React.FC<FilesTabProps> = ({
                   : t.rawHintDefault}
             </span>
             <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+              <button className="btn" onClick={onReloadRaw}>{t.reloadRaw}</button>
               <button className="btn" onClick={onCopyRawContent}>
                 {t.copyAllBtn}
               </button>
-              <button className="btn primary" onClick={onSaveRawFile}>
+              <button className="btn primary" disabled={rawBusy || !rawContent.trim()} onClick={onSaveRawFile}>
                 {t.saveAndReloadBtn}
               </button>
             </div>

@@ -22,7 +22,7 @@ pub async fn regenerate_ruby(
     force_japanese: bool,
     folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
     let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
 
@@ -83,7 +83,7 @@ pub async fn regenerate_single_line_ruby(
     line_index: usize,
     folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
     let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
 
@@ -161,7 +161,7 @@ pub fn update_ruby_span(
     save_to_global_dict: bool,
     folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
     let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
 

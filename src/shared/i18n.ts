@@ -145,6 +145,8 @@ export interface Messages {
   rawHintTrans: string;
   rawHintDefault: string;
   copyAllBtn: string;
+  reloadRaw: string;
+  discardDraft: string;
   saveAndReloadBtn: string;
   importCardTitle: string;
   pickLocalFileBtn: string;

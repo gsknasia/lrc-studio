@@ -20,7 +20,7 @@ pub fn inspect_local_song(
     state: State<'_, AppState>,
     folder_name: String,
 ) -> Result<LoadedSong, String> {
-    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
     let folder = safe_child_folder(&lyrics_dir, &folder_name)?;
     load_song_from_folder(&folder)
 }
@@ -31,7 +31,7 @@ pub fn load_local_song(
     state: State<'_, AppState>,
     folder_name: String,
 ) -> Result<LoadedSong, String> {
-    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
     let folder = safe_child_folder(&lyrics_dir, &folder_name)?;
     let loaded = load_song_from_folder(&folder)?;
     broadcast_song_only(&app, &state, Some(loaded.clone()));
@@ -40,7 +40,7 @@ pub fn load_local_song(
 
 #[tauri::command]
 pub fn list_local_library(state: State<'_, AppState>) -> Vec<SongMeta> {
-    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
     list_local_songs(&lyrics_dir)
 }
 
@@ -65,7 +65,7 @@ pub fn set_player_global_offset(
     offset_ms: i64,
 ) -> Result<AppSettings, String> {
     let updated = {
-        let mut guard = state.settings.lock().unwrap();
+        let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         guard.set_player_offset(&player_key, offset_ms);
         guard.clone()
     };
@@ -133,7 +133,7 @@ pub fn read_raw_companion_file(
 ) -> Result<String, String> {
     let (_, folder) = load_target_song(&state, folder_path.as_deref())?;
     let path = resolve_companion_path(&folder.to_string_lossy(), &file_kind)?;
-    Ok(fs::read_to_string(path).unwrap_or_default())
+    Ok(crate::storage::read_optional(&path)?.unwrap_or_default())
 }
 
 #[tauri::command]
@@ -142,11 +142,12 @@ pub fn save_raw_companion_file(
     state: State<'_, AppState>,
     file_kind: String,
     content: String,
+    original: String,
     folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
     let (_, folder) = load_target_song(&state, folder_path.as_deref())?;
     let path = resolve_companion_path(&folder.to_string_lossy(), &file_kind)?;
     mark_internal_write(&state);
-    fs::write(&path, content).map_err(|e| format!("写入文件失败: {e}"))?;
+    crate::storage::save_checked(&path, &original, &content)?;
     reload_after_edit(&app, &state, &folder)
 }

@@ -1,7 +1,9 @@
+mod transaction;
+pub use transaction::atomic_write;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+
 
 use chrono::Utc;
 
@@ -128,8 +130,8 @@ pub fn save_settings(data_root: &Path, settings: &AppSettings) -> Result<(), Str
     fs::create_dir_all(data_root).map_err(|e| format!("创建配置目录失败: {e}"))?;
     let settings_path = data_root.join("settings.json");
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    fs::write(&settings_path, json).map_err(|e| format!("写入 settings.json 失败: {e}"))?;
-    let _ = fs::create_dir_all(&settings.lyrics_dir);
+    fs::create_dir_all(&settings.lyrics_dir).map_err(|e| e.to_string())?;
+    atomic_write(&settings_path, json).map_err(|e| format!("写入 settings.json 失败: {e}"))?;
     Ok(())
 }
 
@@ -153,7 +155,7 @@ pub fn load_custom_readings(lyrics_dir: &Path) -> BTreeMap<String, String> {
         };
         if let Ok(body) = toml::to_string_pretty(&file) {
             let _ = fs::create_dir_all(lyrics_dir);
-            let _ = fs::write(&path, format!("{}{}", header, body));
+            let _ = atomic_write(&path, format!("{}{}", header, body));
         }
         return defaults;
     }
@@ -167,14 +169,19 @@ pub fn load_custom_readings(lyrics_dir: &Path) -> BTreeMap<String, String> {
 }
 
 pub fn upsert_custom_reading(lyrics_dir: &Path, surface: &str, reading: &str) -> Result<(), String> {
-    let mut map = load_custom_readings(lyrics_dir);
+    let source = lyrics_dir.join(CUSTOM_READINGS_FILE);
+    let mut map = match fs::read_to_string(&source) {
+        Ok(text) => toml::from_str::<CustomReadingsFile>(&text).map_err(|e| e.to_string())?.readings,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_custom_readings(lyrics_dir),
+        Err(e) => return Err(e.to_string()),
+    };
     map.insert(surface.to_string(), reading.to_string());
     let path = lyrics_dir.join(CUSTOM_READINGS_FILE);
     let header = "# LrcStudio 全局日语自定义读音词典（优先级高于自动分词）\n\n";
     let body = toml::to_string_pretty(&CustomReadingsFile { readings: map })
         .map_err(|e| e.to_string())?;
     fs::create_dir_all(lyrics_dir).map_err(|e| e.to_string())?;
-    fs::write(path, format!("{}{}", header, body)).map_err(|e| e.to_string())
+    atomic_write(path, format!("{}{}", header, body)).map_err(|e| e.to_string())
 }
 
 /// Check whether a folder name is already a pure 5+ digit sequential ID (`00001`, `00218`, `100000`).
@@ -361,7 +368,7 @@ fn rename_and_update_meta(
     meta.folder_name = new_name.to_string();
     meta.song_number = Some(song_num);
     if let Ok(json) = serde_json::to_string_pretty(&meta) {
-        let _ = fs::write(&meta_path, json);
+        let _ = atomic_write(&meta_path, json);
     }
     true
 }
@@ -420,7 +427,7 @@ pub fn write_library_index(lyrics_dir: &Path) {
         );
     }
     if let Ok(json) = serde_json::to_string_pretty(&index) {
-        let _ = fs::write(lyrics_dir.join(INDEX_FILE), json);
+        let _ = atomic_write(lyrics_dir.join(INDEX_FILE), json);
     }
 }
 
@@ -505,13 +512,12 @@ pub fn find_local_song_folder(lyrics_dir: &Path, artist: &str, title: &str) -> O
     None
 }
 
-static NUMBERED_MIGRATION_DONE: AtomicBool = AtomicBool::new(false);
-
-/// Run legacy folder migration at most once per process to avoid rescanning hundreds
-/// of folders on every library refresh or song save.
 fn ensure_numbered_folders_once(lyrics_dir: &Path) {
-    if !NUMBERED_MIGRATION_DONE.swap(true, Ordering::AcqRel) {
+    static DONE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut roots = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if lyrics_dir.is_dir() && !roots.iter().any(|root| root == lyrics_dir) {
         ensure_numbered_folders(lyrics_dir);
+        roots.push(lyrics_dir.to_owned());
     }
 }
 
@@ -566,8 +572,47 @@ pub fn list_local_songs(lyrics_dir: &Path) -> Vec<SongMeta> {
     list
 }
 
-/// Load a complete song from its local folder (`lyric.lrc`, `trans.lrc`, `ruby.lrc`, `roma.lrc`, `meta.json`),
-/// strictly validating `ruby.lrc` against `lyric.lrc` so zero characters can ever be mis-annotated.
+pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), String> {
+    if content.len() > 4 * 1024 * 1024 || content.trim().is_empty() {
+        return Err("Empty file or size exceeds 4 MiB".into());
+    }
+    if path.ends_with(LYRIC_FILE) {
+        let parsed = parse_lrc(content);
+        if matches!(parsed.lyric_type, Some(LyricType::Plain))
+            && matches!(parse_lrc(original).lyric_type, Some(LyricType::Line | LyricType::Verbatim))
+        {
+            return Err("Cannot replace timed lyrics with untimed text".into());
+        }
+        if !parsed.lines.iter().any(|line| !line.text.trim().is_empty()) {
+            return Err("No valid lyric lines".into());
+        }
+    } else {
+        let pairs = parse_companion_lrc(content);
+        if pairs.is_empty() {
+            return Err("No timestamped text".into());
+        }
+        if path.ends_with(RUBY_FILE) {
+            for (_, text) in pairs {
+                crate::model::lrc::parse_inline_ruby_expr(&text)?;
+            }
+        }
+    }
+    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if read_optional(path)?.unwrap_or_default() != original {
+        return Err("File changed on disk. Copy your draft and reload before saving.".into());
+    }
+    transaction::commit(&[(path.to_owned(), content.as_bytes())]).map_err(|e| e.to_string())
+}
+
+pub fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Load the song and validate companion files against the original lyrics.
 pub fn load_song_from_folder(folder: &Path) -> Result<LoadedSong, String> {
     let lyric_path = folder.join(LYRIC_FILE);
     let raw_lyric = fs::read_to_string(&lyric_path)
@@ -606,17 +651,17 @@ pub fn load_song_from_folder(folder: &Path) -> Result<LoadedSong, String> {
     let ruby_path = folder.join(RUBY_FILE);
     let roma_path = folder.join(ROMA_FILE);
 
-    if let Ok(trans_text) = fs::read_to_string(&trans_path) {
+    if let Some(trans_text) = read_optional(&trans_path)? {
         let pairs = parse_companion_lrc(&trans_text);
         merge_companion_lines(&mut lines, &pairs, true);
     }
 
-    if let Ok(roma_text) = fs::read_to_string(&roma_path) {
+    if let Some(roma_text) = read_optional(&roma_path)? {
         let pairs = parse_companion_lrc(&roma_text);
         merge_companion_lines(&mut lines, &pairs, false);
     }
 
-    if let Ok(ruby_text) = fs::read_to_string(&ruby_path) {
+    if let Some(ruby_text) = read_optional(&ruby_path)? {
         apply_ruby_lrc_strict(&mut lines, &ruby_text);
     }
 
@@ -639,15 +684,16 @@ pub fn load_song_from_folder(folder: &Path) -> Result<LoadedSong, String> {
 }
 
 /// Save a song bundle to disk (`meta.json`, `lyric.lrc`, and companion `trans.lrc` / `ruby.lrc` / `roma.lrc`).
-/// When `overwrite_companions` is false, existing user-edited `trans.lrc` / `ruby.lrc` / `roma.lrc` files are preserved.
+/// Existing user-edited `trans.lrc` / `ruby.lrc` / `roma.lrc` files are preserved.
 pub fn save_song_bundle(
     lyrics_dir: &Path,
     meta: &mut SongMeta,
     lines: &[LyricLine],
-    overwrite_companions: bool,
 ) -> Result<PathBuf, String> {
-    let _ = fs::create_dir_all(lyrics_dir);
+    fs::create_dir_all(lyrics_dir).map_err(|e| e.to_string())?;
     ensure_numbered_folders_once(lyrics_dir);
+    if lines.is_empty() { return Err("No lyric lines".into()); }
+    let guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
 
     // Reuse existing numbered folder if this song is already in the local library!
     let (folder_name, song_num) = if let Some(existing) =
@@ -667,6 +713,11 @@ pub fn save_song_bundle(
         (format_numbered_folder(num), Some(num))
     };
 
+    let previous = lyrics_dir.join(&folder_name).join(META_FILE);
+    if let Some(json) = read_optional(&previous)? {
+        let old: SongMeta = serde_json::from_str(&json).map_err(|e| format!("meta.json: {e}"))?;
+        meta.offset_ms = old.offset_ms;
+    }
     meta.folder_name = folder_name.clone();
     meta.song_number = song_num;
     meta.updated_at = Utc::now().to_rfc3339();
@@ -676,36 +727,32 @@ pub fn save_song_bundle(
 
     // 1. Write meta.json
     let meta_json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
-    fs::write(folder.join(META_FILE), meta_json).map_err(|e| e.to_string())?;
+    let mut writes = vec![(folder.join(META_FILE), meta_json)];
 
     // 2. Write lyric.lrc (standard Enhanced LRC / LRC)
     let lyric_content = serialize_elrc(meta, lines);
-    fs::write(folder.join(LYRIC_FILE), lyric_content).map_err(|e| e.to_string())?;
+    writes.push((folder.join(LYRIC_FILE), lyric_content));
 
     // 3. Write trans.lrc (clean line-level LRC for AI translation)
     let trans_path = folder.join(TRANS_FILE);
     let has_any_trans = lines
         .iter()
         .any(|l| l.translation.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false));
-    if has_any_trans && (overwrite_companions || !trans_path.exists()) {
+    if has_any_trans && !trans_path.try_exists().map_err(|e| e.to_string())? {
         let trans_content = serialize_companion_lrc(
             "LrcStudio 歌词翻译文件 (纯净逐行时间戳，可直接交由 AI 翻译或润色，不影响原逐字时间轴)",
             lines,
             |l| l.translation.as_deref(),
         );
-        fs::write(&trans_path, trans_content).map_err(|e| e.to_string())?;
-    } else if overwrite_companions && !has_any_trans && trans_path.exists() {
-        let _ = fs::remove_file(&trans_path);
+        writes.push((trans_path, trans_content));
     }
 
     // 4. Write ruby.lrc (inline `{漢字|かんじ}` format)
     let ruby_path = folder.join(RUBY_FILE);
     let has_any_ruby = lines.iter().any(|l| !l.rubies.is_empty());
-    if has_any_ruby && (overwrite_companions || !ruby_path.exists()) {
+    if has_any_ruby && !ruby_path.try_exists().map_err(|e| e.to_string())? {
         let ruby_content = serialize_ruby_lrc(lines);
-        fs::write(&ruby_path, ruby_content).map_err(|e| e.to_string())?;
-    } else if overwrite_companions && !has_any_ruby && ruby_path.exists() {
-        let _ = fs::remove_file(&ruby_path);
+        writes.push((ruby_path, ruby_content));
     }
 
     // 5. Write roma.lrc (transliteration / romaji)
@@ -713,17 +760,18 @@ pub fn save_song_bundle(
     let has_any_roma = lines
         .iter()
         .any(|l| l.romaji.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false));
-    if has_any_roma && (overwrite_companions || !roma_path.exists()) {
+    if has_any_roma && !roma_path.try_exists().map_err(|e| e.to_string())? {
         let roma_content = serialize_companion_lrc(
             "LrcStudio 音译 / 罗马音文件 (可直接修改，保存后自动热重载)",
             lines,
             |l| l.romaji.as_deref(),
         );
-        fs::write(&roma_path, roma_content).map_err(|e| e.to_string())?;
-    } else if overwrite_companions && !has_any_roma && roma_path.exists() {
-        let _ = fs::remove_file(&roma_path);
+        writes.push((roma_path, roma_content));
     }
 
+    let files: Vec<_> = writes.iter().map(|(path, text)| (path.clone(), text.as_bytes())).collect();
+    transaction::commit(&files).map_err(|e| e.to_string())?;
+    drop(guard);
     write_library_index(lyrics_dir);
     Ok(folder)
 }
@@ -731,7 +779,7 @@ pub fn save_song_bundle(
 /// Write only `ruby.lrc` for a song folder.
 pub fn save_ruby_file(folder: &Path, lines: &[LyricLine]) -> Result<(), String> {
     let content = serialize_ruby_lrc(lines);
-    fs::write(folder.join(RUBY_FILE), content).map_err(|e| format!("写入 ruby.lrc 失败: {e}"))
+    atomic_write(folder.join(RUBY_FILE), content).map_err(|e| format!("写入 ruby.lrc 失败: {e}"))
 }
 
 /// Write only `roma.lrc` for a song folder.
@@ -741,7 +789,7 @@ pub fn save_roma_file(folder: &Path, lines: &[LyricLine]) -> Result<(), String> 
         lines,
         |l| l.romaji.as_deref(),
     );
-    fs::write(folder.join(ROMA_FILE), content).map_err(|e| format!("写入 roma.lrc 失败: {e}"))
+    atomic_write(folder.join(ROMA_FILE), content).map_err(|e| format!("写入 roma.lrc 失败: {e}"))
 }
 
 /// Write an AI-ready translation scaffold (`trans.lrc`) containing song context, prompt rules,
@@ -752,7 +800,7 @@ pub fn export_ai_translation_template(
     meta: &SongMeta,
     lines: &[LyricLine],
 ) -> Result<(PathBuf, String), String> {
-    let path = folder.join(TRANS_FILE);
+    let path = folder.join("translation_template.lrc");
     let mut out = format!(
         "# LrcStudio AI 翻译模板\n\
          # 歌曲: {} - {}\n\
@@ -770,21 +818,22 @@ pub fn export_ai_translation_template(
         let existing = line.translation.as_deref().unwrap_or("").trim();
         out.push_str(&format!("[{}]{}\n", ts, existing));
     }
-    fs::write(&path, &out).map_err(|e| format!("导出翻译模板失败: {e}"))?;
+    atomic_write(&path, &out).map_err(|e| format!("导出翻译模板失败: {e}"))?;
     Ok((path, out))
 }
 
 pub fn update_song_offset(folder: &Path, offset_ms: i64) -> Result<(), String> {
     let meta_path = folder.join(META_FILE);
-    if let Ok(text) = fs::read_to_string(&meta_path) {
-        if let Ok(mut meta) = serde_json::from_str::<SongMeta>(&text) {
-            meta.offset_ms = offset_ms;
-            meta.updated_at = Utc::now().to_rfc3339();
-            let json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
-            fs::write(meta_path, json).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
+    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta: SongMeta = match fs::read_to_string(&meta_path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("meta.json: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_song_from_folder(folder)?.meta,
+        Err(e) => return Err(e.to_string()),
+    };
+    meta.offset_ms = offset_ms;
+    meta.updated_at = Utc::now().to_rfc3339();
+    let json = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+    transaction::commit(&[(meta_path, &json)]).map_err(|e| e.to_string())
 }
 
 pub fn search_log_path(data_root: &Path) -> PathBuf {
@@ -882,3 +931,6 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+mod safety_tests;

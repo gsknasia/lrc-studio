@@ -136,7 +136,7 @@ pub fn set_main_window_zoom_override(
     }
     if let Some(main_win) = app.get_webview_window("main") {
         let target = clamped_override
-            .unwrap_or_else(|| state.settings.lock().unwrap().ui_scale.clamp(0.85, 1.8));
+            .unwrap_or_else(|| state.settings.lock().unwrap_or_else(|e| e.into_inner()).ui_scale.clamp(0.85, 1.8));
         let _ = main_win.set_zoom(target);
     }
 }
@@ -281,9 +281,9 @@ pub fn show_main_window(app: AppHandle) {
     }
     // Resync latest track metadata, loaded song & library in case changes happened while suspended
     if let Some(state) = app.try_state::<AppState>() {
-        let song = state.current_song.lock().unwrap().clone();
+        let song = state.current_song.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let snap = state.player.snapshot();
-        let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+        let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
         let lib = list_local_songs(&lyrics_dir);
         let _ = app.emit_to("main", "player-meta-updated", &snap);
         let _ = app.emit_to("main", "song-loaded", &song);

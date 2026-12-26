@@ -1,6 +1,6 @@
 [package]
 name = "lrc-studio"
-version = "0.1.0"
+version = "0.1.2"
 description = "Windows desktop verbatim lyrics & Japanese furigana studio for QQ Music, NetEase Cloud Music, and Apple Music"
 authors = ["LrcStudio"]
 edition = "2021"

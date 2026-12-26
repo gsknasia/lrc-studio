@@ -184,7 +184,21 @@ export default function App() {
 
   // Import & Raw file editor state
   const [rawKind, setRawKind] = useState<RawFileKind>("trans");
-  const [rawContent, setRawContent] = useState("");
+  const rawKey = JSON.stringify([song?.folder_path, rawKind]);
+  type Draft = { original: string; text: string };
+  const drafts = useRef(new Map<string, Draft>());
+  const [raw, setRaw] = useState<{ key: string; draft: Draft } | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const draft = raw?.key === rawKey ? raw.draft : null;
+  const rawContent = draft?.text ?? "";
+  const setRawContent = (text: string) => {
+    if (!draft || saving) return;
+    const next = { ...draft, text };
+    if (text === draft.original) drafts.current.delete(rawKey);
+    else drafts.current.set(rawKey, next);
+    setRaw({ key: rawKey, draft: next });
+  };
   const [importText, setImportText] = useState("");
   const [importTitle, setImportTitle] = useState("");
   const [importArtist, setImportArtist] = useState("");
@@ -400,14 +414,24 @@ export default function App() {
   }, [tab, systemFonts.length]);
 
   useEffect(() => {
+    setRaw(null);
     if (tab !== "files" || !song) return;
+    const cached = drafts.current.get(rawKey);
+    if (cached) {
+      setRaw({ key: rawKey, draft: cached });
+      return;
+    }
+    let active = true;
     invoke<string>("read_raw_companion_file", {
       fileKind: rawKind,
       folderPath: song.folder_path,
-    })
-      .then((text) => setRawContent(text))
-      .catch(() => setRawContent(""));
-  }, [tab, rawKind, song?.folder_path, song?.meta.updated_at]);
+    }).then((text) => {
+      if (active) setRaw({ key: rawKey, draft: { original: text, text } });
+    }).catch((error) => {
+      if (active) showToast(String(error));
+    });
+    return () => { active = false; };
+  }, [tab, rawKey, song?.meta.updated_at, reloadToken]);
 
   const activeIdx = useMemo(
     () =>
@@ -611,6 +635,7 @@ export default function App() {
     const isQrc = /\.qrc$/i.test(file.name);
 
     try {
+      if (file.size > 4 * 1024 * 1024) throw new Error("File exceeds 4 MiB");
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
       let hasBinary = false;
@@ -622,7 +647,9 @@ export default function App() {
         }
       }
 
-      if (isQrc || hasBinary) {
+      const utf16 = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
+        : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : null;
+      if (!utf16 && (isQrc || hasBinary)) {
         const res = await invoke<{
           content: string;
           title?: string | null;
@@ -636,32 +663,40 @@ export default function App() {
         if (!importArtist) setImportArtist(res.artist || guessed.artist || "");
         showToast(fmt(t.toastQrcDecrypted, { count: res.line_count }));
       } else {
-        const text = new TextDecoder("utf-8").decode(bytes);
+        const text = new TextDecoder(utf16 ?? "utf-8", { fatal: true }).decode(bytes);
         setImportText(text);
         if (!importTitle && guessed.title) setImportTitle(guessed.title);
         if (!importArtist && guessed.artist) setImportArtist(guessed.artist);
       }
     } catch (err) {
-      showToast(fmt(t.toastQrcDecryptFailed, { err: String(err) }));
+      showToast(fmt(t.toastImportFailed, { err: String(err) }));
     }
   };
 
   const syncAfterEdit = (reloaded: LoadedSong) => {
-    if (editingSong) setEditingSong(reloaded);
+    setEditingSong(current => current?.folder_path === reloaded.folder_path ? reloaded : current);
   };
 
   const handleSaveRawFile = async () => {
-    if (!song) return;
+    if (!song || !draft || saving || !rawContent.trim()) return;
+    setSaving(true);
     try {
       const reloaded = await invoke<LoadedSong>("save_raw_companion_file", {
         fileKind: rawKind,
         content: rawContent,
+        original: draft.original,
         folderPath: song.folder_path,
       });
+      drafts.current.delete(rawKey);
+      setRaw(current => current?.key === rawKey
+        ? { key: rawKey, draft: { original: rawContent, text: rawContent } }
+        : current);
       syncAfterEdit(reloaded);
       showToast(fmt(t.toastSavedRaw, { kind: rawKind }));
     } catch (e) {
       showToast(fmt(t.toastSaveFailed, { err: String(e) }));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -736,7 +771,7 @@ export default function App() {
       if (res.song) syncAfterEdit(res.song);
       setTab("files");
       setRawKind("trans");
-      setRawContent(res.content);
+
       let copied = false;
       try {
         await navigator.clipboard.writeText(res.content);
@@ -1007,6 +1042,13 @@ export default function App() {
               player={player}
               rawKind={rawKind}
               onRawKindChange={setRawKind}
+              rawBusy={!draft || saving}
+              onReloadRaw={() => {
+                if (saving || (drafts.current.has(rawKey) && !window.confirm(t.discardDraft))) return;
+                drafts.current.delete(rawKey);
+                setRaw(null);
+                setReloadToken(n => n + 1);
+              }}
               rawContent={rawContent}
               onRawContentChange={setRawContent}
               onExportTransTemplate={handleExportTransTemplate}

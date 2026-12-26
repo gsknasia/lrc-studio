@@ -102,7 +102,7 @@ impl PlayerMonitor {
 
     /// Return a lightweight snapshot without cloning `thumbnail_data_url` (zero heap churn per tick!).
     pub fn snapshot_light(&self) -> LightPlayerSnapshot {
-        let guard = self.anchor.lock().unwrap();
+        let guard = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
         let mut pos = guard.base_position_ms;
         if guard.connected && guard.is_playing && !guard.awaiting_zero_reset {
             let elapsed = guard.anchor_instant.elapsed().as_millis() as u64;
@@ -128,7 +128,7 @@ impl PlayerMonitor {
 
     /// Return the current player snapshot with high-precision locally interpolated `position_ms`.
     pub fn snapshot(&self) -> PlayerSnapshot {
-        let guard = self.anchor.lock().unwrap();
+        let guard = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
         let mut pos = guard.base_position_ms;
         if guard.connected && guard.is_playing && !guard.awaiting_zero_reset {
             let elapsed = guard.anchor_instant.elapsed().as_millis() as u64;

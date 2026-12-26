@@ -58,7 +58,7 @@ pub fn run() {
                     if event.state == ShortcutState::Pressed && shortcut == &lock_shortcut {
                         let state = app.state::<AppState>();
                         let updated = {
-                            let mut guard = state.settings.lock().unwrap();
+                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
                             capture_overlay_geometry(app, &mut guard);
                             guard.overlay.locked = !guard.overlay.locked;
                             guard.clone()
@@ -107,7 +107,7 @@ pub fn run() {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     let state = app.state::<AppState>();
                     let snapshot = {
-                        let mut guard = state.settings.lock().unwrap();
+                        let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
                         capture_overlay_geometry(app, &mut guard);
                         guard.clone()
                     };
@@ -125,7 +125,7 @@ pub fn run() {
                     WindowEvent::Resized(_) => {
                         let state = app.state::<AppState>();
                         let snapshot = {
-                            let mut guard = state.settings.lock().unwrap();
+                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
                             if matches!(
                                 guard.overlay.position_mode.as_str(),
                                 "bottom_center" | "top_center"
@@ -146,7 +146,7 @@ pub fn run() {
                     WindowEvent::Moved(_) => {
                         let state = app.state::<AppState>();
                         let snapshot = {
-                            let mut guard = state.settings.lock().unwrap();
+                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
                             capture_overlay_geometry(app, &mut guard);
                             guard.clone()
                         };
@@ -162,7 +162,7 @@ pub fn run() {
             // 1. Restore saved main window zoom, title & overlay window position/size/state
             let init_lang = {
                 let state = handle.state::<AppState>();
-                let current_settings = state.settings.lock().unwrap().clone();
+                let current_settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 apply_main_window_zoom(&handle, &current_settings);
                 commands::apply_main_window_title(&handle, &current_settings);
                 restore_overlay_geometry(&handle, &current_settings);
@@ -171,7 +171,7 @@ pub fn run() {
             };
 
             // 2. Register global shortcut Ctrl+Shift+L for toggling overlay click-through lock
-            if handle.state::<AppState>().settings.lock().unwrap().global_shortcut_enabled {
+            if handle.state::<AppState>().settings.lock().unwrap_or_else(|e| e.into_inner()).global_shortcut_enabled {
                 let _ = app.global_shortcut().register(lock_shortcut);
             }
 
@@ -233,7 +233,7 @@ pub fn run() {
                     "toggle_overlay" => {
                         let state = app.state::<AppState>();
                         let updated = {
-                            let mut guard = state.settings.lock().unwrap();
+                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
                             capture_overlay_geometry(app, &mut guard);
                             guard.overlay.visible = !guard.overlay.visible;
                             guard.clone()
@@ -248,7 +248,7 @@ pub fn run() {
                     "toggle_lock" => {
                         let state = app.state::<AppState>();
                         let updated = {
-                            let mut guard = state.settings.lock().unwrap();
+                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
                             capture_overlay_geometry(app, &mut guard);
                             guard.overlay.locked = !guard.overlay.locked;
                             guard.clone()
@@ -259,13 +259,13 @@ pub fn run() {
                     }
                     "open_dir" => {
                         let state = app.state::<AppState>();
-                        let dir = state.settings.lock().unwrap().lyrics_dir.clone();
+                        let dir = state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone();
                         let _ = commands::open_path_in_explorer(dir);
                     }
                     "quit" => {
                         let state = app.state::<AppState>();
                         let snapshot = {
-                            let mut guard = state.settings.lock().unwrap();
+                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
                             capture_overlay_geometry(app, &mut guard);
                             guard.clone()
                         };
@@ -328,12 +328,12 @@ pub fn run() {
                     let global_off = state
                         .settings
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .global_offset_for_key(&active_player_key);
                     let song_off = state
                         .current_song
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .as_ref()
                         .map(|s| s.meta.offset_ms)
                         .unwrap_or(0);
@@ -427,7 +427,7 @@ pub fn run() {
                     if snap.connected && !snap.title.trim().is_empty() {
                         let track_key = format!("{}|{}", snap.title.trim(), snap.artist.trim());
                         let already_loaded = {
-                            let last = state.last_loaded_track_key.lock().unwrap();
+                            let last = state.last_loaded_track_key.lock().unwrap_or_else(|e| e.into_inner());
                             *last == track_key
                         };
 
@@ -456,7 +456,7 @@ pub fn run() {
                                             prev_track_duration_ms = raw_d;
                                             raw_d
                                         };
-                                        *state.last_loaded_track_key.lock().unwrap() = track_key;
+                                        *state.last_loaded_track_key.lock().unwrap_or_else(|e| e.into_inner()) = track_key;
                                         let gen = state
                                             .track_generation
                                             .fetch_add(1, Ordering::SeqCst)
@@ -493,7 +493,7 @@ pub fn run() {
             let watch_handle = handle.clone();
             let watch_dir = {
                 let state = handle.state::<AppState>();
-                let dir = state.settings.lock().unwrap().lyrics_dir.clone();
+                let dir = state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone();
                 PathBuf::from(dir)
             };
             std::thread::Builder::new()
@@ -544,7 +544,7 @@ pub fn run() {
                         let current_folder = state
                             .current_song
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .as_ref()
                             .map(|s| PathBuf::from(&s.folder_path));
 
@@ -567,7 +567,7 @@ pub fn run() {
                                 continue;
                             }
                         }
-                        let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+                        let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
                         let lib = storage::list_local_songs(&lyrics_dir);
                         let _ = watch_handle.emit_to("main", "library-updated", &lib);
                     }

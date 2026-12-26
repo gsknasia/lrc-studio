@@ -84,7 +84,7 @@ pub(crate) fn load_target_song(
     state: &AppState,
     folder_path: Option<&str>,
 ) -> Result<(LoadedSong, PathBuf), String> {
-    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
     if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
         let p = verify_folder_within_library(&lyrics_dir, Path::new(fp))?;
         let song = load_song_from_folder(&p)?;
@@ -93,7 +93,7 @@ pub(crate) fn load_target_song(
     let song = state
         .current_song
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
         .ok_or_else(|| "当前未加载任何歌曲".to_string())?;
     let p = PathBuf::from(&song.folder_path);
@@ -106,14 +106,14 @@ pub(crate) fn reload_after_edit(
     folder: &Path,
 ) -> Result<LoadedSong, String> {
     mark_internal_write(state);
-    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
     write_library_index(&lyrics_dir);
     mark_internal_write(state);
     let reloaded = load_song_from_folder(folder)?;
     let is_playing_song = state
         .current_song
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|s| paths_same_dir(Path::new(&s.folder_path), folder))
         .unwrap_or(false);
@@ -165,9 +165,9 @@ pub struct PlayerTickPayload {
 }
 
 pub fn broadcast_library_and_song(app: &AppHandle, state: &AppState, song: Option<LoadedSong>) {
-    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
     let lib = list_local_songs(&lyrics_dir);
-    *state.current_song.lock().unwrap() = song.clone();
+    *state.current_song.lock().unwrap_or_else(|e| e.into_inner()) = song.clone();
     let _ = app.emit("song-loaded", &song);
     let _ = app.emit_to("main", "library-updated", &lib);
 }
@@ -175,6 +175,6 @@ pub fn broadcast_library_and_song(app: &AppHandle, state: &AppState, song: Optio
 /// Emit only `song-loaded` when switching to an already-existing local song
 /// (avoids re-scanning 300+ lyric folders on disk on every track change!).
 pub fn broadcast_song_only(app: &AppHandle, state: &AppState, song: Option<LoadedSong>) {
-    *state.current_song.lock().unwrap() = song.clone();
+    *state.current_song.lock().unwrap_or_else(|e| e.into_inner()) = song.clone();
     let _ = app.emit("song-loaded", &song);
 }

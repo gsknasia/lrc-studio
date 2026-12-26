@@ -12,9 +12,9 @@ use crate::storage::{list_local_songs, save_settings};
 
 #[tauri::command]
 pub fn get_overlay_initial_state(state: State<'_, AppState>) -> OverlayInitialStatePayload {
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let snap = state.player.snapshot_light();
-    let current_song = state.current_song.lock().unwrap().clone();
+    let current_song = state.current_song.lock().unwrap_or_else(|e| e.into_inner()).clone();
     OverlayInitialStatePayload {
         settings,
         connected: snap.connected,
@@ -30,10 +30,10 @@ pub fn get_overlay_initial_state(state: State<'_, AppState>) -> OverlayInitialSt
 
 #[tauri::command]
 pub fn get_initial_state(state: State<'_, AppState>) -> InitialStatePayload {
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let player = state.player.snapshot();
-    let current_song = state.current_song.lock().unwrap().clone();
-    let fetch_status = state.fetch_status.lock().unwrap().clone();
+    let current_song = state.current_song.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let fetch_status = state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let local_songs = list_local_songs(Path::new(&settings.lyrics_dir));
     InitialStatePayload {
         settings,
@@ -80,7 +80,7 @@ pub fn update_settings(
     apply_main_window_title(&app, &new_settings);
     apply_global_shortcut(&app, new_settings.global_shortcut_enabled);
     apply_overlay_window_state(&app, &new_settings);
-    *state.settings.lock().unwrap() = new_settings.clone();
+    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = new_settings.clone();
     let _ = app.emit("settings-updated", &new_settings);
     Ok(())
 }
@@ -88,7 +88,7 @@ pub fn update_settings(
 #[tauri::command]
 pub fn toggle_overlay_lock(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
     let updated = {
-        let mut guard = state.settings.lock().unwrap();
+        let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         capture_overlay_geometry(&app, &mut guard);
         guard.overlay.locked = !guard.overlay.locked;
         guard.clone()
@@ -102,7 +102,7 @@ pub fn toggle_overlay_lock(app: AppHandle, state: State<'_, AppState>) -> Result
 #[tauri::command]
 pub fn toggle_overlay_visible(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
     let updated = {
-        let mut guard = state.settings.lock().unwrap();
+        let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         capture_overlay_geometry(&app, &mut guard);
         guard.overlay.visible = !guard.overlay.visible;
         guard.clone()
