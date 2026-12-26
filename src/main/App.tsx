@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
   Eye,
   EyeOff,
   FolderOpen,
@@ -158,6 +160,21 @@ export default function App() {
   };
 
   const [tab, setTab] = useState<TabId>("lyrics");
+  const [topbarToolsOpen, setTopbarToolsOpen] = useState(false);
+  const topbarToolsRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!topbarToolsOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (
+        topbarToolsRef.current &&
+        !topbarToolsRef.current.contains(e.target as Node)
+      ) {
+        setTopbarToolsOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDocDown);
+    return () => window.removeEventListener("mousedown", onDocDown);
+  }, [topbarToolsOpen]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [player, setPlayer] = useState<PlayerSnapshot | null>(null);
   const [playingSong, setPlayingSong] = useState<LoadedSong | null>(null);
@@ -1001,85 +1018,111 @@ export default function App() {
           </div>
 
           <div className="topbar-actions">
+            {/* Collapsible floating toolbar anchor (opens as a sleek glass overlay to the left of [<]) */}
+            <div ref={topbarToolsRef} className="topbar-tools-anchor">
+              <div
+                className={`topbar-floating-drawer ${topbarToolsOpen ? "open" : ""}`}
+              >
+                {song && (
+                  <button
+                    type="button"
+                    className="topbar-icon-btn"
+                    title={t.openSongFolderTitle}
+                    onClick={() =>
+                      invoke("open_path_in_explorer", { path: song.folder_path })
+                    }
+                  >
+                    <FolderOpen size={14} />
+                  </button>
+                )}
+                {settings && (
+                  <>
+                    <div className="pill-group" title={t.uiZoomTooltip}>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          setUiScalePct(
+                            Math.round((settings.ui_scale || 1) * 100) - 10,
+                          )
+                        }
+                      >
+                        A-
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ minWidth: 40, justifyContent: "center" }}
+                        title={t.uiZoomResetTooltip}
+                        onClick={() => setUiScalePct(100)}
+                      >
+                        {Math.round((settings.ui_scale || 1) * 100)}%
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          setUiScalePct(
+                            Math.round((settings.ui_scale || 1) * 100) + 10,
+                          )
+                        }
+                      >
+                        A+
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      className={`topbar-icon-btn ${settings.overlay.visible ? "active" : ""}`}
+                      title={`${t.overlayBtn} — ${t.overlayToggleTitle}`}
+                      onClick={() => invoke("toggle_overlay_visible")}
+                    >
+                      {settings.overlay.visible ? (
+                        <Eye size={14} />
+                      ) : (
+                        <EyeOff size={14} />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className={`topbar-icon-btn ${settings.overlay.locked ? "active" : ""}`}
+                      title={`${settings.overlay.locked ? t.lockedBtn : t.lockBtn} — ${t.overlayLockTitle}`}
+                      onClick={() => invoke("toggle_overlay_lock")}
+                    >
+                      {settings.overlay.locked ? (
+                        <Lock size={14} />
+                      ) : (
+                        <Unlock size={14} />
+                      )}
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className={`topbar-icon-btn ${topbarToolsOpen ? "active" : ""}`}
+                title={topbarToolsOpen ? t.hidePreviewBtn : t.navSettings}
+                onClick={() => setTopbarToolsOpen((v) => !v)}
+              >
+                {topbarToolsOpen ? (
+                  <ChevronRight size={15} />
+                ) : (
+                  <ChevronLeft size={15} />
+                )}
+              </button>
+            </div>
+
+            {/* Always-visible compact icon button for Viewing Mode */}
             {settings && (
               <button
-                className="btn sm primary"
+                type="button"
+                className="topbar-icon-btn accent"
+                title={t.switchToViewingBtn}
                 onClick={handleEnterViewingMode}
               >
-                <Maximize2 size={12} /> {t.switchToViewingBtn}
+                <Maximize2 size={14} />
               </button>
-            )}
-            {song && (
-              <button
-                className="btn sm"
-                title={t.openSongFolderTitle}
-                onClick={() =>
-                  invoke("open_path_in_explorer", { path: song.folder_path })
-                }
-              >
-                <FolderOpen size={13} /> {t.lyricsFolderBtn}
-              </button>
-            )}
-            {settings && (
-              <>
-                <div className="pill-group" title={t.uiZoomTooltip}>
-                  <button
-                    className="btn"
-                    onClick={() =>
-                      setUiScalePct(
-                        Math.round((settings.ui_scale || 1) * 100) - 10,
-                      )
-                    }
-                  >
-                    A-
-                  </button>
-                  <button
-                    className="btn"
-                    style={{ minWidth: 42, justifyContent: "center" }}
-                    title={t.uiZoomResetTooltip}
-                    onClick={() => setUiScalePct(100)}
-                  >
-                    {Math.round((settings.ui_scale || 1) * 100)}%
-                  </button>
-                  <button
-                    className="btn"
-                    onClick={() =>
-                      setUiScalePct(
-                        Math.round((settings.ui_scale || 1) * 100) + 10,
-                      )
-                    }
-                  >
-                    A+
-                  </button>
-                </div>
-
-                <div className="pill-group">
-                  <button
-                    className={`btn ${settings.overlay.visible ? "primary" : ""}`}
-                    title={t.overlayToggleTitle}
-                    onClick={() => invoke("toggle_overlay_visible")}
-                  >
-                    {settings.overlay.visible ? (
-                      <Eye size={13} />
-                    ) : (
-                      <EyeOff size={13} />
-                    )}
-                    {t.overlayBtn}
-                  </button>
-                  <button
-                    className={`btn ${settings.overlay.locked ? "primary" : ""}`}
-                    title={t.overlayLockTitle}
-                    onClick={() => invoke("toggle_overlay_lock")}
-                  >
-                    {settings.overlay.locked ? (
-                      <Lock size={13} />
-                    ) : (
-                      <Unlock size={13} />
-                    )}
-                    {settings.overlay.locked ? t.lockedBtn : t.lockBtn}
-                  </button>
-                </div>
-              </>
             )}
 
             <div className="win-controls">
