@@ -179,7 +179,7 @@ pub fn run() {
                         "锁定 / 解锁桌面歌词 (Ctrl+Shift+L)",
                         "打开本地歌词目录",
                         "退出 LrcStudio",
-                        "LrcStudio — 桌面逐字歌词与注音工具",
+                        "LrcStudio",
                     ),
                     "zh-Hant" => (
                         "顯示主視窗",
@@ -187,7 +187,7 @@ pub fn run() {
                         "鎖定 / 解鎖桌面歌詞 (Ctrl+Shift+L)",
                         "開啟本機歌詞目錄",
                         "結束 LrcStudio",
-                        "LrcStudio — 桌面逐字歌詞與注音工具",
+                        "LrcStudio",
                     ),
                     "ja" => (
                         "メイン画面を表示",
@@ -195,7 +195,7 @@ pub fn run() {
                         "クリックスルー切替 (Ctrl+Shift+L)",
                         "歌詞フォルダを開く",
                         "LrcStudio を終了",
-                        "LrcStudio — デスクトップ歌詞スタジオ",
+                        "LrcStudio",
                     ),
                     _ => (
                         "Show Main Window",
@@ -203,7 +203,7 @@ pub fn run() {
                         "Toggle Click-Through Lock (Ctrl+Shift+L)",
                         "Open Lyrics Folder",
                         "Quit LrcStudio",
-                        "LrcStudio — Desktop Lyrics & Furigana Studio",
+                        "LrcStudio",
                     ),
                 };
             let show_main = MenuItem::with_id(app, "show_main", lbl_show, true, None::<&str>)?;

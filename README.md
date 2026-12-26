@@ -1,7 +1,7 @@
 # LrcStudio
 
 <p align="center">
-  <strong>Lightweight Windows Desktop Verbatim Lyrics, Japanese Furigana & Local AI Lyrics Studio</strong>
+  <strong>Windows Desktop Verbatim Lyrics Overlay, Apple Music-Style High-Refresh Viewing Mode & Local AI-Editable Lyrics Studio</strong>
 </p>
 
 <p align="center">
@@ -27,27 +27,30 @@
 
 ## Overview
 
-**LrcStudio** is an open-source Windows desktop lyrics and local lyric management studio built with **Rust + Tauri v2 + React**. It connects natively to **Windows SMTC (System Media Transport Controls)** to track playback from **NetEase Cloud Music, QQ Music, Apple Music**, and other Windows players, fetches synced/verbatim lyrics with translations into clean AI-friendly local text files, and ships with an offline **Japanese Kanji Furigana & Hepburn Romaji** engine.
+**LrcStudio** is a lightweight, open-source Windows desktop lyrics application built with **Rust + Tauri v2 + React**. It connects natively to **Windows SMTC** to track **NetEase Cloud Music, QQ Music, Apple Music**, and other Windows players, delivering:
+1. A crisp, click-through **Desktop Verbatim Lyrics Overlay** with offline Japanese Kanji Furigana, Korean Romanization, and Chinese translations;
+2. A silky, frameless **Apple Music-Style High-Refresh Viewing Mode** (up to **240fps / Native**) with spring-physics scrolling and dynamic ambient album-art blur;
+3. A clean, **AI-Friendly Local Editable Studio** with 5-digit numbered plain-text folders, live hot-reload, and one-click ruby/translation workflows.
 
 ---
 
 ## Key Features
 
-### 1. Multi-Player SMTC Capture, Smoothing & Per-Player Offsets
-- **Broad Windows Player Support**: Reads track title, artist, album, cover art, playback status, and timeline via native WinRT SMTC (`windows` crate). Auto-detect mode prioritizes dedicated music players (**NetEase Cloud Music, QQ Music, Apple Music**, Spotify, Foobar2000, etc.) so browser video tabs won't hijack your lyrics, or you can lock to a specific player in Settings.
-- **Apple Music Cross-Region Title Resolution**: When Apple Music outside a track's original region displays translated English or romanized titles (e.g., `Show` → `唱`, `Spinning Globe` → `地球儀`, `Gurenge` → `紅蓮華`), LrcStudio automatically resolves the canonical original title & artist via duration-verified cross-region lookup before matching lyrics.
-- **120fps-Ready Clock Smoothing & `0:00` Track-Switch Gate**: Smoothly blends SMTC micro-jitter and gates stale previous-track tail timestamps at `0:00` so switching tracks never flashes the last lyric line; supports **independent global timing offsets per player** (`Apple Music` / `QQ Music` / `NetEase`) plus per-song offsets with 400ms debounced rapid-click protection.
+### 1. Frameless Click-Through Desktop Verbatim Lyrics (Primary Highlight)
+- **Transparent Always-on-Top Overlay**: Frameless, hidden from the Windows taskbar, with global click-through lock (`Ctrl + Shift + L`) so lyrics float cleanly over games, videos, or work without stealing focus.
+- **Verbatim Karaoke Sweep & Multi-Layer Display**: Smooth word-by-word karaoke sweep synchronized across main lyrics and Japanese `<rt>` furigana, plus optional bottom **Romaji / Korean Romanization**, **Translation**, and **Dual-Line Preview**.
+- **Smart Docking & Full Typography Control**: Dock cleanly above the Windows taskbar (`bottom-center`), pin to `top-center`, or freely drag with remembered geometry; independently choose Windows system fonts, sizes, stroke, and colors for every single layer.
+- **Zero-Glitch Multi-Player Playback Sync**: Smoothly blends SMTC micro-jitter, gates stale previous-track tail timestamps at `0:00` so switching tracks never flashes the last lyric line, and stores **independent global timing offsets per player** (`Apple Music` / `QQ Music` / `NetEase`) plus per-song offsets with 400ms debounced rapid-click protection.
 
-### 2. Verbatim-First, Translation-Aware Multi-Source Fetching & Local Encrypted QRC
-- **Local Library Always Wins**: Previously saved local lyrics are loaded first—your manual or AI edits are never silently overwritten. Click any song in the sidebar to inspect/edit without interrupting overlay playback, use `▶` to switch overlay playback, or click the locate button to jump to the active track.
-- **Configurable Source Priority & Inline Preview**:
-  - Defaults to **NetEase Cloud Music** (`YRC` verbatim / `LRC` + community translations), switchable to **QQ Music** (pure-Rust `QRC` verbatim decryptor with orphan `(ms,dur)` tag sanitization) in Settings;
-  - Prefers versions with translations and supports timestamp-aligned cross-source translation enrichment;
-  - Manual search includes **LRCLIB** fallback, **expandable inline lyric previews** with quality badges, and direct import for `.lrc`, Enhanced LRC, plaintext `.qrc`, and **local encrypted QQ Music `.qrc` (`_qm.qrc`) files** (`QMC1 + 11B + 3DES + Zlib` auto-decryption).
-- **Anti-Mismatch Scoring & Quality Filtering**: Ranks candidates by artist priority → duration proximity → album verification, ignores compilation placeholders (`Various Artists`, `群星`, etc.), and filters out NetEase JSON credit blobs, `00:00` unsynced plain text, and credits-only files.
+### 2. Apple Music-Style High-Refresh Viewing Mode
+- **Silky Spring-Physics & Verbatim Sweep**: One-click switch from the top-right icon into a frameless horizontal stage powered by `dt`-independent critically damped spring physics, staggered wave scrolling, synchronized Kanji + `<rt>` karaoke sweep, and soft bokeh depth-of-field blur (clears instantaneously on hover or click-to-peek).
+- **Natural Intro Experience**: During song intros before line 1 starts, the focal center stays cleanly open while upcoming lyrics wait gently dimmed below, gliding smoothly up into focus the instant vocals begin.
+- **Frameless Borderless UI & Floating Controls**: Native OS titlebar is hidden (drag anywhere along the top edge, double-click to maximize, press `Esc` to exit). Both Viewing Mode and Edit Mode tuck secondary tools into a collapsible `<` floating glass drawer.
+- **Independent Scaling, FPS Cap & Low Resource Footprint**: Locks Viewing Mode to native `1.0` scale with independent **Main Lyric scale (`70%–160%` / `Ctrl + Wheel`)** and **Viewing Translation size**; supports **`30 / 60 / 90 / 120 / 240 / Native`** FPS cap, pre-baked `128×128` offscreen canvas blur, viewport GPU layer culling, and idle/minimized pausing for low GPU & memory usage.
 
-### 3. AI-Friendly Local Multi-File Storage & Hot Reload
-Every track is stored as plain text under sequential 5-digit numeric folders (`data/lyrics/00001/`, `00002/`, … ordered oldest → newest, auto-expanding past `99999`) with a master `data/lyrics/index.json` catalog so you or an AI can easily reference songs by ID, plus real-time **`notify` file watching** (save in any external editor or let an AI edit the file and see changes immediately):
+### 3. AI-Friendly Editable Local Library & Offline Furigana / Romaji Engine
+- **Local Library Always Wins & Edit-While-Playing**: Previously saved local lyrics load first and are never silently overwritten. Click any song in the sidebar to edit without interrupting Desktop Overlay playback, use `▶` to switch playback, or click locate to jump to the active track.
+- **5-Digit Sequential Plain-Text Storage & Hot Reload**: Every song lives under `data/lyrics/00001/`, `00002/`, … (oldest → newest) indexed by `data/lyrics/index.json` with real-time **`notify` file watching** so manual or AI edits apply instantly:
 
 ```text
 data/lyrics/
@@ -61,16 +64,15 @@ data/lyrics/
     └── meta.json                # Track metadata, source info, and per-song offset
 ```
 
-### 4. Offline Japanese Furigana & Korean Romanization Engine
-- **Japanese Furigana & Hepburn Romaji**: Uses embedded offline `lindera` (IPADIC) + `jmdict-furigana` per-Kanji alignment + okurigana stripping; preserves source-provided readings by default and strictly avoids falsely annotating Chinese tracks.
-- **Korean Revised Romanization**: Pure-Rust Hangul syllable decomposition with standard phonological rules (liaison, nasalization, liquidization, palatalization, aspiration) generates clean bottom-line romaji (`roma.lrc`) without cluttered top ruby.
-- **Strict Unicode Alignment Check**: Loading `ruby.lrc` strips ruby tags back to plain text and compares character-by-character against `lyric.lrc`. Any mismatch is blocked with a clear warning and one-click per-line repair rather than shifting furigana onto the wrong characters.
-- **Click-to-Edit & Global Dictionary**: Click any Kanji word in the main studio to adjust its reading and optionally save it to `custom_readings.toml` (great for J-Pop / ACG artistic readings like `{宇宙|そら}` or `{運命|さだめ}`).
+- **Offline Japanese Furigana & Korean Romanization**: Lazy-loaded `lindera` (IPADIC) + `jmdict-furigana` per-Kanji alignment (strict Unicode check, click-to-edit + `custom_readings.toml`, never mis-annotates Chinese tracks), plus pure-Rust Korean Revised Romanization with phonological rules.
 
-### 5. 120fps Apple Music-Style Viewing Mode, Desktop Overlay & Multilingual UI
-- **120fps Landscape Viewing Mode**: One-click switch from the topbar into a full-stage ambient blurred album-art view powered by `dt`-independent critically damped spring physics, staggered wave scrolling, distance blur (clears on hover), synchronized `<rt>` karaoke sweep, a collapsible `<` / `×` top-right toolbar, proportional container typography, and independent main-lyric (`Ctrl + Wheel`) and translation font sizing (decoupled from Edit Mode zoom and Desktop Overlay).
-- **Frameless Click-Through Overlay**: Transparent, always-on-top, hidden from taskbar, with karaoke word sweep, bottom-center docking above the taskbar, top-center docking, or free dragging with remembered geometry.
-- **Per-Layer Typography & 4-Language UI**: Independent Windows system fonts and sizes for every overlay layer, `85%–180%` Edit Mode zoom, **Minimize to System Tray / Exit on Close**, and auto-detected **English / 简体中文 / 繁體中文 / 日本語**.
+### 4. Multi-Player SMTC Capture, Multi-Source Fetching & Local Encrypted QRC
+- **Broad Windows Player Support & Apple Music Cross-Region Resolution**: Auto-detect prioritizes dedicated music players (**NetEase Cloud Music, QQ Music, Apple Music**, Spotify, Foobar2000, etc.) and automatically resolves translated/romanized Apple Music titles (e.g., `Show` → `唱`, `Spinning Globe` → `地球儀`) back to canonical originals before matching.
+- **Configurable Source Priority, Preview & Encrypted `.qrc` Import**:
+  - Defaults to **NetEase Cloud Music** (`YRC` verbatim / `LRC` + translations), switchable to **QQ Music** (pure-Rust `QRC` decryptor with orphan `(ms,dur)` tag sanitization);
+  - Manual search adds **LRCLIB** fallback, **expandable inline lyric previews** with quality badges, and direct import for `.lrc`, Enhanced LRC, plaintext `.qrc`, and **local encrypted QQ Music `.qrc` (`_qm.qrc`) files** (`QMC1 + 11B + 3DES + Zlib`);
+  - Filters out `Various Artists` / `群星`, NetEase JSON credit blobs, `00:00` unsynced text, and credits-only lyrics.
+- **4-Language UI**: Auto-detects Windows language across **English / 简体中文 / 繁體中文 / 日本語**, with `85%–180%` Edit Mode zoom and Minimize-to-Tray / Exit options.
 
 ---
 
@@ -90,8 +92,10 @@ data/lyrics/
 | Shortcut | Scope | Action |
 | :--- | :--- | :--- |
 | `Ctrl + Shift + L` | Global | Toggle desktop overlay click-through lock |
-| `Ctrl + Wheel` / `Ctrl + ±` | Main Window | Zoom main UI (`85%–180%`) |
-| `Ctrl + 0` | Main Window | Reset main UI zoom to `100%` |
+| `Esc` | Viewing Mode | Return to Edit Mode |
+| `Ctrl + Wheel` | Viewing Mode | Scale Viewing Mode main lyrics (`70%–160%`) |
+| `Ctrl + Wheel` / `Ctrl + ±` | Edit Mode | Zoom Edit Mode UI (`85%–180%`) |
+| `Ctrl + 0` | Edit Mode | Reset Edit Mode UI zoom to `100%` |
 | System Tray Menu | Global | Show main window, toggle overlay, toggle lock, open lyrics folder, quit |
 
 ---
@@ -132,7 +136,7 @@ Output binary: `src-tauri\target\release\lrc-studio.exe`
 
 - **Desktop Shell**: [Tauri v2](https://v2.tauri.app/)
 - **Backend**: Rust · `tokio` · `reqwest` · `windows` (WinRT SMTC) · `notify` · `flate2`
-- **Japanese NLP**: `lindera` (embedded IPADIC) · `jmdict-furigana`
+- **Japanese NLP**: `lindera` (embedded IPADIC, lazy-loaded) · `jmdict-furigana`
 - **Frontend**: React 19 · TypeScript · Vite · `lucide-react`
 
 ---

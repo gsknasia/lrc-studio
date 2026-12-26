@@ -171,13 +171,8 @@ pub fn resolve_effective_locale(lang: &str) -> &'static str {
     }
 }
 
-pub fn localized_main_title(lang: &str) -> &'static str {
-    match resolve_effective_locale(lang) {
-        "zh-Hans" => "LrcStudio — 桌面逐字歌词与日语注音工具",
-        "zh-Hant" => "LrcStudio — 桌面逐字歌詞與日語注音工具",
-        "ja" => "LrcStudio — デスクトップ逐字歌詞＆振り仮名スタジオ",
-        _ => "LrcStudio — Desktop Verbatim Lyrics & Furigana Studio",
-    }
+pub fn localized_main_title(_lang: &str) -> &'static str {
+    "LrcStudio"
 }
 
 pub fn apply_main_window_title(app: &AppHandle, settings: &AppSettings) {
