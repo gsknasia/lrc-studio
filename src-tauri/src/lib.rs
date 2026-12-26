@@ -43,6 +43,7 @@ pub fn run() {
         fetch_status: Mutex::new("idle".to_string()),
         track_generation: AtomicU64::new(0),
         last_internal_write_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
+        main_zoom_override: Mutex::new(None),
     };
 
     let lock_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);

@@ -27,7 +27,6 @@ import type {
   InitialStatePayload,
   LoadedSong,
   LyricPreviewPayload,
-  OverlaySettings,
   PlayerSnapshot,
   PlayerTickPayload,
   SearchCandidate,
@@ -581,12 +580,6 @@ export default function App() {
     setSettings(next);
     try {
       await invoke("update_settings", { newSettings: next });
-      // Keep Viewing Mode locked to 1.0 native zoom even when toggling settings inside Viewing Mode
-      if (viewModeRef.current === "viewing") {
-        await invoke("set_main_window_zoom_override", { zoom: 1.0 }).catch(
-          () => {},
-        );
-      }
     } catch (e) {
       showToast(fmt(t.toastSaveSettingsFailed, { err: String(e) }));
     }
@@ -1025,12 +1018,6 @@ export default function App() {
           t={t}
           exiting={modeTransition === "exiting-viewing"}
           onExitViewing={handleExitViewingMode}
-          onPatchOverlay={(patch: Partial<OverlaySettings>) =>
-            saveSettings({
-              ...settings,
-              overlay: { ...settings.overlay, ...patch },
-            })
-          }
           onToggleOverlayVisible={() => invoke("toggle_overlay_visible")}
         />
         {toast && <div className="toast">{toast}</div>}

@@ -26,7 +26,6 @@ import {
 import type {
   AppSettings,
   LoadedSong,
-  OverlaySettings,
   PlayerSnapshot,
 } from "../shared/types";
 
@@ -49,7 +48,6 @@ interface ViewingModeProps {
   t: Messages;
   exiting?: boolean;
   onExitViewing: () => void;
-  onPatchOverlay: (patch: Partial<OverlaySettings>) => void;
   onToggleOverlayVisible: () => void;
 }
 
@@ -151,7 +149,6 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   t,
   exiting = false,
   onExitViewing,
-  onPatchOverlay,
   onToggleOverlayVisible,
 }) => {
   const overlay = settings.overlay;
@@ -264,7 +261,38 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const dRemTimeRef = useRef<HTMLSpanElement | null>(null);
 
   const [controlsOpen, setControlsOpen] = useState(false);
-  const [blurEnabled, setBlurEnabled] = useState(true);
+
+  // Viewing Mode's own visibility toggles — completely decoupled from Desktop Overlay settings
+  const readBoolPref = (key: string, fallback: boolean): boolean => {
+    try {
+      const saved = window.localStorage.getItem(key);
+      if (saved === "1" || saved === "true") return true;
+      if (saved === "0" || saved === "false") return false;
+    } catch {
+      // ignore storage access errors
+    }
+    return fallback;
+  };
+  const writeBoolPref = (key: string, val: boolean) => {
+    try {
+      window.localStorage.setItem(key, val ? "1" : "0");
+    } catch {
+      // ignore storage access errors
+    }
+  };
+
+  const [viewingShowRuby, setViewingShowRuby] = useState<boolean>(() =>
+    readBoolPref("lrcstudio_vm_show_ruby", overlay.show_ruby),
+  );
+  const [viewingShowRomaji, setViewingShowRomaji] = useState<boolean>(() =>
+    readBoolPref("lrcstudio_vm_show_romaji", overlay.show_romaji),
+  );
+  const [viewingShowTranslation, setViewingShowTranslation] = useState<boolean>(() =>
+    readBoolPref("lrcstudio_vm_show_translation", overlay.show_translation),
+  );
+  const [blurEnabled, setBlurEnabled] = useState<boolean>(() =>
+    readBoolPref("lrcstudio_vm_blur", true),
+  );
   const [mainScale, setMainScale] = useState<number>(() => {
     try {
       const saved = Number(window.localStorage.getItem("lrcstudio_vm_main_scale"));
@@ -347,7 +375,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   // Precompute atomic per-character & <ruby> sweep units per lyric line
   const renderedLines = useMemo(() => {
     return lines.map((line) => {
-      const segs = buildRenderSegments(line, overlay.show_ruby);
+      const segs = buildRenderSegments(line, viewingShowRuby);
       const units: SweepUnit[] = [];
       for (const seg of segs) {
         if (seg.kind === "plain") {
@@ -367,7 +395,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       }
       return { line, units };
     });
-  }, [lines, overlay.show_ruby]);
+  }, [lines, viewingShowRuby]);
 
   // Reset springs cleanly whenever song or line count changes (first frame snaps to exact active position!)
   useEffect(() => {
@@ -438,9 +466,9 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     mainScale,
     viewingTransSize,
     romaSize,
-    overlay.show_romaji,
-    overlay.show_translation,
-    overlay.show_ruby,
+    viewingShowRomaji,
+    viewingShowTranslation,
+    viewingShowRuby,
   ]);
 
   // Frame-rate-capped spring & karaoke sweep loop (dt-independent, zero forced layout, viewport-culled)
@@ -746,22 +774,40 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     <>
       <button
         type="button"
-        className={`vm-glass-btn ${overlay.show_ruby ? "active" : ""}`}
-        onClick={() => onPatchOverlay({ show_ruby: !overlay.show_ruby })}
+        className={`vm-glass-btn ${viewingShowRuby ? "active" : ""}`}
+        onClick={() =>
+          setViewingShowRuby((v) => {
+            const next = !v;
+            writeBoolPref("lrcstudio_vm_show_ruby", next);
+            return next;
+          })
+        }
       >
         {t.overlayRuby}
       </button>
       <button
         type="button"
-        className={`vm-glass-btn ${overlay.show_romaji ? "active" : ""}`}
-        onClick={() => onPatchOverlay({ show_romaji: !overlay.show_romaji })}
+        className={`vm-glass-btn ${viewingShowRomaji ? "active" : ""}`}
+        onClick={() =>
+          setViewingShowRomaji((v) => {
+            const next = !v;
+            writeBoolPref("lrcstudio_vm_show_romaji", next);
+            return next;
+          })
+        }
       >
         {t.overlayRomaji}
       </button>
       <button
         type="button"
-        className={`vm-glass-btn ${overlay.show_translation ? "active" : ""}`}
-        onClick={() => onPatchOverlay({ show_translation: !overlay.show_translation })}
+        className={`vm-glass-btn ${viewingShowTranslation ? "active" : ""}`}
+        onClick={() =>
+          setViewingShowTranslation((v) => {
+            const next = !v;
+            writeBoolPref("lrcstudio_vm_show_translation", next);
+            return next;
+          })
+        }
       >
         {t.overlayTrans}
       </button>
@@ -814,7 +860,13 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       <button
         type="button"
         className={`vm-glass-btn ${blurEnabled ? "active" : ""}`}
-        onClick={() => setBlurEnabled((v) => !v)}
+        onClick={() =>
+          setBlurEnabled((v) => {
+            const next = !v;
+            writeBoolPref("lrcstudio_vm_blur", next);
+            return next;
+          })
+        }
       >
         {t.viewingBlurBtn}
       </button>
@@ -1023,7 +1075,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
                   })}
                 </div>
 
-                {overlay.show_romaji && line.romaji && (
+                {viewingShowRomaji && line.romaji && (
                   <div
                     className="vm-roma"
                     style={
@@ -1037,7 +1089,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
                   </div>
                 )}
 
-                {overlay.show_translation && line.translation && (
+                {viewingShowTranslation && line.translation && (
                   <div
                     className="vm-trans"
                     style={

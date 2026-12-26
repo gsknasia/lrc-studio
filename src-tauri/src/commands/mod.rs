@@ -48,6 +48,7 @@ pub struct AppState {
     pub fetch_status: Mutex<String>,
     pub track_generation: AtomicU64,
     pub last_internal_write_at: Mutex<Instant>,
+    pub main_zoom_override: Mutex<Option<f64>>,
 }
 
 pub fn mark_internal_write(state: &AppState) {
