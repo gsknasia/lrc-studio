@@ -1,7 +1,10 @@
-use tauri::{AppHandle, Manager, State};
+use std::path::PathBuf;
+
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::commands::AppState;
 use crate::model::AppSettings;
+use crate::storage::list_local_songs;
 
 pub fn capture_overlay_geometry(app: &AppHandle, settings: &mut AppSettings) {
     if let Some(overlay) = app.get_webview_window("overlay") {
@@ -196,11 +199,80 @@ pub fn apply_main_window_title(app: &AppHandle, settings: &AppSettings) {
     }
 }
 
+/// Hint Windows to trim committed pages from the Rust process working set
+/// (e.g. right after dropping the ~70–90MB Lindera IPADIC dictionary or hiding to tray).
+pub fn trim_process_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetProcessWorkingSetSize(
+                h_process: isize,
+                min_size: usize,
+                max_size: usize,
+            ) -> i32;
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// Suspend the hidden Main Window's WebView2 renderer process to release RAM while
+/// minimized to system tray (Desktop Overlay continues running undisturbed).
+pub fn suspend_main_webview(app: &AppHandle) {
+    #[cfg(windows)]
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.with_webview(|wv| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+            use webview2_com::TrySuspendCompletedHandler;
+            use windows_core::Interface;
+            let controller = wv.controller();
+            let _ = controller.SetIsVisible(false);
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let _ = core3.TrySuspend(&handler);
+                }
+            }
+        });
+    }
+    trim_process_working_set();
+}
+
+/// Resume the Main Window's WebView2 renderer before showing it again.
+pub fn resume_main_webview(app: &AppHandle) {
+    #[cfg(windows)]
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.with_webview(|wv| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+            use windows_core::Interface;
+            let controller = wv.controller();
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    let _ = core3.Resume();
+                }
+            }
+            let _ = controller.SetIsVisible(true);
+        });
+    }
+}
+
 #[tauri::command]
 pub fn show_main_window(app: AppHandle) {
+    resume_main_webview(&app);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+    }
+    // Resync latest track metadata, loaded song & library in case changes happened while suspended
+    if let Some(state) = app.try_state::<AppState>() {
+        let song = state.current_song.lock().unwrap().clone();
+        let snap = state.player.snapshot();
+        let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
+        let lib = list_local_songs(&lyrics_dir);
+        let _ = app.emit_to("main", "player-meta-updated", &snap);
+        let _ = app.emit_to("main", "song-loaded", &song);
+        let _ = app.emit_to("main", "library-updated", &lib);
     }
 }

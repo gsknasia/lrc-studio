@@ -102,9 +102,11 @@ export default function OverlayApp() {
 
   const fpsLimitRef = useRef<number>(120);
   const overlayVisibleRef = useRef<boolean>(true);
+  const wakeLoopRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     fpsLimitRef.current = settings?.animation_fps_limit ?? 120;
     overlayVisibleRef.current = settings?.overlay.visible ?? true;
+    wakeLoopRef.current?.();
   }, [settings?.animation_fps_limit, settings?.overlay.visible]);
 
   const songRef = useRef<LoadedSong | null>(null);
@@ -112,78 +114,31 @@ export default function OverlayApp() {
   useEffect(() => {
     songRef.current = song;
     songSyncVerRef.current += 1;
+    wakeLoopRef.current?.();
   }, [song]);
 
   useEffect(() => {
     let mounted = true;
-
-    invoke<OverlayInitialStatePayload>("get_overlay_initial_state")
-      .then((init) => {
-        if (!mounted) return;
-        setSettings(init.settings);
-        setSong(init.current_song);
-        setConnected(init.connected);
-        setTrackHint(
-          init.title
-            ? `${init.title}${init.artist ? ` - ${init.artist}` : ""}`
-            : "",
-        );
-        const effOff =
-          getOverlayGlobalOffset(init.settings, init.app_id) +
-          (init.current_song?.meta.offset_ms ?? 0);
-        clockRef.current = {
-          basePosMs: init.position_ms,
-          basePerfMs: performance.now(),
-          isPlaying: init.is_playing,
-          effectiveOffsetMs: effOff,
-          durationMs: init.duration_ms,
-        };
-        setDisplayPosMs(Math.max(0, init.position_ms + effOff));
-      })
-      .catch(() => {});
-
-    let lastConnected: boolean | null = null;
-    let lastHint: string | null = null;
-    const unlistenTick = listen<PlayerTickPayload>("player-tick", (ev) => {
-      const p = ev.payload;
-      if (p.connected !== lastConnected) {
-        lastConnected = p.connected;
-        setConnected(p.connected);
-      }
-      const nextHint = p.title ? `${p.title}${p.artist ? ` - ${p.artist}` : ""}` : "";
-      if (nextHint !== lastHint) {
-        lastHint = nextHint;
-        setTrackHint(nextHint);
-      }
-      clockRef.current = {
-        basePosMs: p.position_ms,
-        basePerfMs: performance.now(),
-        isPlaying: p.is_playing,
-        effectiveOffsetMs: p.effective_offset_ms,
-        durationMs: p.duration_ms,
-      };
-    });
-
-    const unlistenSong = listen<LoadedSong | null>("song-loaded", (ev) => {
-      setSong(ev.payload);
-    });
-
-    const unlistenSettings = listen<AppSettings>("settings-updated", (ev) => {
-      setSettings(ev.payload);
-    });
-
     let rafId = 0;
     let lastDrawNow = 0;
     let lastEmittedPos = -1;
     let lastEmittedLineIdx = -2;
     let lastSeenSongVer = -1;
+
+    const stopLoop = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
     const loop = (now: number) => {
+      rafId = 0;
       if (document.hidden || !overlayVisibleRef.current) {
-        rafId = requestAnimationFrame(loop);
         return;
       }
       const limit = fpsLimitRef.current;
-      if (limit > 0) {
+      if (limit > 0 && lastDrawNow > 0) {
         const minInterval = 1000 / limit;
         if (now - lastDrawNow < minInterval - 0.5) {
           rafId = requestAnimationFrame(loop);
@@ -222,13 +177,99 @@ export default function OverlayApp() {
         lastEmittedPos = nextDisplay;
         setDisplayPosMs(nextDisplay);
       }
-      rafId = requestAnimationFrame(loop);
+
+      // Event-driven rAF: stop spinning completely when paused so V8/Chromium can GC & idle!
+      if (c.isPlaying && !document.hidden && overlayVisibleRef.current) {
+        rafId = requestAnimationFrame(loop);
+      }
     };
-    rafId = requestAnimationFrame(loop);
+
+    const ensureLoop = () => {
+      if (!mounted) return;
+      if (document.hidden || !overlayVisibleRef.current) {
+        stopLoop();
+        return;
+      }
+      if (!rafId) {
+        lastDrawNow = 0;
+        rafId = requestAnimationFrame(loop);
+      }
+    };
+    wakeLoopRef.current = ensureLoop;
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopLoop();
+      } else {
+        ensureLoop();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    invoke<OverlayInitialStatePayload>("get_overlay_initial_state")
+      .then((init) => {
+        if (!mounted) return;
+        setSettings(init.settings);
+        setSong(init.current_song);
+        setConnected(init.connected);
+        setTrackHint(
+          init.title
+            ? `${init.title}${init.artist ? ` - ${init.artist}` : ""}`
+            : "",
+        );
+        const effOff =
+          getOverlayGlobalOffset(init.settings, init.app_id) +
+          (init.current_song?.meta.offset_ms ?? 0);
+        clockRef.current = {
+          basePosMs: init.position_ms,
+          basePerfMs: performance.now(),
+          isPlaying: init.is_playing,
+          effectiveOffsetMs: effOff,
+          durationMs: init.duration_ms,
+        };
+        setDisplayPosMs(Math.max(0, init.position_ms + effOff));
+        ensureLoop();
+      })
+      .catch(() => {});
+
+    let lastConnected: boolean | null = null;
+    let lastHint: string | null = null;
+    const unlistenTick = listen<PlayerTickPayload>("player-tick", (ev) => {
+      const p = ev.payload;
+      if (p.connected !== lastConnected) {
+        lastConnected = p.connected;
+        setConnected(p.connected);
+      }
+      const nextHint = p.title ? `${p.title}${p.artist ? ` - ${p.artist}` : ""}` : "";
+      if (nextHint !== lastHint) {
+        lastHint = nextHint;
+        setTrackHint(nextHint);
+      }
+      clockRef.current = {
+        basePosMs: p.position_ms,
+        basePerfMs: performance.now(),
+        isPlaying: p.is_playing,
+        effectiveOffsetMs: p.effective_offset_ms,
+        durationMs: p.duration_ms,
+      };
+      ensureLoop();
+    });
+
+    const unlistenSong = listen<LoadedSong | null>("song-loaded", (ev) => {
+      setSong(ev.payload);
+      ensureLoop();
+    });
+
+    const unlistenSettings = listen<AppSettings>("settings-updated", (ev) => {
+      setSettings(ev.payload);
+      ensureLoop();
+    });
 
     return () => {
       mounted = false;
-      cancelAnimationFrame(rafId);
+      wakeLoopRef.current = null;
+      stopLoop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       unlistenTick.then((f) => f());
       unlistenSong.then((f) => f());
       unlistenSettings.then((f) => f());
@@ -270,6 +311,14 @@ export default function OverlayApp() {
 
   const isTopPinned = overlay.position_mode === "top_center";
   const reserveRubySlot = overlay.show_ruby && songTrackFlags.hasRuby;
+  const mainLinePx = Math.round(overlay.font_size * 1.25);
+  const rubyLinePx = Math.round(overlay.ruby_font_size * 1.18);
+  const romaSize = overlay.romaji_font_size ?? Math.max(12, overlay.sub_font_size - 2);
+  const transSize = overlay.translation_font_size ?? overlay.sub_font_size;
+  const nextSize = overlay.next_line_font_size ?? Math.max(16, Math.round(overlay.font_size * 0.62));
+  const romaLinePx = Math.round(romaSize * 1.32);
+  const transLinePx = Math.round(transSize * 1.32);
+  const nextLinePx = Math.round(nextSize * 1.32);
 
   const shadowFilter = `drop-shadow(0 0 2px ${overlay.stroke_color}) drop-shadow(0 2px 5px ${overlay.stroke_color})`;
 
@@ -489,29 +538,28 @@ export default function OverlayApp() {
           <>
             <div
               className="lyric-main-line"
-              style={{
-                fontSize: `${overlay.font_size}px`,
-                fontFamily: formatCssFontFamily(overlay.font_family),
-              }}
+              style={
+                {
+                  fontSize: `${overlay.font_size}px`,
+                  fontFamily: formatCssFontFamily(overlay.font_family),
+                  "--ov-main-lh": `${mainLinePx}px`,
+                  "--ov-ruby-lh": `${rubyLinePx}px`,
+                } as React.CSSProperties
+              }
             >
               {reserveRubySlot && (
-                <span className="lyric-ruby lyric-ruby-strut" aria-hidden="true">
-                  <span className="lyric-ruby-base">{"\u00A0"}</span>
-                  <span
-                    className="lyric-rt"
-                    style={{
-                      fontSize: `${overlay.ruby_font_size}px`,
-                      fontFamily: formatCssFontFamily(
-                        overlay.ruby_font_family || overlay.font_family,
-                      ),
-                    }}
-                  >
-                    {"\u00A0"}
-                  </span>
-                </span>
+                <span
+                  className="lyric-ruby lyric-ruby-strut"
+                  aria-hidden="true"
+                  style={{ height: `${mainLinePx + rubyLinePx + 1}px` }}
+                />
               )}
               {segments.length === 0 && !reserveRubySlot && (
-                <span className="karaoke-chunk lyric-slot-empty" aria-hidden="true">
+                <span
+                  className="karaoke-chunk lyric-slot-empty"
+                  aria-hidden="true"
+                  style={{ height: `${mainLinePx}px`, lineHeight: `${mainLinePx}px` }}
+                >
                   {"\u00A0"}
                 </span>
               )}
@@ -564,7 +612,9 @@ export default function OverlayApp() {
                   }`}
                   aria-hidden={!currentLine.romaji || undefined}
                   style={{
-                    fontSize: `${overlay.romaji_font_size ?? Math.max(12, overlay.sub_font_size - 2)}px`,
+                    fontSize: `${romaSize}px`,
+                    lineHeight: `${romaLinePx}px`,
+                    height: `${romaLinePx}px`,
                     fontFamily: formatCssFontFamily(
                       overlay.romaji_font_family || overlay.font_family,
                     ),
@@ -582,7 +632,9 @@ export default function OverlayApp() {
                   }`}
                   aria-hidden={!currentLine.translation || undefined}
                   style={{
-                    fontSize: `${overlay.translation_font_size ?? overlay.sub_font_size}px`,
+                    fontSize: `${transSize}px`,
+                    lineHeight: `${transLinePx}px`,
+                    height: `${transLinePx}px`,
                     fontFamily: formatCssFontFamily(
                       overlay.translation_font_family || overlay.font_family,
                     ),
@@ -597,7 +649,9 @@ export default function OverlayApp() {
                 className={`lyric-next-line${nextLine ? "" : " lyric-slot-empty"}`}
                 aria-hidden={!nextLine || undefined}
                 style={{
-                  fontSize: `${overlay.next_line_font_size ?? Math.max(16, Math.round(overlay.font_size * 0.62))}px`,
+                  fontSize: `${nextSize}px`,
+                  lineHeight: `${nextLinePx}px`,
+                  height: `${nextLinePx}px`,
                   fontFamily: formatCssFontFamily(overlay.font_family),
                   color: overlay.inactive_color,
                 }}

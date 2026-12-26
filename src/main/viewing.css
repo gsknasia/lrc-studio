@@ -95,8 +95,13 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  opacity: 0.48;
-  transition: opacity 180ms ease;
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.36);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(16px);
+  opacity: 0.56;
+  transition: opacity 180ms ease, background-color 180ms ease, border-color 180ms ease;
 }
 
 .vm-bar-sep {
@@ -109,6 +114,8 @@
 .vm-corner-bar:hover,
 .vm-corner-bar.open {
   opacity: 1;
+  background: rgba(15, 23, 42, 0.52);
+  border-color: rgba(255, 255, 255, 0.18);
 }
 
 .vm-corner-drawer {
@@ -135,12 +142,11 @@
 }
 
 .vm-icon-btn {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(15, 23, 42, 0.42);
-  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
   color: rgba(255, 255, 255, 0.88);
   display: inline-flex;
   align-items: center;
@@ -182,9 +188,8 @@
   gap: 5px;
   padding: 5px 11px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(15, 23, 42, 0.38);
-  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
   color: rgba(255, 255, 255, 0.88);
   font-size: 12px;
   font-weight: 600;
@@ -218,9 +223,8 @@
   display: inline-flex;
   align-items: center;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(15, 23, 42, 0.38);
-  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
   overflow: hidden;
 }
 

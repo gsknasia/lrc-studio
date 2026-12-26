@@ -44,6 +44,8 @@ windows = { version = "0.61", features = [
     "Foundation_Collections",
     "Storage_Streams",
 ] }
+webview2-com = "0.39"
+windows-core = "0.62"
 
 # Compile heavy dependencies (lindera, jmdict-furigana, zip, serde_json, flate2) with
 # optimizations and stripped debuginfo even in dev builds so startup is fast and target/ stays compact.

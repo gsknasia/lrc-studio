@@ -115,6 +115,7 @@ pub fn run() {
                     if snapshot.close_action == "tray" {
                         api.prevent_close();
                         let _ = window.hide();
+                        commands::suspend_main_webview(app);
                     } else {
                         app.exit(0);
                     }
@@ -225,11 +226,7 @@ pub fn run() {
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show_main" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
+                        commands::show_main_window(app.clone());
                     }
                     "toggle_overlay" => {
                         let state = app.state::<AppState>();
@@ -283,11 +280,7 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
+                        commands::show_main_window(app.clone());
                     }
                 });
 
@@ -322,7 +315,9 @@ pub fn run() {
                     tokio::time::sleep(Duration::from_millis(80)).await;
                     if last_trim_check_at.elapsed() >= Duration::from_secs(15) {
                         last_trim_check_at = Instant::now();
-                        annotator::trim_idle_tokenizer(Duration::from_secs(60));
+                        if annotator::trim_idle_tokenizer(Duration::from_secs(60)) {
+                            commands::trim_process_working_set();
+                        }
                     }
 
                     let state = tick_handle.state::<AppState>();

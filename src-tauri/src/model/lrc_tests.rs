@@ -1,0 +1,137 @@
+use super::*;
+
+#[test]
+fn test_elrc_roundtrip() {
+    let meta = SongMeta {
+        title: "夜に駆ける".into(),
+        artist: "YOASOBI".into(),
+        album: "".into(),
+        duration_ms: 261000,
+        source: "qqmusic-qrc".into(),
+        source_id: Some("123".into()),
+        offset_ms: 0,
+        lyric_type: LyricType::Verbatim,
+        folder_name: "YOASOBI - 夜に駆ける".into(),
+        song_number: None,
+        updated_at: "2026-01-01".into(),
+        cover_url: None,
+    };
+    let input = "[00:01.200]<00:01.200>沈<00:01.450>む<00:01.600>よう<00:01.950>に<00:02.100>\n";
+    let parsed = parse_lrc(input);
+    assert_eq!(parsed.lyric_type, Some(LyricType::Verbatim));
+    assert_eq!(parsed.lines.len(), 1);
+    assert_eq!(parsed.lines[0].text, "沈むように");
+    assert_eq!(parsed.lines[0].words.len(), 4);
+    assert_eq!(parsed.lines[0].words[0].text, "沈");
+    assert_eq!(parsed.lines[0].words[0].start_ms, 1200);
+    assert_eq!(parsed.lines[0].words[0].duration_ms, 250);
+    assert_eq!(parsed.lines[0].words[3].text, "に");
+    assert_eq!(parsed.lines[0].words[3].duration_ms, 150);
+
+    let serialized = serialize_elrc(&meta, &parsed.lines);
+    let reparsed = parse_lrc(&serialized);
+    assert_eq!(reparsed.lines[0].text, parsed.lines[0].text);
+    assert_eq!(reparsed.lines[0].words, parsed.lines[0].words);
+}
+
+#[test]
+fn test_ruby_strict_verification_blocks_misalignment() {
+    let mut lines = vec![LyricLine {
+        index: 0,
+        start_ms: 1200,
+        duration_ms: Some(2000),
+        text: "沈むように溶けてゆくように".into(),
+        words: vec![],
+        translation: None,
+        romaji: None,
+        rubies: vec![],
+        ruby_status: RubyValidationStatus::None,
+    }];
+
+    // Valid ruby.lrc
+    let good_ruby = "[00:01.200]{沈|しず}むように{溶|と}けてゆくように\n";
+    apply_ruby_lrc_strict(&mut lines, good_ruby);
+    assert_eq!(lines[0].ruby_status, RubyValidationStatus::Verified);
+    assert_eq!(lines[0].rubies.len(), 2);
+    assert_eq!(lines[0].rubies[0].base, "沈");
+    assert_eq!(lines[0].rubies[0].char_start, 0);
+    assert_eq!(lines[0].rubies[0].char_end, 1);
+    assert_eq!(lines[0].rubies[1].base, "溶");
+    assert_eq!(lines[0].rubies[1].char_start, 5);
+    assert_eq!(lines[0].rubies[1].char_end, 6);
+
+    // Corrupted ruby.lrc (deleted a character `む`): MUST reject, zero misaligned rubies!
+    let bad_ruby = "[00:01.200]{沈|しず}ように{溶|と}けてゆくように\n";
+    apply_ruby_lrc_strict(&mut lines, bad_ruby);
+    assert!(lines[0].rubies.is_empty());
+    assert!(matches!(
+        lines[0].ruby_status,
+        RubyValidationStatus::Mismatch { .. }
+    ));
+}
+
+#[test]
+fn test_empty_spacer_line_within_150ms_never_steals_ruby() {
+    let mut lines = vec![
+        LyricLine {
+            index: 0,
+            start_ms: 29_980,
+            duration_ms: Some(119),
+            text: "".into(),
+            words: vec![],
+            translation: None,
+            romaji: None,
+            rubies: vec![],
+            ruby_status: RubyValidationStatus::None,
+        },
+        LyricLine {
+            index: 1,
+            start_ms: 30_099,
+            duration_ms: Some(2500),
+            text: "実際自分は死んでもよくて".into(),
+            words: vec![],
+            translation: None,
+            romaji: None,
+            rubies: vec![],
+            ruby_status: RubyValidationStatus::None,
+        },
+    ];
+
+    let ruby = "[00:30.099]{実際|じっさい}{自分|じぶん}は{死|し}んでもよくて\n";
+    apply_ruby_lrc_strict(&mut lines, ruby);
+    assert_eq!(lines[0].ruby_status, RubyValidationStatus::None);
+    assert_eq!(lines[1].ruby_status, RubyValidationStatus::Verified);
+    assert_eq!(lines[1].rubies.len(), 3);
+}
+
+#[test]
+fn test_netease_json_credits_and_zero_timestamp_rejected() {
+    // Case 1: NetEase JSON credits-only response
+    let json_only = r#"{"t":-1,"c":[{"tx":"作詞: "},{"tx":"アメリカ民謡研究会"}]}
+{"t":-1,"c":[{"tx":"作曲: "},{"tx":"アメリカ民謡研究会"}]}"#;
+    let parsed1 = parse_lrc(json_only);
+    assert!(parsed1.lines.is_empty(), "NetEase JSON credit lines must be stripped");
+
+    // Case 2: NetEase JSON credit + unsynced 00:00 plain lines
+    let unsynced = r#"{"c":[{"tx":"编曲: "},{"tx":"Veylak","li":"http://p1.music.126.net/a.jpg"}]}
+マイハウス is 段ボール
+NEWハウス エレクトロハウス
+トラックドライバー 通勤ラッシュ"#;
+    let parsed2 = parse_lrc(unsynced);
+    assert_eq!(parsed2.lines.len(), 3);
+    assert_eq!(parsed2.lines[0].text, "マイハウス is 段ボール");
+    assert_eq!(
+        classify_lyric_quality(&parsed2.lines, parsed2.lyric_type.unwrap_or(LyricType::Plain)),
+        LyricQualityIssue::UnsyncedZeroTimestamps
+    );
+    assert!(!has_valid_timeline(&parsed2.lines));
+
+    // Case 3: Timestamped credits-only lyrics (`作词 / 作曲 / 编曲` with non-zero timestamps)
+    let credits_only = "[00:00.00]作词 : アメリカ民謡研究会\n[00:02.00]作曲 : アメリカ民謡研究会\n[00:06.00]编曲 : Veylak\n";
+    let parsed3 = parse_lrc(credits_only);
+    assert_eq!(
+        classify_lyric_quality(&parsed3.lines, parsed3.lyric_type.unwrap_or(LyricType::Line)),
+        LyricQualityIssue::CreditsOnly
+    );
+    assert!(!has_valid_timeline(&parsed3.lines));
+}

@@ -1,16 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import {
-  ChevronLeft,
-  ChevronRight,
-  Eye,
-  EyeOff,
-  Minimize2,
-  Minus,
-  Music2,
-  Square,
-  X,
-} from "lucide-react";
+import { Music2 } from "lucide-react";
 
 import "./viewing.css";
 
@@ -21,21 +10,24 @@ import {
   findActiveLineIndex,
   formatCssFontFamily,
   formatTimeClock,
-  type TimedCharChunk,
 } from "../shared/lyricRender";
 import type {
   AppSettings,
   LoadedSong,
   PlayerSnapshot,
 } from "../shared/types";
+import {
+  applySweepVars,
+  splitPlainChunk,
+  stepSpring,
+  type LineSpring,
+  type LiveClockRef,
+  type SweepUnit,
+} from "./viewing/springEngine";
+import { useAmbientBackdrop } from "./viewing/useAmbientBackdrop";
+import { ViewingControls } from "./viewing/ViewingControls";
 
-export interface LiveClockRef {
-  basePosMs: number;
-  basePerfMs: number;
-  isPlaying: boolean;
-  effectiveOffsetMs: number;
-  durationMs: number;
-}
+export type { LiveClockRef };
 
 interface ViewingModeProps {
   song: LoadedSong | null;
@@ -45,96 +37,29 @@ interface ViewingModeProps {
   coverFailed: boolean;
   onCoverError: () => void;
   clockRef: React.MutableRefObject<LiveClockRef>;
+  wakeRef?: React.MutableRefObject<(() => void) | null>;
   t: Messages;
   exiting?: boolean;
   onExitViewing: () => void;
   onToggleOverlayVisible: () => void;
 }
 
-interface LineSpring {
-  y: number;
-  vy: number;
-  scale: number;
-  vScale: number;
-  opacity: number;
-  vOpacity: number;
-  blur: number;
-  vBlur: number;
-}
-
-interface SweepUnit {
-  kind: "char" | "space" | "ruby";
-  text: string;
-  reading?: string;
-  startMs: number;
-  endMs: number;
-  isVerbatim: boolean;
-}
-
-const LATIN_WORD_RE = /[A-Za-z0-9'’\-]/;
-
-function splitPlainChunk(chunk: TimedCharChunk): SweepUnit[] {
-  const chars = Array.from(chunk.text);
-  const total = Math.max(1, chars.length);
-  const dur = Math.max(1, chunk.endMs - chunk.startMs);
-  const units: SweepUnit[] = [];
-
-  let i = 0;
-  while (i < chars.length) {
-    const ch = chars[i];
-    if (ch === " " || ch === "\u3000") {
-      units.push({
-        kind: "space",
-        text: " ",
-        startMs: chunk.startMs + (i / total) * dur,
-        endMs: chunk.startMs + ((i + 1) / total) * dur,
-        isVerbatim: chunk.isVerbatim,
-      });
-      i++;
-      continue;
-    }
-    let j = i + 1;
-    if (LATIN_WORD_RE.test(ch)) {
-      while (j < chars.length && LATIN_WORD_RE.test(chars[j])) j++;
-    }
-    units.push({
-      kind: "char",
-      text: chars.slice(i, j).join(""),
-      startMs: chunk.startMs + (i / total) * dur,
-      endMs: chunk.startMs + (j / total) * dur,
-      isVerbatim: chunk.isVerbatim,
-    });
-    i = j;
+function readBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const saved = window.localStorage.getItem(key);
+    if (saved === "1" || saved === "true") return true;
+    if (saved === "0" || saved === "false") return false;
+  } catch {
+    // ignore storage access errors
   }
-  return units;
+  return fallback;
 }
 
-function stepSpring(
-  val: number,
-  vel: number,
-  target: number,
-  stiffness: number,
-  damping: number,
-  dt: number,
-): [number, number] {
-  const force = (target - val) * stiffness - vel * damping;
-  const nextVel = vel + force * dt;
-  const nextVal = val + nextVel * dt;
-  return [nextVal, nextVel];
-}
-
-function applySweepVars(el: HTMLElement, pct: number) {
-  if (pct <= 0.01) {
-    el.style.setProperty("--ps", "0%");
-    el.style.setProperty("--pe", "0%");
-  } else if (pct >= 99.99) {
-    el.style.setProperty("--ps", "100%");
-    el.style.setProperty("--pe", "100%");
-  } else {
-    const ps = Math.max(0, pct - 4.5);
-    const pe = Math.min(100, pct + 1.2);
-    el.style.setProperty("--ps", `${ps.toFixed(1)}%`);
-    el.style.setProperty("--pe", `${pe.toFixed(1)}%`);
+function writeBoolPref(key: string, val: boolean) {
+  try {
+    window.localStorage.setItem(key, val ? "1" : "0");
+  } catch {
+    // ignore storage access errors
   }
 }
 
@@ -146,6 +71,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   coverFailed,
   onCoverError,
   clockRef,
+  wakeRef,
   t,
   exiting = false,
   onExitViewing,
@@ -165,6 +91,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const switchAtRef = useRef<number>(performance.now());
   const hoveredIdxRef = useRef<number>(-1);
   const peekIdxRef = useRef<{ idx: number; until: number } | null>(null);
+  const localWakeRef = useRef<(() => void) | null>(null);
 
   // Cached layout measurements (updated by ResizeObserver / prop changes — ZERO forced layout in rAF!)
   const layoutRef = useRef<{
@@ -185,7 +112,6 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     dirty: true,
   });
 
-  // Pre-cached sweep elements per line + line sweep status (-2 unset, -1 future, 0 active, 1 passed)
   const sweepElsRef = useRef<
     Array<Array<{ el: HTMLElement; s: number; e: number; v: boolean }>>
   >([]);
@@ -197,63 +123,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     fpsLimitRef.current = settings.animation_fps_limit ?? 120;
   }, [settings.animation_fps_limit]);
 
-  const [bgReady, setBgReady] = useState(false);
-
-  // Release offscreen canvas GPU backing store immediately when leaving Viewing Mode
-  useEffect(() => {
-    return () => {
-      const canvas = bgCanvasRef.current;
-      if (canvas) {
-        canvas.width = 0;
-        canvas.height = 0;
-      }
-    };
-  }, []);
-
-  // Pre-bake blurred album cover ONCE onto a tiny 128x128 canvas (64KB texture vs ~60MB live GPU blur!)
-  useEffect(() => {
-    const canvas = bgCanvasRef.current;
-    if (!coverSrc || coverFailed || !canvas) {
-      setBgReady(false);
-      return;
-    }
-
-    let cancelled = false;
-    const img = new Image();
-    if (!coverSrc.startsWith("data:")) {
-      img.crossOrigin = "anonymous";
-    }
-    img.referrerPolicy = "no-referrer";
-    img.onload = () => {
-      if (cancelled) return;
-      const ctx = canvas.getContext("2d", { alpha: false });
-      if (!ctx) {
-        setBgReady(false);
-        return;
-      }
-      const w = canvas.width;
-      const h = canvas.height;
-      ctx.save();
-      ctx.fillStyle = "#0b101d";
-      ctx.fillRect(0, 0, w, h);
-      // Draw overscanned & blurred once on CPU/GPU offscreen buffer; scaling 128x128 up gives ultra-smooth bokeh!
-      ctx.filter = "blur(11px) saturate(1.48) brightness(0.56)";
-      ctx.drawImage(img, -14, -14, w + 28, h + 28);
-      ctx.restore();
-      setBgReady(true);
-    };
-    img.onerror = () => {
-      if (!cancelled) setBgReady(false);
-    };
-    img.src = coverSrc;
-
-    return () => {
-      cancelled = true;
-      img.onload = null;
-      img.onerror = null;
-      img.src = "";
-    };
-  }, [coverSrc, coverFailed]);
+  const bgReady = useAmbientBackdrop(bgCanvasRef, coverSrc, coverFailed);
 
   // Direct DOM refs for progress bar & clock so animation loop causes ZERO React re-renders!
   const dProgFillRef = useRef<HTMLDivElement | null>(null);
@@ -263,32 +133,14 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const [controlsOpen, setControlsOpen] = useState(false);
 
   // Viewing Mode's own visibility toggles — completely decoupled from Desktop Overlay settings
-  const readBoolPref = (key: string, fallback: boolean): boolean => {
-    try {
-      const saved = window.localStorage.getItem(key);
-      if (saved === "1" || saved === "true") return true;
-      if (saved === "0" || saved === "false") return false;
-    } catch {
-      // ignore storage access errors
-    }
-    return fallback;
-  };
-  const writeBoolPref = (key: string, val: boolean) => {
-    try {
-      window.localStorage.setItem(key, val ? "1" : "0");
-    } catch {
-      // ignore storage access errors
-    }
-  };
-
   const [viewingShowRuby, setViewingShowRuby] = useState<boolean>(() =>
     readBoolPref("lrcstudio_vm_show_ruby", overlay.show_ruby),
   );
   const [viewingShowRomaji, setViewingShowRomaji] = useState<boolean>(() =>
     readBoolPref("lrcstudio_vm_show_romaji", overlay.show_romaji),
   );
-  const [viewingShowTranslation, setViewingShowTranslation] = useState<boolean>(() =>
-    readBoolPref("lrcstudio_vm_show_translation", overlay.show_translation),
+  const [viewingShowTranslation, setViewingShowTranslation] = useState<boolean>(
+    () => readBoolPref("lrcstudio_vm_show_translation", overlay.show_translation),
   );
   const [blurEnabled, setBlurEnabled] = useState<boolean>(() =>
     readBoolPref("lrcstudio_vm_blur", true),
@@ -317,7 +169,6 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     });
   };
 
-  // Support Ctrl + Wheel inside Viewing Mode to smoothly scale main lyrics, and Esc to exit
   useEffect(() => {
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey) return;
@@ -337,9 +188,11 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [onExitViewing]);
-  const blurEnabledRef = useRef(true);
+
+  const blurEnabledRef = useRef(blurEnabled);
   useEffect(() => {
     blurEnabledRef.current = blurEnabled;
+    localWakeRef.current?.();
   }, [blurEnabled]);
 
   const [viewingTransSize, setViewingTransSize] = useState<number>(() => {
@@ -397,7 +250,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     });
   }, [lines, viewingShowRuby]);
 
-  // Reset springs cleanly whenever song or line count changes (first frame snaps to exact active position!)
+  // Reset springs cleanly whenever song or line count changes
   useEffect(() => {
     const n = renderedLines.length;
     lineRefs.current = lineRefs.current.slice(0, n);
@@ -419,9 +272,10 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     layoutRef.current.dirty = true;
     visibleMaskRef.current = new Uint8Array(n);
     sweepStatusRef.current = new Int8Array(n).fill(-2);
+    localWakeRef.current?.();
   }, [song?.folder_path, renderedLines.length]);
 
-  // Pre-cache sweep child elements ONCE per renderedLines mount (eliminates per-frame querySelectorAll!)
+  // Pre-cache sweep child elements ONCE per renderedLines mount
   useEffect(() => {
     const n = renderedLines.length;
     const all: Array<Array<{ el: HTMLElement; s: number; e: number; v: boolean }>> =
@@ -450,13 +304,16 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     sweepElsRef.current = all;
     sweepStatusRef.current = new Int8Array(n).fill(-2);
     layoutRef.current.dirty = true;
+    localWakeRef.current?.();
   }, [renderedLines]);
 
-  // Mark layout dirty whenever window size or typography/visibility toggles change (ResizeObserver!)
+  // Mark layout dirty whenever window size or typography/visibility toggles change
   useEffect(() => {
     layoutRef.current.dirty = true;
+    localWakeRef.current?.();
     const ro = new ResizeObserver(() => {
       layoutRef.current.dirty = true;
+      localWakeRef.current?.();
     });
     if (shellRef.current) ro.observe(shellRef.current);
     if (viewportRef.current) ro.observe(viewportRef.current);
@@ -471,7 +328,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     viewingShowRuby,
   ]);
 
-  // Frame-rate-capped spring & karaoke sweep loop (dt-independent, zero forced layout, viewport-culled)
+  // Event-driven, FPS-capped spring & karaoke sweep loop (stops rAF completely when paused & settled or hidden!)
   useEffect(() => {
     let rafId = 0;
     let lastDrawNow = 0;
@@ -480,6 +337,13 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     let lastHover = -2;
     let lastBlurFlag = blurEnabledRef.current;
     let idleSettled = false;
+
+    const stopLoop = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
 
     const measureLayout = (vp: HTMLDivElement, count: number) => {
       const lay = layoutRef.current;
@@ -507,8 +371,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     };
 
     const tick = (now: number) => {
+      rafId = 0;
       if (document.hidden) {
-        rafId = requestAnimationFrame(tick);
         return;
       }
       const limit = fpsLimitRef.current;
@@ -538,9 +402,11 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       if (vp && count > 0) {
         const realActive = findActiveLineIndex(lines, posMs);
         let focusIdx = realActive;
+        let hasActivePeek = false;
         if (peekIdxRef.current) {
           if (now < peekIdxRef.current.until) {
             focusIdx = peekIdxRef.current.idx;
+            hasActivePeek = true;
           } else {
             peekIdxRef.current = null;
           }
@@ -559,13 +425,11 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           hovered !== lastHover ||
           useBlur !== lastBlurFlag;
 
-        // If paused and all visible springs have settled with no interaction, skip ALL DOM/GPU work!
-        if (!c.isPlaying && idleSettled && !stateChanged) {
-          rafId = requestAnimationFrame(tick);
+        // If paused, no active peek timer, and all visible springs settled -> stop rAF completely!
+        if (!c.isPlaying && !hasActivePeek && idleSettled && !stateChanged) {
           return;
         }
 
-        // Gentle FPS-capped ambient backdrop drift (only runs while playing, 0fps when paused!)
         if (c.isPlaying && bgCanvasRef.current) {
           const phase = (now * 0.00022) % (Math.PI * 2);
           const dx = Math.sin(phase) * 4.5;
@@ -578,7 +442,6 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           measureLayout(vp, count);
         }
 
-        // Update progress bar & timers without React state churn
         const dur = c.durationMs;
         const pct = dur > 0 ? Math.min(100, (rawPos / dur) * 100) : 0;
         if (dProgFillRef.current) dProgFillRef.current.style.width = `${pct.toFixed(2)}%`;
@@ -604,11 +467,6 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
 
         const { vpH, shellW, shellH, gap, heights, cumY } = lay;
 
-        // Adaptive vertical anchor (landscape):
-        // - Compact landscape (~1024x700) -> upper-middle (~36%)
-        // - Large / maximized window (>=1280x820) -> centered (~48%)
-        // During the intro before line 0 (`focusIdx === -1`), leave the focal center blank
-        // and place line 0 dimmed one slot below, gliding smoothly into place when line 0 begins!
         const wFactor = Math.max(0, Math.min(1, (shellW - 1040) / 260));
         const hFactor = Math.max(0, Math.min(1, (shellH - 700) / 140));
         const largeFactor = Math.min(wFactor, hFactor);
@@ -619,15 +477,12 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           focusIdx >= 0 ? anchorY - (cumY[focusIdx] || 0) : anchorY + focusH + gap;
         const elapsedSinceSwitch = now - switchAtRef.current;
         const isFirstFrame = !initializedRef.current;
-        // Disable staggered wave on large seeks (>2 lines) so lines glide in formation without crossing
         const allowStagger = !isFirstFrame && jumpDeltaRef.current <= 2;
 
-        // Visible culling window: only lines within [focusIdx - 5, focusIdx + 6] get GPU compositor layers!
         const visStart = Math.max(0, focusIdx - 5);
         const visEnd = Math.min(count - 1, focusIdx + 6);
         let allVisibleSettled = true;
 
-        // 1. Advance springs (snap far off-screen lines directly to target so zero CPU wasted on them)
         for (let i = 0; i < count; i++) {
           const sp = springsRef.current[i];
           if (!sp) continue;
@@ -665,7 +520,14 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
               allVisibleSettled = false;
             }
             [sp.scale, sp.vScale] = stepSpring(sp.scale, sp.vScale, targetScale, 210, 26, dt);
-            [sp.opacity, sp.vOpacity] = stepSpring(sp.opacity, sp.vOpacity, targetOpacity, 185, 26, dt);
+            [sp.opacity, sp.vOpacity] = stepSpring(
+              sp.opacity,
+              sp.vOpacity,
+              targetOpacity,
+              185,
+              26,
+              dt,
+            );
             [sp.blur, sp.vBlur] = stepSpring(sp.blur, sp.vBlur, targetBlur, 175, 26, dt);
 
             if (
@@ -680,7 +542,6 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           }
         }
 
-        // 2. Enforce strict non-overlap floor across visible window
         if (!isFirstFrame) {
           const minGap = gap * 0.78;
           const startClamp = Math.max(1, visStart);
@@ -699,7 +560,6 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         initializedRef.current = true;
         idleSettled = allVisibleSettled;
 
-        // 3. Commit transforms & verbatim karaoke sweep ONLY for visible lines; release off-screen GPU textures!
         const visMask = visibleMaskRef.current;
         const sweepElsAll = sweepElsRef.current;
         const sweepStatus = sweepStatusRef.current;
@@ -756,130 +616,51 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
             }
           }
         }
-      }
 
-      rafId = requestAnimationFrame(tick);
+        if (c.isPlaying || hasActivePeek || !idleSettled) {
+          rafId = requestAnimationFrame(tick);
+        }
+      }
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [lines, clockRef]);
+    const ensureLoop = () => {
+      if (document.hidden) {
+        stopLoop();
+        return;
+      }
+      if (!rafId) {
+        lastDrawNow = 0;
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    localWakeRef.current = ensureLoop;
+    if (wakeRef) wakeRef.current = ensureLoop;
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopLoop();
+      } else {
+        ensureLoop();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    ensureLoop();
+
+    return () => {
+      stopLoop();
+      localWakeRef.current = null;
+      if (wakeRef && wakeRef.current === ensureLoop) {
+        wakeRef.current = null;
+      }
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [lines, clockRef, wakeRef]);
 
   const titleText =
     song?.meta.title || (player?.connected && player.title ? player.title : t.waitingPlayback);
   const artistText =
     song?.meta.artist || (player?.connected && player.artist ? player.artist : t.openPlayerHint);
-
-  const controlButtons = (
-    <>
-      <button
-        type="button"
-        className={`vm-glass-btn ${viewingShowRuby ? "active" : ""}`}
-        onClick={() =>
-          setViewingShowRuby((v) => {
-            const next = !v;
-            writeBoolPref("lrcstudio_vm_show_ruby", next);
-            return next;
-          })
-        }
-      >
-        {t.overlayRuby}
-      </button>
-      <button
-        type="button"
-        className={`vm-glass-btn ${viewingShowRomaji ? "active" : ""}`}
-        onClick={() =>
-          setViewingShowRomaji((v) => {
-            const next = !v;
-            writeBoolPref("lrcstudio_vm_show_romaji", next);
-            return next;
-          })
-        }
-      >
-        {t.overlayRomaji}
-      </button>
-      <button
-        type="button"
-        className={`vm-glass-btn ${viewingShowTranslation ? "active" : ""}`}
-        onClick={() =>
-          setViewingShowTranslation((v) => {
-            const next = !v;
-            writeBoolPref("lrcstudio_vm_show_translation", next);
-            return next;
-          })
-        }
-      >
-        {t.overlayTrans}
-      </button>
-      <div className="vm-size-pill" title={t.viewingMainSizeTitle}>
-        <button type="button" className="vm-size-btn" onClick={() => nudgeMainScale(-0.1)}>
-          {t.viewingMainLabel}-
-        </button>
-        <button
-          type="button"
-          className="vm-size-val vm-size-reset"
-          title={t.uiZoomResetTooltip}
-          onClick={() => {
-            setMainScale(1.0);
-            try {
-              window.localStorage.setItem("lrcstudio_vm_main_scale", "1");
-            } catch {
-              // ignore
-            }
-          }}
-        >
-          {Math.round(mainScale * 100)}%
-        </button>
-        <button type="button" className="vm-size-btn" onClick={() => nudgeMainScale(0.1)}>
-          {t.viewingMainLabel}+
-        </button>
-      </div>
-      <div className="vm-size-pill" title={t.viewingTransSizeTitle}>
-        <button type="button" className="vm-size-btn" onClick={() => nudgeViewingTransSize(-2)}>
-          {t.overlayTrans}-
-        </button>
-        <button
-          type="button"
-          className="vm-size-val vm-size-reset"
-          title={t.uiZoomResetTooltip}
-          onClick={() => {
-            setViewingTransSize(18);
-            try {
-              window.localStorage.setItem("lrcstudio_vm_trans_size", "18");
-            } catch {
-              // ignore
-            }
-          }}
-        >
-          {viewingTransSize}
-        </button>
-        <button type="button" className="vm-size-btn" onClick={() => nudgeViewingTransSize(2)}>
-          {t.overlayTrans}+
-        </button>
-      </div>
-      <button
-        type="button"
-        className={`vm-glass-btn ${blurEnabled ? "active" : ""}`}
-        onClick={() =>
-          setBlurEnabled((v) => {
-            const next = !v;
-            writeBoolPref("lrcstudio_vm_blur", next);
-            return next;
-          })
-        }
-      >
-        {t.viewingBlurBtn}
-      </button>
-      <button
-        type="button"
-        className={`vm-glass-btn ${overlay.visible ? "active" : ""}`}
-        title={t.overlayToggleTitle}
-        onClick={onToggleOverlayVisible}
-      >
-        {overlay.visible ? <Eye size={13} /> : <EyeOff size={13} />}
-      </button>
-    </>
-  );
 
   return (
     <div
@@ -887,7 +668,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       className={`vm-shell ${exiting ? "vm-exiting" : ""}`}
       style={{ "--vm-main-scale": mainScale } as React.CSSProperties}
     >
-      {/* Dynamic Ambient Blurred Album Art Backdrop (Pre-baked 128x128 Canvas — ZERO per-frame GPU blur!) */}
+      {/* Dynamic Ambient Blurred Album Art Backdrop (Pre-baked 128x128 Canvas) */}
       <div className="vm-backdrop" aria-hidden="true">
         {!bgReady && <div className="vm-bg-fallback" />}
         <canvas
@@ -900,64 +681,69 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         <div className="vm-bg-scrim" />
       </div>
 
-      {/* Frameless Top Drag & Double-Click Maximize Strip */}
-      <div
-        className="vm-drag-strip"
-        data-tauri-drag-region
-        onDoubleClick={() => getCurrentWindow().toggleMaximize().catch(() => {})}
+      <ViewingControls
+        controlsOpen={controlsOpen}
+        onToggleControlsOpen={() => setControlsOpen((v) => !v)}
+        viewingShowRuby={viewingShowRuby}
+        onToggleRuby={() =>
+          setViewingShowRuby((v) => {
+            const next = !v;
+            writeBoolPref("lrcstudio_vm_show_ruby", next);
+            return next;
+          })
+        }
+        viewingShowRomaji={viewingShowRomaji}
+        onToggleRomaji={() =>
+          setViewingShowRomaji((v) => {
+            const next = !v;
+            writeBoolPref("lrcstudio_vm_show_romaji", next);
+            return next;
+          })
+        }
+        viewingShowTranslation={viewingShowTranslation}
+        onToggleTranslation={() =>
+          setViewingShowTranslation((v) => {
+            const next = !v;
+            writeBoolPref("lrcstudio_vm_show_translation", next);
+            return next;
+          })
+        }
+        mainScale={mainScale}
+        onNudgeMainScale={nudgeMainScale}
+        onResetMainScale={() => {
+          setMainScale(1.0);
+          try {
+            window.localStorage.setItem("lrcstudio_vm_main_scale", "1");
+          } catch {
+            // ignore
+          }
+        }}
+        viewingTransSize={viewingTransSize}
+        onNudgeViewingTransSize={nudgeViewingTransSize}
+        onResetViewingTransSize={() => {
+          setViewingTransSize(18);
+          try {
+            window.localStorage.setItem("lrcstudio_vm_trans_size", "18");
+          } catch {
+            // ignore
+          }
+        }}
+        blurEnabled={blurEnabled}
+        onToggleBlur={() =>
+          setBlurEnabled((v) => {
+            const next = !v;
+            writeBoolPref("lrcstudio_vm_blur", next);
+            return next;
+          })
+        }
+        overlayVisible={overlay.visible}
+        onToggleOverlayVisible={onToggleOverlayVisible}
+        onExitViewing={onExitViewing}
+        t={t}
       />
-
-      {/* Collapsible Top-Right Bar: [<] expands lyric controls, [⤡] exits Viewing Mode, [—][□][×] window controls */}
-      <div className={`vm-corner-bar ${controlsOpen ? "open" : ""}`}>
-        <div className={`vm-corner-drawer ${controlsOpen ? "open" : ""}`}>
-          {controlButtons}
-        </div>
-        <button
-          type="button"
-          className={`vm-icon-btn ${controlsOpen ? "active" : ""}`}
-          title={controlsOpen ? t.hidePreviewBtn : t.navSettings}
-          onClick={() => setControlsOpen((v) => !v)}
-        >
-          {controlsOpen ? <ChevronRight size={15} /> : <ChevronLeft size={15} />}
-        </button>
-        <button
-          type="button"
-          className="vm-icon-btn"
-          title={t.switchToEditBtn}
-          onClick={onExitViewing}
-        >
-          <Minimize2 size={14} />
-        </button>
-        <span className="vm-bar-sep" aria-hidden="true" />
-        <button
-          type="button"
-          className="vm-icon-btn"
-          onClick={() => getCurrentWindow().minimize().catch(() => {})}
-          aria-label="Minimize"
-        >
-          <Minus size={14} />
-        </button>
-        <button
-          type="button"
-          className="vm-icon-btn"
-          onClick={() => getCurrentWindow().toggleMaximize().catch(() => {})}
-          aria-label="Maximize"
-        >
-          <Square size={11} />
-        </button>
-        <button
-          type="button"
-          className="vm-icon-btn close"
-          onClick={() => getCurrentWindow().close().catch(() => {})}
-          aria-label="Close"
-        >
-          <X size={15} />
-        </button>
-      </div>
 
       {/* Landscape Viewing Grid */}
       <div className="vm-grid">
-        {/* Left Artwork & Progress Column */}
         <div className="vm-left-col">
           <div className={`vm-cover-lg ${player && !player.is_playing ? "paused" : ""}`}>
             {coverSrc && !coverFailed ? (
@@ -1017,13 +803,18 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
                 className="vm-line"
                 onMouseEnter={() => {
                   hoveredIdxRef.current = idx;
+                  localWakeRef.current?.();
                 }}
                 onMouseLeave={() => {
-                  if (hoveredIdxRef.current === idx) hoveredIdxRef.current = -1;
+                  if (hoveredIdxRef.current === idx) {
+                    hoveredIdxRef.current = -1;
+                    localWakeRef.current?.();
+                  }
                 }}
                 onClick={() => {
                   peekIdxRef.current = { idx, until: performance.now() + 2600 };
                   switchAtRef.current = performance.now();
+                  localWakeRef.current?.();
                 }}
               >
                 <div className="vm-main" style={{ fontFamily: mainFont }}>

@@ -144,7 +144,7 @@ body,
 
 .lyric-main-line {
   font-weight: 700;
-  line-height: 1.25;
+  line-height: var(--ov-main-lh, 1.25);
   letter-spacing: 0.02em;
   display: inline-flex;
   flex-wrap: wrap;
@@ -180,13 +180,15 @@ body,
 
 .lyric-ruby-base {
   display: inline-flex;
-  align-items: baseline;
-  line-height: 1.25;
+  align-items: center;
+  line-height: var(--ov-main-lh, 1.25);
+  height: var(--ov-main-lh, auto);
 }
 
 .lyric-rt {
   font-weight: 600;
-  line-height: 1.1;
+  line-height: var(--ov-ruby-lh, 1.15);
+  height: var(--ov-ruby-lh, auto);
   margin-bottom: 1px;
   white-space: nowrap;
   letter-spacing: 0.02em;
@@ -194,7 +196,8 @@ body,
 
 .karaoke-chunk {
   display: inline-block;
-  line-height: 1.25;
+  line-height: var(--ov-main-lh, 1.25);
+  height: var(--ov-main-lh, auto);
   white-space: pre-wrap;
   background-clip: text;
   -webkit-background-clip: text;
@@ -203,7 +206,8 @@ body,
 }
 
 .lyric-rt.karaoke-chunk {
-  line-height: 1.1;
+  line-height: var(--ov-ruby-lh, 1.15);
+  height: var(--ov-ruby-lh, auto);
 }
 
 .lyric-sub-line {

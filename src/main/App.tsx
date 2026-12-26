@@ -1,21 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import {
-  AlertTriangle,
-  ChevronLeft,
-  ChevronRight,
-  Eye,
-  EyeOff,
-  FolderOpen,
-  Lock,
-  Maximize2,
-  Minus,
-  Square,
-  Unlock,
-  X,
-} from "lucide-react";
 
 import { fmt, getMessages } from "../shared/i18n";
 import {
@@ -34,84 +19,20 @@ import type {
 } from "../shared/types";
 import { FilesTab, type RawFileKind } from "./components/FilesTab";
 import { LyricsTab, type EditingRubyState } from "./components/LyricsTab";
+import { MainTopbar } from "./components/MainTopbar";
 import { RubyEditModal } from "./components/RubyEditModal";
 import { SearchTab } from "./components/SearchTab";
 import { SettingsTab } from "./components/SettingsTab";
 import { Sidebar, type TabId } from "./components/Sidebar";
+import { useCoverArt } from "./hooks/useCoverArt";
+import { useMainWindowZoom } from "./hooks/useMainWindowZoom";
+import {
+  buildCleanSearchBoxText,
+  detectPlayerKeyClient,
+  getPlayerOffsetFromSettings,
+  parseFileNameMeta,
+} from "./utils/playerHelpers";
 import { ViewingMode, type LiveClockRef } from "./ViewingMode";
-
-function detectPlayerKeyClient(appId: string | undefined | null): string {
-  const lower = (appId || "").toLowerCase();
-  if (lower.includes("qqmusic")) return "qqmusic";
-  if (lower.includes("cloudmusic") || lower.includes("netease"))
-    return "cloudmusic";
-  if (
-    lower.includes("applemusic") ||
-    lower.includes("appleinc.applemusic") ||
-    lower.includes("itunes")
-  ) {
-    return "applemusic";
-  }
-  return "other";
-}
-
-function getPlayerOffsetFromSettings(
-  settings: AppSettings | null,
-  key: string,
-): number {
-  if (!settings) return 0;
-  const po = settings.player_offsets;
-  if (po) {
-    if (key === "qqmusic") return po.qqmusic ?? 0;
-    if (key === "cloudmusic") return po.cloudmusic ?? 0;
-    if (key === "applemusic") return po.applemusic ?? 0;
-    if ((po.other ?? 0) !== 0) return po.other;
-  }
-  return settings.global_offset_ms ?? 0;
-}
-
-const GENERIC_ARTIST_RE =
-  /^(?:various\s*artists?|various|v\.?\s*a\.?|unknown(?:\s*artist)?|群星|华语群星|欧美群星|日本群星|日韩群星|韩国群星|纯音乐群星|网络群星|动漫群星|影视群星|合辑|未知歌手|未知艺术家|佚名)$/i;
-
-function buildCleanSearchBoxText(title: string, artist: string): string {
-  let cleanTitle = title
-    .replace(
-      /\s*[(\[（【]\s*(?:feat\.?|ft\.?|featuring|prod\.?|cv\s*[:：]|with\s+)[^)\]）】]*[)\]）】]/gi,
-      "",
-    )
-    .replace(/\s*[(（][^()（）]{3,}[)）]\s*$/, "")
-    .trim();
-  if (!cleanTitle) cleanTitle = title.trim();
-
-  const firstArtist = artist
-    .split(/[/、&,;×]/)
-    .map((part) =>
-      part.replace(/\s*[(\[（【][^)\]）】]*[)\]）】]/g, "").trim(),
-    )
-    .find((t) => t.length > 0 && !GENERIC_ARTIST_RE.test(t));
-
-  return firstArtist ? `${cleanTitle} ${firstArtist}` : cleanTitle;
-}
-
-function parseFileNameMeta(fileName: string): {
-  artist?: string;
-  title?: string;
-} {
-  const stem = fileName
-    .replace(/\.(lrc|qrc|txt)$/i, "")
-    .replace(/\s*-\s*_qm$/i, "")
-    .replace(/_qm$/i, "")
-    .replace(/\s*-\s*\d+\s*$/i, "")
-    .trim();
-  if (!stem) return {};
-  const sepIdx = stem.indexOf(" - ");
-  if (sepIdx > 0) {
-    const artist = stem.slice(0, sepIdx).trim();
-    const title = stem.slice(sepIdx + 3).trim();
-    return { artist: artist || undefined, title: title || undefined };
-  }
-  return { title: stem };
-}
 
 export default function App() {
   const [viewMode, setViewMode] = useState<"edit" | "viewing">("edit");
@@ -271,13 +192,11 @@ export default function App() {
   // Ruby inline edit modal & fonts
   const [editingRuby, setEditingRuby] = useState<EditingRubyState | null>(null);
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
-  const [coverFailed, setCoverFailed] = useState(false);
 
-  const coverSrc =
+  const rawCoverSrc =
     player?.thumbnail_data_url || playingSong?.meta.cover_url || "";
-  useEffect(() => {
-    setCoverFailed(false);
-  }, [coverSrc]);
+  const { coverSrc, coverFailed, onCoverError } = useCoverArt(rawCoverSrc);
+  const viewingWakeRef = useRef<(() => void) | null>(null);
 
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
   const activeRowRef = useRef<HTMLDivElement | null>(null);
@@ -342,6 +261,7 @@ export default function App() {
         effectiveOffsetMs: p.effective_offset_ms,
         durationMs: p.duration_ms,
       };
+      viewingWakeRef.current?.();
 
       // Only update React `player` state when metadata/playstate/duration actually changed!
       // (Live progress is tracked via `clockRef` / `displayPosMs`, eliminating constant tree re-renders!)
@@ -592,47 +512,7 @@ export default function App() {
     saveSettings({ ...settings, ui_scale: nextScale });
   };
 
-  // Ctrl + ± / 0 / Wheel zoom for Edit Mode (skipped in Viewing Mode, which has its own scaling)
-  const settingsRef = useRef<AppSettings | null>(null);
-  settingsRef.current = settings;
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (viewModeRef.current === "viewing") return;
-      if (!e.ctrlKey || e.altKey || e.shiftKey) return;
-      const cur = settingsRef.current;
-      if (!cur) return;
-      const curPct = Math.round((cur.ui_scale || 1) * 100);
-      if (e.key === "=" || e.key === "+") {
-        e.preventDefault();
-        const next = Math.min(180, curPct + 10);
-        saveSettings({ ...cur, ui_scale: Number((next / 100).toFixed(2)) });
-      } else if (e.key === "-") {
-        e.preventDefault();
-        const next = Math.max(85, curPct - 10);
-        saveSettings({ ...cur, ui_scale: Number((next / 100).toFixed(2)) });
-      } else if (e.key === "0") {
-        e.preventDefault();
-        saveSettings({ ...cur, ui_scale: 1.0 });
-      }
-    };
-    const onWheel = (e: WheelEvent) => {
-      if (viewModeRef.current === "viewing") return;
-      if (!e.ctrlKey) return;
-      e.preventDefault();
-      const cur = settingsRef.current;
-      if (!cur) return;
-      const curPct = Math.round((cur.ui_scale || 1) * 100);
-      const delta = e.deltaY < 0 ? 5 : -5;
-      const next = Math.max(85, Math.min(180, curPct + delta));
-      saveSettings({ ...cur, ui_scale: Number((next / 100).toFixed(2)) });
-    };
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("wheel", onWheel, { passive: false });
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("wheel", onWheel);
-    };
-  }, []);
+  useMainWindowZoom(settings, viewModeRef, saveSettings);
 
   const handleSearch = async () => {
     if (!searchQuery.trim()) return;
@@ -1013,8 +893,9 @@ export default function App() {
           settings={settings}
           coverSrc={coverSrc}
           coverFailed={coverFailed}
-          onCoverError={() => setCoverFailed(true)}
+          onCoverError={onCoverError}
           clockRef={clockRef}
+          wakeRef={viewingWakeRef}
           t={t}
           exiting={modeTransition === "exiting-viewing"}
           onExitViewing={handleExitViewingMode}
@@ -1041,7 +922,7 @@ export default function App() {
         progressPct={progressPct}
         coverSrc={coverSrc}
         coverFailed={coverFailed}
-        onCoverError={() => setCoverFailed(true)}
+        onCoverError={onCoverError}
         displayedSongOffset={displayedSongOffset}
         pendingSongOffset={pendingSongOffset}
         onSongOffsetChange={handleOffsetChange}
@@ -1058,166 +939,17 @@ export default function App() {
       />
 
       <main className="main-area">
-        <header
-          className="topbar"
-          data-tauri-drag-region
-          onDoubleClick={(e) => {
-            if ((e.target as HTMLElement).closest("button, input") === null) {
-              getCurrentWindow().toggleMaximize().catch(() => {});
-            }
-          }}
-        >
-          <div className="topbar-left" data-tauri-drag-region>
-            <span className="topbar-title" data-tauri-drag-region>
-              {song ? song.meta.title : t.noLyricsLoaded}
-            </span>
-            {song && <span className="badge info">{song.meta.source}</span>}
-            {song?.has_ruby_warnings && (
-              <span className="badge err">
-                <AlertTriangle size={11} /> {t.rubyNeedsFixBadge}
-              </span>
-            )}
-            {fetchStatus === "loading" && (
-              <span className="badge warn">{t.matchingBadge}</span>
-            )}
-          </div>
-
-          <div className="topbar-actions">
-            {/* Collapsible floating toolbar anchor (opens as a sleek glass overlay to the left of [<]) */}
-            <div ref={topbarToolsRef} className="topbar-tools-anchor">
-              <div
-                className={`topbar-floating-drawer ${topbarToolsOpen ? "open" : ""}`}
-              >
-                {song && (
-                  <button
-                    type="button"
-                    className="topbar-icon-btn"
-                    title={t.openSongFolderTitle}
-                    onClick={() =>
-                      invoke("open_path_in_explorer", { path: song.folder_path })
-                    }
-                  >
-                    <FolderOpen size={14} />
-                  </button>
-                )}
-                {settings && (
-                  <>
-                    <div className="pill-group" title={t.uiZoomTooltip}>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() =>
-                          setUiScalePct(
-                            Math.round((settings.ui_scale || 1) * 100) - 10,
-                          )
-                        }
-                      >
-                        A-
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        style={{ minWidth: 40, justifyContent: "center" }}
-                        title={t.uiZoomResetTooltip}
-                        onClick={() => setUiScalePct(100)}
-                      >
-                        {Math.round((settings.ui_scale || 1) * 100)}%
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() =>
-                          setUiScalePct(
-                            Math.round((settings.ui_scale || 1) * 100) + 10,
-                          )
-                        }
-                      >
-                        A+
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      className={`topbar-icon-btn ${settings.overlay.visible ? "active" : ""}`}
-                      title={`${t.overlayBtn} — ${t.overlayToggleTitle}`}
-                      onClick={() => invoke("toggle_overlay_visible")}
-                    >
-                      {settings.overlay.visible ? (
-                        <Eye size={14} />
-                      ) : (
-                        <EyeOff size={14} />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      className={`topbar-icon-btn ${settings.overlay.locked ? "active" : ""}`}
-                      title={`${settings.overlay.locked ? t.lockedBtn : t.lockBtn} — ${t.overlayLockTitle}`}
-                      onClick={() => invoke("toggle_overlay_lock")}
-                    >
-                      {settings.overlay.locked ? (
-                        <Lock size={14} />
-                      ) : (
-                        <Unlock size={14} />
-                      )}
-                    </button>
-                  </>
-                )}
-              </div>
-
-              <button
-                type="button"
-                className={`topbar-icon-btn ${topbarToolsOpen ? "active" : ""}`}
-                title={topbarToolsOpen ? t.hidePreviewBtn : t.navSettings}
-                onClick={() => setTopbarToolsOpen((v) => !v)}
-              >
-                {topbarToolsOpen ? (
-                  <ChevronRight size={15} />
-                ) : (
-                  <ChevronLeft size={15} />
-                )}
-              </button>
-            </div>
-
-            {/* Always-visible compact icon button for Viewing Mode */}
-            {settings && (
-              <button
-                type="button"
-                className="topbar-icon-btn accent"
-                title={t.switchToViewingBtn}
-                onClick={handleEnterViewingMode}
-              >
-                <Maximize2 size={14} />
-              </button>
-            )}
-
-            <div className="win-controls">
-              <button
-                type="button"
-                className="win-ctrl-btn"
-                onClick={() => getCurrentWindow().minimize().catch(() => {})}
-                aria-label="Minimize"
-              >
-                <Minus size={14} />
-              </button>
-              <button
-                type="button"
-                className="win-ctrl-btn"
-                onClick={() => getCurrentWindow().toggleMaximize().catch(() => {})}
-                aria-label="Maximize"
-              >
-                <Square size={11} />
-              </button>
-              <button
-                type="button"
-                className="win-ctrl-btn close"
-                onClick={() => getCurrentWindow().close().catch(() => {})}
-                aria-label="Close"
-              >
-                <X size={14} />
-              </button>
-            </div>
-          </div>
-        </header>
+        <MainTopbar
+          song={song}
+          settings={settings}
+          fetchStatus={fetchStatus}
+          topbarToolsOpen={topbarToolsOpen}
+          topbarToolsRef={topbarToolsRef}
+          onToggleTopbarTools={() => setTopbarToolsOpen((v) => !v)}
+          onSetUiScalePct={setUiScalePct}
+          onEnterViewingMode={handleEnterViewingMode}
+          t={t}
+        />
 
         <div ref={contentScrollRef} className="content-scroll">
           {isDetachedEditing && (tab === "lyrics" || tab === "files") && (
