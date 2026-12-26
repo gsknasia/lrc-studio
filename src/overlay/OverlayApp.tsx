@@ -101,9 +101,11 @@ export default function OverlayApp() {
   }, [locale]);
 
   const fpsLimitRef = useRef<number>(120);
+  const overlayVisibleRef = useRef<boolean>(true);
   useEffect(() => {
     fpsLimitRef.current = settings?.animation_fps_limit ?? 120;
-  }, [settings?.animation_fps_limit]);
+    overlayVisibleRef.current = settings?.overlay.visible ?? true;
+  }, [settings?.animation_fps_limit, settings?.overlay.visible]);
 
   const songRef = useRef<LoadedSong | null>(null);
   const songSyncVerRef = useRef<number>(0);
@@ -167,6 +169,10 @@ export default function OverlayApp() {
     let lastEmittedLineIdx = -2;
     let lastSeenSongVer = -1;
     const loop = (now: number) => {
+      if (document.hidden || !overlayVisibleRef.current) {
+        rafId = requestAnimationFrame(loop);
+        return;
+      }
       const limit = fpsLimitRef.current;
       if (limit > 0) {
         const minInterval = 1000 / limit;

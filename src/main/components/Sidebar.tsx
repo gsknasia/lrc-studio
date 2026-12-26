@@ -1,5 +1,6 @@
 import React from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   FileCode2,
   FolderOpen,
@@ -79,12 +80,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   return (
     <aside className="sidebar">
-      <div className="brand-bar">
-        <div className="brand-title">
+      <div
+        className="brand-bar"
+        data-tauri-drag-region
+        onDoubleClick={() => getCurrentWindow().toggleMaximize().catch(() => {})}
+      >
+        <div className="brand-title" data-tauri-drag-region>
           <span className="brand-dot" />
-          <span>LrcStudio</span>
+          <span data-tauri-drag-region>LrcStudio</span>
         </div>
-        <span className="badge info">Rust + Tauri</span>
+        <span className="badge info" data-tauri-drag-region>
+          Rust + Tauri
+        </span>
       </div>
 
       {/* Now Playing SMTC Panel */}

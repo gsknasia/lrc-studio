@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
   Eye,
@@ -8,7 +9,10 @@ import {
   FolderOpen,
   Lock,
   Maximize2,
+  Minus,
+  Square,
   Unlock,
+  X,
 } from "lucide-react";
 
 import { fmt, getMessages } from "../shared/i18n";
@@ -972,9 +976,17 @@ export default function App() {
       />
 
       <main className="main-area">
-        <header className="topbar">
-          <div className="topbar-left">
-            <span className="topbar-title">
+        <header
+          className="topbar"
+          data-tauri-drag-region
+          onDoubleClick={(e) => {
+            if ((e.target as HTMLElement).closest("button, input") === null) {
+              getCurrentWindow().toggleMaximize().catch(() => {});
+            }
+          }}
+        >
+          <div className="topbar-left" data-tauri-drag-region>
+            <span className="topbar-title" data-tauri-drag-region>
               {song ? song.meta.title : t.noLyricsLoaded}
             </span>
             {song && <span className="badge info">{song.meta.source}</span>}
@@ -1069,6 +1081,33 @@ export default function App() {
                 </div>
               </>
             )}
+
+            <div className="win-controls">
+              <button
+                type="button"
+                className="win-ctrl-btn"
+                onClick={() => getCurrentWindow().minimize().catch(() => {})}
+                aria-label="Minimize"
+              >
+                <Minus size={14} />
+              </button>
+              <button
+                type="button"
+                className="win-ctrl-btn"
+                onClick={() => getCurrentWindow().toggleMaximize().catch(() => {})}
+                aria-label="Maximize"
+              >
+                <Square size={11} />
+              </button>
+              <button
+                type="button"
+                className="win-ctrl-btn close"
+                onClick={() => getCurrentWindow().close().catch(() => {})}
+                aria-label="Close"
+              >
+                <X size={14} />
+              </button>
+            </div>
           </div>
         </header>
 

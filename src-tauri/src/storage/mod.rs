@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
 
@@ -503,9 +504,19 @@ pub fn find_local_song_folder(lyrics_dir: &Path, artist: &str, title: &str) -> O
     None
 }
 
+static NUMBERED_MIGRATION_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Run legacy folder migration at most once per process to avoid rescanning hundreds
+/// of folders on every library refresh or song save.
+fn ensure_numbered_folders_once(lyrics_dir: &Path) {
+    if !NUMBERED_MIGRATION_DONE.swap(true, Ordering::AcqRel) {
+        ensure_numbered_folders(lyrics_dir);
+    }
+}
+
 /// List all locally saved songs in `lyrics_dir`, ordered from oldest to newest by sequential number.
 pub fn list_local_songs(lyrics_dir: &Path) -> Vec<SongMeta> {
-    ensure_numbered_folders(lyrics_dir);
+    ensure_numbered_folders_once(lyrics_dir);
 
     let mut list = Vec::new();
     let Ok(entries) = fs::read_dir(lyrics_dir) else {
@@ -635,7 +646,7 @@ pub fn save_song_bundle(
     overwrite_companions: bool,
 ) -> Result<PathBuf, String> {
     let _ = fs::create_dir_all(lyrics_dir);
-    ensure_numbered_folders(lyrics_dir);
+    ensure_numbered_folders_once(lyrics_dir);
 
     // Reuse existing numbered folder if this song is already in the local library!
     let (folder_name, song_num) = if let Some(existing) =
@@ -682,21 +693,8 @@ pub fn save_song_bundle(
             |l| l.translation.as_deref(),
         );
         fs::write(&trans_path, trans_content).map_err(|e| e.to_string())?;
-    } else if !trans_path.exists() {
-        // Create an empty ready-to-translate template so user can hand it straight to AI!
-        let template = serialize_companion_lrc(
-            "LrcStudio 歌词翻译模板 — 可直接将本文件连同 lyric.lrc 交由 AI 翻译，保留 [mm:ss.xxx] 时间戳即可",
-            lines,
-            |l| {
-                if l.text.trim().is_empty() {
-                    None
-                } else {
-                    Some("")
-                }
-            },
-        );
-        // Only write template header comment + blank file if no trans yet
-        let _ = template;
+    } else if overwrite_companions && !has_any_trans && trans_path.exists() {
+        let _ = fs::remove_file(&trans_path);
     }
 
     // 4. Write ruby.lrc (inline `{漢字|かんじ}` format)
@@ -705,6 +703,8 @@ pub fn save_song_bundle(
     if has_any_ruby && (overwrite_companions || !ruby_path.exists()) {
         let ruby_content = serialize_ruby_lrc(lines);
         fs::write(&ruby_path, ruby_content).map_err(|e| e.to_string())?;
+    } else if overwrite_companions && !has_any_ruby && ruby_path.exists() {
+        let _ = fs::remove_file(&ruby_path);
     }
 
     // 5. Write roma.lrc (transliteration / romaji)
@@ -719,6 +719,8 @@ pub fn save_song_bundle(
             |l| l.romaji.as_deref(),
         );
         fs::write(&roma_path, roma_content).map_err(|e| e.to_string())?;
+    } else if overwrite_companions && !has_any_roma && roma_path.exists() {
+        let _ = fs::remove_file(&roma_path);
     }
 
     write_library_index(lyrics_dir);

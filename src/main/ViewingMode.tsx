@@ -1,5 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Eye, EyeOff, Music2, X } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Minimize2,
+  Minus,
+  Music2,
+  Square,
+  X,
+} from "lucide-react";
 
 import "./viewing.css";
 
@@ -152,7 +163,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
   const springsRef = useRef<LineSpring[]>([]);
   const initializedRef = useRef<boolean>(false);
-  const activeIdxRef = useRef<number>(-1);
+  const activeIdxRef = useRef<number>(-2);
   const jumpDeltaRef = useRef<number>(1);
   const switchAtRef = useRef<number>(performance.now());
   const hoveredIdxRef = useRef<number>(-1);
@@ -190,6 +201,17 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   }, [settings.animation_fps_limit]);
 
   const [bgReady, setBgReady] = useState(false);
+
+  // Release offscreen canvas GPU backing store immediately when leaving Viewing Mode
+  useEffect(() => {
+    return () => {
+      const canvas = bgCanvasRef.current;
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    };
+  }, []);
 
   // Pre-bake blurred album cover ONCE onto a tiny 128x128 canvas (64KB texture vs ~60MB live GPU blur!)
   useEffect(() => {
@@ -267,7 +289,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     });
   };
 
-  // Support Ctrl + Wheel inside Viewing Mode to smoothly scale main lyrics
+  // Support Ctrl + Wheel inside Viewing Mode to smoothly scale main lyrics, and Esc to exit
   useEffect(() => {
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey) return;
@@ -275,11 +297,18 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       e.stopPropagation();
       nudgeMainScale(e.deltaY < 0 ? 0.05 : -0.05);
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onExitViewing();
+      }
+    };
     window.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("wheel", onWheel, { capture: true });
+      window.removeEventListener("keydown", onKeyDown);
     };
-  }, []);
+  }, [onExitViewing]);
   const blurEnabledRef = useRef(true);
   useEffect(() => {
     blurEnabledRef.current = blurEnabled;
@@ -347,15 +376,15 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     springsRef.current = renderedLines.map((_, idx) => ({
       y: idx * 92 + 120,
       vy: 0,
-      scale: idx === 0 ? 1.06 : 0.94,
+      scale: 0.93,
       vScale: 0,
-      opacity: idx === 0 ? 1 : 0.34,
+      opacity: 0.34,
       vOpacity: 0,
-      blur: idx === 0 ? 0 : 1.5,
+      blur: 1.6,
       vBlur: 0,
     }));
     initializedRef.current = false;
-    activeIdxRef.current = -1;
+    activeIdxRef.current = -2;
     jumpDeltaRef.current = 1;
     switchAtRef.current = performance.now();
     peekIdxRef.current = null;
@@ -450,6 +479,10 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     };
 
     const tick = (now: number) => {
+      if (document.hidden) {
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
       const limit = fpsLimitRef.current;
       if (limit > 0 && lastDrawNow > 0) {
         const minInterval = 1000 / limit;
@@ -475,7 +508,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       const vp = viewportRef.current;
       const count = lines.length;
       if (vp && count > 0) {
-        const realActive = Math.max(0, findActiveLineIndex(lines, posMs));
+        const realActive = findActiveLineIndex(lines, posMs);
         let focusIdx = realActive;
         if (peekIdxRef.current) {
           if (now < peekIdxRef.current.until) {
@@ -533,7 +566,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
 
         if (focusIdx !== activeIdxRef.current) {
           jumpDeltaRef.current =
-            activeIdxRef.current < 0 ? 999 : Math.abs(focusIdx - activeIdxRef.current);
+            activeIdxRef.current < -1 ? 999 : Math.abs(focusIdx - activeIdxRef.current);
           activeIdxRef.current = focusIdx;
           switchAtRef.current = now;
         }
@@ -546,12 +579,16 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         // Adaptive vertical anchor (landscape):
         // - Compact landscape (~1024x700) -> upper-middle (~36%)
         // - Large / maximized window (>=1280x820) -> centered (~48%)
+        // During the intro before line 0 (`focusIdx === -1`), leave the focal center blank
+        // and place line 0 dimmed one slot below, gliding smoothly into place when line 0 begins!
         const wFactor = Math.max(0, Math.min(1, (shellW - 1040) / 260));
         const hFactor = Math.max(0, Math.min(1, (shellH - 700) / 140));
         const largeFactor = Math.min(wFactor, hFactor);
         const anchorRatio = 0.36 + (0.48 - 0.36) * largeFactor;
-        const anchorY = vpH * anchorRatio - (heights[focusIdx] || 76) * 0.5;
-        const baseShift = anchorY - (cumY[focusIdx] || 0);
+        const focusH = focusIdx >= 0 ? heights[focusIdx] || 76 : heights[0] || 76;
+        const anchorY = vpH * anchorRatio - focusH * 0.5;
+        const baseShift =
+          focusIdx >= 0 ? anchorY - (cumY[focusIdx] || 0) : anchorY + focusH + gap;
         const elapsedSinceSwitch = now - switchAtRef.current;
         const isFirstFrame = !initializedRef.current;
         // Disable staggered wave on large seeks (>2 lines) so lines glide in formation without crossing
@@ -662,8 +699,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
             el.classList.add("is-visible");
           }
 
-          const isRealActive = i === realActive;
-          const isFocus = i === focusIdx;
+          const isRealActive = realActive >= 0 && i === realActive;
+          const isFocus = focusIdx >= 0 && i === focusIdx;
           el.classList.toggle("is-active", isFocus);
           el.style.transform = `translate3d(0, ${sp.y.toFixed(2)}px, 0) scale(${sp.scale.toFixed(4)})`;
           el.style.opacity = sp.opacity.toFixed(3);
@@ -671,7 +708,11 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
 
           const lineSweeps = sweepElsAll[i];
           if (lineSweeps && lineSweeps.length > 0) {
-            const desiredStatus = isRealActive ? 0 : i < realActive ? 1 : -1;
+            const desiredStatus = isRealActive
+              ? 0
+              : realActive >= 0 && i < realActive
+                ? 1
+                : -1;
             if (isRealActive || sweepStatus[i] !== desiredStatus) {
               sweepStatus[i] = desiredStatus;
               for (let k = 0; k < lineSweeps.length; k++) {
@@ -807,7 +848,14 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         <div className="vm-bg-scrim" />
       </div>
 
-      {/* Collapsible Top-Right Bar (Wide / Landscape Mode): [<] expands controls, [x] exits */}
+      {/* Frameless Top Drag & Double-Click Maximize Strip */}
+      <div
+        className="vm-drag-strip"
+        data-tauri-drag-region
+        onDoubleClick={() => getCurrentWindow().toggleMaximize().catch(() => {})}
+      />
+
+      {/* Collapsible Top-Right Bar: [<] expands lyric controls, [⤡] exits Viewing Mode, [—][□][×] window controls */}
       <div className={`vm-corner-bar ${controlsOpen ? "open" : ""}`}>
         <div className={`vm-corner-drawer ${controlsOpen ? "open" : ""}`}>
           {controlButtons}
@@ -822,9 +870,34 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         </button>
         <button
           type="button"
-          className="vm-icon-btn close"
+          className="vm-icon-btn"
           title={t.switchToEditBtn}
           onClick={onExitViewing}
+        >
+          <Minimize2 size={14} />
+        </button>
+        <span className="vm-bar-sep" aria-hidden="true" />
+        <button
+          type="button"
+          className="vm-icon-btn"
+          onClick={() => getCurrentWindow().minimize().catch(() => {})}
+          aria-label="Minimize"
+        >
+          <Minus size={14} />
+        </button>
+        <button
+          type="button"
+          className="vm-icon-btn"
+          onClick={() => getCurrentWindow().toggleMaximize().catch(() => {})}
+          aria-label="Maximize"
+        >
+          <Square size={11} />
+        </button>
+        <button
+          type="button"
+          className="vm-icon-btn close"
+          onClick={() => getCurrentWindow().close().catch(() => {})}
+          aria-label="Close"
         >
           <X size={15} />
         </button>

@@ -87,6 +87,7 @@ select {
   justify-content: space-between;
   padding: 14px 16px;
   border-bottom: 1px solid var(--border);
+  user-select: none;
 }
 
 .brand-title {
@@ -524,10 +525,44 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 16px;
+  padding: 10px 12px 10px 16px;
   border-bottom: 1px solid var(--border);
   background: rgba(15, 22, 36, 0.78);
   backdrop-filter: blur(10px);
+  user-select: none;
+}
+
+.win-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 6px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+
+.win-ctrl-btn {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.win-ctrl-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text);
+}
+
+.win-ctrl-btn.close:hover {
+  background: rgba(248, 113, 113, 0.22);
+  color: #fecaca;
 }
 
 .topbar-left {

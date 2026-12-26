@@ -827,6 +827,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   { fps: 60, label: "60" },
                   { fps: 90, label: "90" },
                   { fps: 120, label: "120" },
+                  { fps: 240, label: "240" },
                   { fps: 0, label: t.fpsLimitNative },
                 ] as const
               ).map((opt) => (

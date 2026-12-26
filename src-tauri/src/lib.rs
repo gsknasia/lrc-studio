@@ -6,6 +6,7 @@ pub mod sources;
 pub mod storage;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,8 @@ pub fn run() {
         current_song: Mutex::new(None),
         last_loaded_track_key: Mutex::new(String::new()),
         fetch_status: Mutex::new("idle".to_string()),
+        track_generation: AtomicU64::new(0),
+        last_internal_write_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
     };
 
     let lock_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
@@ -426,9 +429,13 @@ pub fn run() {
                                             raw_d
                                         };
                                         *state.last_loaded_track_key.lock().unwrap() = track_key;
+                                        let gen = state
+                                            .track_generation
+                                            .fetch_add(1, Ordering::SeqCst)
+                                            + 1;
                                         let h = tick_handle.clone();
                                         tauri::async_runtime::spawn(async move {
-                                            handle_track_changed(&h, app_id, t, a, al, safe_d).await;
+                                            handle_track_changed(&h, gen, app_id, t, a, al, safe_d).await;
                                         });
                                     }
                                 }
@@ -497,6 +504,15 @@ pub fn run() {
                         std::thread::sleep(Duration::from_millis(120));
 
                         let state = watch_handle.state::<AppState>();
+                        // Skip self-generated writes from inside LrcStudio (avoids duplicate reloads & 300+ folder rescans!)
+                        if state
+                            .last_internal_write_at
+                            .lock()
+                            .map(|t| t.elapsed() < Duration::from_millis(450))
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
                         let current_folder = state
                             .current_song
                             .lock()

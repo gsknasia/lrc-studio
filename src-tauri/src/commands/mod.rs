@@ -5,8 +5,10 @@ pub use fonts::*;
 pub use window::*;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use chrono::Utc;
 use reqwest::Client;
@@ -44,6 +46,34 @@ pub struct AppState {
     pub current_song: Mutex<Option<LoadedSong>>,
     pub last_loaded_track_key: Mutex<String>,
     pub fetch_status: Mutex<String>,
+    pub track_generation: AtomicU64,
+    pub last_internal_write_at: Mutex<Instant>,
+}
+
+pub fn mark_internal_write(state: &AppState) {
+    if let Ok(mut g) = state.last_internal_write_at.lock() {
+        *g = Instant::now();
+    }
+}
+
+/// Validate a single folder name (rejects `..`, absolute paths, or nested path separators).
+fn safe_child_folder(lyrics_dir: &Path, folder_name: &str) -> Result<PathBuf, String> {
+    let mut comps = Path::new(folder_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(lyrics_dir.join(folder_name)),
+        _ => Err("非法的歌词目录名称".to_string()),
+    }
+}
+
+/// Verify that `folder_path` stays inside `lyrics_dir` (guards against arbitrary filesystem reads/writes).
+fn verify_folder_within_library(lyrics_dir: &Path, folder_path: &Path) -> Result<PathBuf, String> {
+    let canon_root = fs::canonicalize(lyrics_dir).unwrap_or_else(|_| lyrics_dir.to_path_buf());
+    let canon_target = fs::canonicalize(folder_path)
+        .map_err(|e| format!("歌曲目录不存在: {e}"))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err("拒绝访问歌词库目录之外的路径".to_string());
+    }
+    Ok(canon_target)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,6 +107,13 @@ pub fn broadcast_library_and_song(app: &AppHandle, state: &AppState, song: Optio
     *state.current_song.lock().unwrap() = song.clone();
     let _ = app.emit("song-loaded", &song);
     let _ = app.emit("library-updated", &lib);
+}
+
+/// Emit only `song-loaded` when switching to an already-existing local song
+/// (avoids re-scanning hundreds of folders and re-sending the entire library list!).
+pub fn broadcast_song_only(app: &AppHandle, state: &AppState, song: Option<LoadedSong>) {
+    *state.current_song.lock().unwrap() = song.clone();
+    let _ = app.emit("song-loaded", &song);
 }
 
 #[tauri::command]
@@ -319,7 +356,9 @@ pub async fn apply_search_candidate(
     };
 
     // Overwrite companions since user explicitly selected a new lyric source
+    mark_internal_write(&state);
     let folder = save_song_bundle(&lyrics_dir, &mut meta, &fetched.lines, true)?;
+    mark_internal_write(&state);
     let loaded = load_song_from_folder(&folder)?;
     broadcast_library_and_song(&app, &state, Some(loaded.clone()));
     Ok(loaded)
@@ -458,7 +497,9 @@ pub async fn import_local_lrc(
         cover_url: None,
     };
 
+    mark_internal_write(&state);
     let folder = save_song_bundle(&lyrics_dir, &mut meta, &lines, true)?;
+    mark_internal_write(&state);
     let loaded = load_song_from_folder(&folder)?;
     broadcast_library_and_song(&app, &state, Some(loaded.clone()));
     Ok(loaded)
@@ -468,8 +509,9 @@ fn load_target_song(
     state: &AppState,
     folder_path: Option<&str>,
 ) -> Result<(LoadedSong, PathBuf), String> {
+    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
     if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
-        let p = PathBuf::from(fp);
+        let p = verify_folder_within_library(&lyrics_dir, Path::new(fp))?;
         let song = load_song_from_folder(&p)?;
         return Ok((song, p));
     }
@@ -488,8 +530,10 @@ fn reload_after_edit(
     state: &AppState,
     folder: &Path,
 ) -> Result<LoadedSong, String> {
+    mark_internal_write(state);
     let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
     write_library_index(&lyrics_dir);
+    mark_internal_write(state);
     let reloaded = load_song_from_folder(folder)?;
     let is_playing_song = state
         .current_song
@@ -500,10 +544,7 @@ fn reload_after_edit(
         .unwrap_or(false);
 
     if is_playing_song {
-        broadcast_library_and_song(app, state, Some(reloaded.clone()));
-    } else {
-        let lib = list_local_songs(&lyrics_dir);
-        let _ = app.emit("library-updated", &lib);
+        broadcast_song_only(app, state, Some(reloaded.clone()));
     }
     Ok(reloaded)
 }
@@ -516,7 +557,7 @@ pub fn inspect_local_song(
     folder_name: String,
 ) -> Result<LoadedSong, String> {
     let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
-    let folder = lyrics_dir.join(&folder_name);
+    let folder = safe_child_folder(&lyrics_dir, &folder_name)?;
     load_song_from_folder(&folder)
 }
 
@@ -527,9 +568,9 @@ pub fn load_local_song(
     folder_name: String,
 ) -> Result<LoadedSong, String> {
     let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap().lyrics_dir);
-    let folder = lyrics_dir.join(&folder_name);
+    let folder = safe_child_folder(&lyrics_dir, &folder_name)?;
     let loaded = load_song_from_folder(&folder)?;
-    broadcast_library_and_song(&app, &state, Some(loaded.clone()));
+    broadcast_song_only(&app, &state, Some(loaded.clone()));
     Ok(loaded)
 }
 
@@ -592,6 +633,7 @@ pub async fn regenerate_ruby(
         sync_roma,
     )?;
 
+    mark_internal_write(&state);
     save_ruby_file(&folder, &song.lines)?;
     if sync_roma {
         save_roma_file(&folder, &song.lines)?;
@@ -625,6 +667,7 @@ pub async fn regenerate_single_line_ruby(
         RubyValidationStatus::Verified
     };
 
+    mark_internal_write(&state);
     save_ruby_file(&folder, &song.lines)?;
     reload_after_edit(&app, &state, &folder)
 }
@@ -667,6 +710,7 @@ pub fn regenerate_romaji(
         }
     }
 
+    mark_internal_write(&state);
     save_roma_file(&folder, &song.lines)?;
     reload_after_edit(&app, &state, &folder)
 }
@@ -714,6 +758,7 @@ pub fn update_ruby_span(
         }
     }
 
+    mark_internal_write(&state);
     save_ruby_file(&folder, &song.lines)?;
     reload_after_edit(&app, &state, &folder)
 }
@@ -732,6 +777,7 @@ pub fn export_translation_template(
     folder_path: Option<String>,
 ) -> Result<ExportTemplateResult, String> {
     let (song, folder) = load_target_song(&state, folder_path.as_deref())?;
+    mark_internal_write(&state);
     let (path, content) = export_ai_translation_template(&folder, &song.meta, &song.lines)?;
     let reloaded = reload_after_edit(&app, &state, &folder).ok();
     Ok(ExportTemplateResult {
@@ -749,6 +795,7 @@ pub fn set_song_offset(
     folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
     let (_, folder) = load_target_song(&state, folder_path.as_deref())?;
+    mark_internal_write(&state);
     update_song_offset(&folder, offset_ms)?;
     reload_after_edit(&app, &state, &folder)
 }
@@ -842,13 +889,17 @@ pub fn save_raw_companion_file(
 ) -> Result<LoadedSong, String> {
     let (_, folder) = load_target_song(&state, folder_path.as_deref())?;
     let path = resolve_companion_path(&folder.to_string_lossy(), &file_kind)?;
+    mark_internal_write(&state);
     fs::write(&path, content).map_err(|e| format!("写入文件失败: {e}"))?;
     reload_after_edit(&app, &state, &folder)
 }
 
 /// Auto-load or auto-fetch lyrics when the monitored player switches to a new track.
+/// Guarded by `generation` so slow in-flight network fetches from a previously skipped song
+/// can NEVER overwrite the currently playing song!
 pub async fn handle_track_changed(
     app: &AppHandle,
+    generation: u64,
     source_app_id: String,
     title: String,
     artist: String,
@@ -856,17 +907,25 @@ pub async fn handle_track_changed(
     duration_ms: u64,
 ) {
     let state = app.state::<AppState>();
+    let is_current = || state.track_generation.load(Ordering::SeqCst) == generation;
     let settings = state.settings.lock().unwrap().clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
 
     // 1. Always check local library first (user/AI edits take highest priority!)
     if let Some(folder) = find_local_song_folder(&lyrics_dir, &artist, &title) {
         if let Ok(loaded) = load_song_from_folder(&folder) {
+            if !is_current() {
+                return;
+            }
             *state.fetch_status.lock().unwrap() = "ready".to_string();
             let _ = app.emit("song-status", "ready");
-            broadcast_library_and_song(app, &state, Some(loaded));
+            broadcast_song_only(app, &state, Some(loaded));
             return;
         }
+    }
+
+    if !is_current() {
+        return;
     }
 
     // 2. Clear previous song's lyrics immediately so old lyrics NEVER keep playing on the new track!
@@ -886,6 +945,10 @@ pub async fn handle_track_changed(
     )
     .await;
     append_search_log(&state.data_root, &outcome.diagnostic_log);
+
+    if !is_current() {
+        return;
+    }
 
     match outcome.result {
         Ok(mut fetched) => {
@@ -932,9 +995,16 @@ pub async fn handle_track_changed(
                 cover_url: fetched.cover_url,
             };
 
-            match save_song_bundle(&lyrics_dir, &mut meta, &fetched.lines, false)
-                .and_then(|folder| load_song_from_folder(&folder))
-            {
+            mark_internal_write(&state);
+            let saved = save_song_bundle(&lyrics_dir, &mut meta, &fetched.lines, false)
+                .and_then(|folder| load_song_from_folder(&folder));
+            mark_internal_write(&state);
+
+            if !is_current() {
+                return;
+            }
+
+            match saved {
                 Ok(loaded) => {
                     *state.fetch_status.lock().unwrap() = "ready".to_string();
                     let _ = app.emit("song-status", "ready");
@@ -944,14 +1014,14 @@ pub async fn handle_track_changed(
                     let msg = format!("error: {err}");
                     *state.fetch_status.lock().unwrap() = msg.clone();
                     let _ = app.emit("song-status", msg);
-                    broadcast_library_and_song(app, &state, None);
+                    broadcast_song_only(app, &state, None);
                 }
             }
         }
         Err(_) => {
             *state.fetch_status.lock().unwrap() = "not_found".to_string();
             let _ = app.emit("song-status", "not_found");
-            broadcast_library_and_song(app, &state, None);
+            broadcast_song_only(app, &state, None);
         }
     }
 }
