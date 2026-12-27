@@ -45,6 +45,18 @@
   display: flex;
   gap: 10px;
   align-items: center;
+  border-radius: 10px;
+  transition: background 0.16s ease;
+}
+
+.np-header.clickable {
+  cursor: pointer;
+  margin: -4px;
+  padding: 4px;
+}
+
+.np-header.clickable:hover {
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .np-cover {

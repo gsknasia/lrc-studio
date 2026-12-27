@@ -89,6 +89,7 @@ pub fn run() {
             commands::import_local_lrc,
             commands::inspect_local_song,
             commands::load_local_song,
+            commands::reset_to_playing_track,
             commands::list_local_library,
             commands::regenerate_ruby,
             commands::regenerate_single_line_ruby,

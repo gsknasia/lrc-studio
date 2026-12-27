@@ -1,6 +1,6 @@
 import React from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { FolderOpen, Upload, X } from "lucide-react";
+import { Ban, FolderOpen, Upload, X } from "lucide-react";
 
 import { fmt, type Messages } from "../../shared/i18n";
 import type { LoadedSong, PlayerSnapshot } from "../../shared/types";
@@ -35,6 +35,7 @@ interface FilesTabProps {
   onFileUpload: (e: React.ChangeEvent<HTMLInputElement>) => void;
   importBusy: boolean;
   onImportLrc: () => void;
+  onMarkImportNoLyrics: () => void;
   t: Messages;
 }
 
@@ -65,6 +66,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   onFileUpload,
   importBusy,
   onImportLrc,
+  onMarkImportNoLyrics,
   t,
 }) => {
   const activeImportVal =
@@ -256,9 +258,18 @@ export const FilesTab: React.FC<FilesTabProps> = ({
           style={{
             display: "flex",
             justifyContent: "flex-end",
+            gap: 8,
             marginTop: 10,
           }}
         >
+          <button
+            type="button"
+            className="btn"
+            disabled={!(importTitle.trim() || player?.title)}
+            onClick={onMarkImportNoLyrics}
+          >
+            <Ban size={14} /> {t.markNoLyricsBtn}
+          </button>
           <button className="btn primary" onClick={onImportLrc}>
             <Upload size={14} /> {t.importAndSaveBtn}
           </button>

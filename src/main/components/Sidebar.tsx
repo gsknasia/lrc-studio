@@ -45,6 +45,8 @@ interface SidebarProps {
   onGlobalOffsetChange: (delta: number) => void;
   playingLibRowRef: React.MutableRefObject<HTMLDivElement | null>;
   jumpFlash: boolean;
+  canReturnToPlaying: boolean;
+  onReturnToPlaying: () => void;
   onJumpToPlaying: () => void;
   onInspectLocalSong: (folderName: string) => void;
   onPlayLocalSong: (folderName: string) => void;
@@ -177,6 +179,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onGlobalOffsetChange,
   playingLibRowRef,
   jumpFlash,
+  canReturnToPlaying,
+  onReturnToPlaying,
   onJumpToPlaying,
   onInspectLocalSong,
   onPlayLocalSong,
@@ -204,7 +208,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Now Playing SMTC Panel */}
       <div className="now-playing">
-        <div className="np-header">
+        <div
+          className={`np-header${canReturnToPlaying ? " clickable" : ""}`}
+          title={canReturnToPlaying ? t.returnToPlayingBtn : undefined}
+          onClick={() => canReturnToPlaying && onReturnToPlaying()}
+        >
           <div className="np-cover">
             {coverSrc && !coverFailed ? (
               <img
@@ -374,8 +382,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               className="btn sm"
-              disabled={!playingSong}
-              title={t.jumpToPlayingTitle}
+              disabled={!playingSong && !canReturnToPlaying}
+              title={canReturnToPlaying ? t.returnToPlayingBtn : t.jumpToPlayingTitle}
               onClick={onJumpToPlaying}
             >
               <LocateFixed size={12} />

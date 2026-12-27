@@ -173,21 +173,6 @@ export const LyricsTab: React.FC<LyricsTabProps> = ({
         </div>
       </div>
 
-      {song.meta.no_lyrics && (
-        <div className="warning-banner" style={{ borderColor: "rgba(56, 249, 215, 0.3)", background: "rgba(56, 249, 215, 0.08)" }}>
-          <span>
-            <Ban
-              size={14}
-              style={{ verticalAlign: "middle", marginRight: 6 }}
-            />
-            <b>{t.noLyricsBannerTitle}</b> — {t.noLyricsBannerDesc}
-          </span>
-          <button className="btn sm" onClick={() => onToggleNoLyrics(false)}>
-            {t.unmarkNoLyricsBtn}
-          </button>
-        </div>
-      )}
-
       {song.has_ruby_warnings && (
         <div className="warning-banner">
           <span>

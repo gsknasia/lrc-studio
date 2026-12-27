@@ -102,6 +102,8 @@ export default function App() {
   const [player, setPlayer] = useState<PlayerSnapshot | null>(null);
   const [playingSong, setPlayingSong] = useState<LoadedSong | null>(null);
   const [editingSong, setEditingSong] = useState<LoadedSong | null>(null);
+  const [manualPlayingOverride, setManualPlayingOverride] = useState(false);
+  const lastMetaTrackRef = useRef<string>("");
   const [localSongs, setLocalSongs] = useState<SongMeta[]>([]);
   const [fetchStatus, setFetchStatus] = useState("idle");
   const [displayPosMs, setDisplayPosMs] = useState(0);
@@ -161,6 +163,7 @@ export default function App() {
     editingSong &&
       (!playingSong || editingSong.folder_path !== playingSong.folder_path),
   );
+  const canReturnToPlaying = isDetachedEditing || manualPlayingOverride;
   const editingSongRef = useRef<LoadedSong | null>(null);
   useEffect(() => {
     editingSongRef.current = editingSong;
@@ -241,8 +244,19 @@ export default function App() {
   const flashTimer = useRef<number | null>(null);
   const [jumpFlash, setJumpFlash] = useState(false);
 
-  const handleJumpToPlayingInLibrary = () => {
-    if (!playingSong) return;
+  const handleReturnToPlaying = async () => {
+    setEditingSong(null);
+    if (manualPlayingOverride) {
+      setManualPlayingOverride(false);
+      await invoke("reset_to_playing_track").catch(() => {});
+    }
+  };
+
+  const handleJumpToPlayingInLibrary = async () => {
+    if (isDetachedEditing || manualPlayingOverride) {
+      await handleReturnToPlaying();
+    }
+    if (!playingSongRef.current) return;
     playingLibRowRef.current?.scrollIntoView({
       behavior: "smooth",
       block: "center",
@@ -351,6 +365,11 @@ export default function App() {
 
     const uMeta = listen<PlayerSnapshot>("player-meta-updated", (ev) => {
       setPlayer(ev.payload);
+      const trackKey = `${ev.payload.title}\0${ev.payload.artist}`;
+      if (trackKey !== lastMetaTrackRef.current) {
+        lastMetaTrackRef.current = trackKey;
+        setManualPlayingOverride(false);
+      }
       if (ev.payload.title) {
         setSearchQuery(
           buildCleanSearchBoxText(ev.payload.title, ev.payload.artist),
@@ -801,9 +820,38 @@ export default function App() {
       const reloaded = await invoke<LoadedSong>("set_song_no_lyrics", {
         noLyrics: next,
         folderPath: song?.folder_path ?? null,
+        title: null,
+        artist: null,
       });
       syncAfterEdit(reloaded);
       showToast(next ? t.toastMarkedNoLyrics : t.toastUnmarkedNoLyrics);
+    } catch (e) {
+      showToast(fmt(t.toastNoLyricsFailed, { err: String(e) }));
+    }
+  };
+
+  const handleMarkImportNoLyrics = async () => {
+    const title = (importTitle.trim() || player?.title || "").trim();
+    const artist = (importArtist.trim() || player?.artist || "").trim();
+    if (!title) return;
+    try {
+      const reloaded = await invoke<LoadedSong>("set_song_no_lyrics", {
+        noLyrics: true,
+        folderPath: null,
+        title,
+        artist,
+      });
+      const matchesPlayer =
+        Boolean(player?.title) &&
+        player!.title.trim().toLowerCase() === title.toLowerCase();
+      if (matchesPlayer) {
+        setEditingSong(null);
+        setManualPlayingOverride(false);
+      } else {
+        setEditingSong(reloaded);
+      }
+      showToast(t.toastMarkedNoLyrics);
+      setTab("lyrics");
     } catch (e) {
       showToast(fmt(t.toastNoLyricsFailed, { err: String(e) }));
     }
@@ -1030,6 +1078,11 @@ export default function App() {
     invoke<LoadedSong>("load_local_song", { folderName })
       .then((loaded) => {
         setEditingSong(null);
+        const matchesPlayer =
+          Boolean(player?.title) &&
+          loaded.meta.title.trim().toLowerCase() ===
+            player!.title.trim().toLowerCase();
+        setManualPlayingOverride(Boolean(player?.connected && player.title && !matchesPlayer));
         showToast(fmt(t.toastSwitchedOverlay, { title: loaded.meta.title }));
       })
       .catch((err) =>
@@ -1103,6 +1156,8 @@ export default function App() {
         onGlobalOffsetChange={handlePlayerGlobalOffsetChange}
         playingLibRowRef={playingLibRowRef}
         jumpFlash={jumpFlash}
+        canReturnToPlaying={canReturnToPlaying}
+        onReturnToPlaying={handleReturnToPlaying}
         onJumpToPlaying={handleJumpToPlayingInLibrary}
         onInspectLocalSong={handleInspectLocalSong}
         onPlayLocalSong={handlePlayLocalSong}
@@ -1123,22 +1178,25 @@ export default function App() {
         />
 
         <div ref={contentScrollRef} className="content-scroll">
-          {isDetachedEditing && (tab === "lyrics" || tab === "files") && (
-            <div className="detached-banner">
-              <span>
-                {fmt(t.detachedEditingHint, {
-                  title: playingSong?.meta.title || player?.title || "—",
-                })}
-              </span>
-              <button
-                type="button"
-                className="btn sm primary"
-                onClick={() => setEditingSong(null)}
-              >
-                {t.returnToPlayingBtn}
-              </button>
-            </div>
-          )}
+          {canReturnToPlaying &&
+            (tab === "lyrics" || tab === "files" || tab === "search") && (
+              <div className="detached-banner">
+                <span>
+                  {fmt(t.detachedEditingHint, {
+                    title: manualPlayingOverride
+                      ? player?.title || "—"
+                      : playingSong?.meta.title || player?.title || "—",
+                  })}
+                </span>
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  onClick={handleReturnToPlaying}
+                >
+                  {t.returnToPlayingBtn}
+                </button>
+              </div>
+            )}
 
           {tab === "lyrics" && (
             <LyricsTab
@@ -1207,6 +1265,7 @@ export default function App() {
               onFileUpload={handleFileUpload}
               importBusy={importBusy}
               onImportLrc={handleImportLrc}
+              onMarkImportNoLyrics={handleMarkImportNoLyrics}
               t={t}
             />
           )}

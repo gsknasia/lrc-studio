@@ -9,9 +9,9 @@ use crate::commands::{
 };
 use crate::model::{AppSettings, LoadedSong, SongMeta};
 use crate::storage::{
-    create_no_lyrics_song, list_local_songs, load_song_from_folder, save_settings,
-    search_log_path, update_song_no_lyrics, update_song_offset, LYRIC_FILE, ROMA_FILE, RUBY_FILE,
-    TRANS_FILE,
+    create_no_lyrics_song, find_local_song_folder, list_local_songs, load_song_from_folder,
+    save_settings, search_log_path, update_song_no_lyrics, update_song_offset, LYRIC_FILE,
+    ROMA_FILE, RUBY_FILE, TRANS_FILE,
 };
 
 /// Inspect a saved song in the Main Window for viewing/editing WITHOUT changing
@@ -58,27 +58,137 @@ pub fn set_song_offset(
     reload_after_edit(&app, &state, &folder)
 }
 
+/// Reset `current_song` back to the locally stored song matching the current SMTC playing track
+/// (or `None` if the playing track has no local lyrics yet). Used when returning from a manually
+/// loaded library song without waiting for a new track change.
+#[tauri::command]
+pub fn reset_to_playing_track(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<LoadedSong>, String> {
+    let snap = state.player.snapshot_light();
+    if !snap.connected || snap.title.trim().is_empty() {
+        *state
+            .fetch_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = "idle".to_string();
+        let _ = app.emit("song-status", "idle");
+        broadcast_song_only(&app, &state, None);
+        return Ok(None);
+    }
+
+    let lyrics_dir = PathBuf::from(
+        &state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lyrics_dir,
+    );
+    if let Some(folder) = find_local_song_folder(&lyrics_dir, &snap.artist, &snap.title) {
+        if let Ok(loaded) = load_song_from_folder(&folder) {
+            *state
+                .fetch_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = "ready".to_string();
+            let _ = app.emit("song-status", "ready");
+            broadcast_song_only(&app, &state, Some(loaded.clone()));
+            return Ok(Some(loaded));
+        }
+    }
+
+    *state
+        .fetch_status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = "not_found".to_string();
+    let _ = app.emit("song-status", "not_found");
+    broadcast_song_only(&app, &state, None);
+    Ok(None)
+}
+
 /// Mark or unmark a song as having no lyrics (e.g. instrumental tracks).
-/// Works both on already-loaded/library songs and on currently playing tracks not yet in the library.
+/// Works on already-loaded/library songs, explicit title/artist from the import form,
+/// and currently playing tracks not yet in the library.
 #[tauri::command]
 pub fn set_song_no_lyrics(
     app: AppHandle,
     state: State<'_, AppState>,
     no_lyrics: bool,
     folder_path: Option<String>,
+    title: Option<String>,
+    artist: Option<String>,
 ) -> Result<LoadedSong, String> {
-    let has_target = folder_path
+    let explicit_folder = folder_path
         .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-        || state
-            .current_song
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_title = title.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    if has_target {
-        let (_, folder) = load_target_song(&state, folder_path.as_deref())?;
+    if let Some(target_folder) = explicit_folder {
+        let (_, folder) = load_target_song(&state, Some(target_folder))?;
+        mark_internal_write(&state);
+        update_song_no_lyrics(&folder, no_lyrics)?;
+        let reloaded = reload_after_edit(&app, &state, &folder)?;
+        let lyrics_dir = PathBuf::from(
+            &state
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lyrics_dir,
+        );
+        let lib = list_local_songs(&lyrics_dir);
+        let _ = app.emit_to("main", "library-updated", &lib);
+        return Ok(reloaded);
+    }
+
+    if let Some(raw_title) = explicit_title {
+        if !no_lyrics {
+            return Err("当前未加载任何歌曲".to_string());
+        }
+        let raw_artist = artist.as_deref().map(str::trim).unwrap_or("");
+        let snap = state.player.snapshot_light();
+        let matches_player = !snap.title.trim().is_empty()
+            && snap.title.trim().eq_ignore_ascii_case(raw_title)
+            && (raw_artist.is_empty()
+                || snap.artist.trim().is_empty()
+                || snap.artist.trim().eq_ignore_ascii_case(raw_artist));
+        let (album, duration_ms) = if matches_player {
+            (snap.album.as_str(), snap.duration_ms)
+        } else {
+            ("", 0)
+        };
+        let lyrics_dir = PathBuf::from(
+            &state
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lyrics_dir,
+        );
+        mark_internal_write(&state);
+        let folder = create_no_lyrics_song(&lyrics_dir, raw_title, raw_artist, album, duration_ms)?;
+        mark_internal_write(&state);
+        let loaded = load_song_from_folder(&folder)?;
+        if matches_player {
+            *state
+                .fetch_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = "ready".to_string();
+            let _ = app.emit("song-status", "ready");
+            broadcast_library_and_song(&app, &state, Some(loaded.clone()));
+        } else {
+            let lib = list_local_songs(&lyrics_dir);
+            let _ = app.emit_to("main", "library-updated", &lib);
+        }
+        return Ok(loaded);
+    }
+
+    let has_current = state
+        .current_song
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+
+    if has_current {
+        let (_, folder) = load_target_song(&state, None)?;
         mark_internal_write(&state);
         update_song_no_lyrics(&folder, no_lyrics)?;
         let reloaded = reload_after_edit(&app, &state, &folder)?;
