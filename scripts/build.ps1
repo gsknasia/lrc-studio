@@ -5,7 +5,9 @@ if (Test-Path "$root\.cargo\bin") {
 }
 Set-Location $root
 npm.cmd run build
-cargo build --release --features custom-protocol --manifest-path "$root\src-tauri\Cargo.toml"
+if ($LASTEXITCODE -ne 0) { throw "Frontend build failed ($LASTEXITCODE)" }
+cargo build --locked --release --features custom-protocol --manifest-path "$root\src-tauri\Cargo.toml"
+if ($LASTEXITCODE -ne 0) { throw "Rust build failed ($LASTEXITCODE)" }
 
 $releaseDir = "$root\src-tauri\target\release"
 Write-Host "Built standalone release binary at: $releaseDir\lrc-studio.exe" -ForegroundColor Green

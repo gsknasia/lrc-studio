@@ -1,10 +1,11 @@
+use crate::matching::{artist::lead_agreement,versions_agree};
 use std::time::Duration;
 
 use reqwest::Client;
 use serde_json::Value;
 
 use super::{
-    artist_match_ratio, clean_title_for_search, extract_artist_tokens, normalize_key,
+    clean_title_for_search, extract_artist_tokens, normalize_key,
     title_similarity,
 };
 
@@ -159,6 +160,19 @@ async fn itunes_lookup(client: &Client, track_id: u64, country: &str) -> Option<
     parse_itunes_results(&val).into_iter().next()
 }
 
+fn catalog_match(title: &str, artist: &str, ms: u64, t: &ItunesTrack) -> bool {
+    let sim = title_similarity(title, &t.title);
+    let tight = ms > 0 && t.duration_ms > 0 && ms.abs_diff(t.duration_ms) <= 2000;
+    versions_agree(title, &t.title, ms, t.duration_ms)
+        && !is_unwanted_cover_or_alt(title, &t.title)
+        && duration_compatible(ms, t.duration_ms)
+        && match lead_agreement(artist, &t.artist, &[]) {
+            Some(true) => sim >= 0.60,
+            Some(false) => false,
+            None => tight && sim >= 0.80,
+        }
+}
+
 fn duration_compatible(expected_ms: u64, cand_ms: u64) -> bool {
     if expected_ms == 0 || cand_ms == 0 {
         return true;
@@ -236,18 +250,13 @@ pub async fn resolve_original_metadata(
     let matched_us_id = us_list
         .iter()
         .filter(|t| {
-            !is_unwanted_cover_or_alt(title, &t.title)
-                && duration_compatible(duration_ms, t.duration_ms)
-                && title_similarity(title, &t.title) >= 0.55
-                && artist_match_ratio(artist, title, &t.artist, &t.title, &[])
-                    .map(|r| r > 0.0)
-                    .unwrap_or(true)
+            catalog_match(title, artist, duration_ms, t)
         })
         .min_by_key(|t| {
             if duration_ms > 0 && t.duration_ms > 0 {
                 duration_ms.abs_diff(t.duration_ms)
             } else {
-                0
+                u64::MAX
             }
         })
         .map(|t| t.track_id);
@@ -260,7 +269,9 @@ pub async fn resolve_original_metadata(
 
         for (sf, opt) in [("jp-lookup", lk_jp), ("cn-lookup", lk_cn)] {
             if let Some(t) = opt {
-                if duration_compatible(duration_ms, t.duration_ms)
+                if t.track_id == tid
+                    && versions_agree(title, &t.title, duration_ms, t.duration_ms)
+                    && duration_compatible(duration_ms, t.duration_ms)
                     && is_meaningful_resolution(title, artist, &t)
                 {
                     let cjk_core = extract_cjk_core(&t.title);
@@ -283,23 +294,13 @@ pub async fn resolve_original_metadata(
     let best_jp = jp_list
         .into_iter()
         .filter(|t| {
-            let artist_ok = artist_match_ratio(artist, title, &t.artist, &t.title, &[])
-                .map(|r| r > 0.0)
-                .unwrap_or(true);
-            let tight_dur = duration_ms > 0
-                && t.duration_ms > 0
-                && duration_ms.abs_diff(t.duration_ms) <= 2000;
-            let title_ok = title_similarity(title, &t.title) >= 0.55;
-            !is_unwanted_cover_or_alt(title, &t.title)
-                && is_meaningful_resolution(title, artist, t)
-                && ((artist_ok && duration_compatible(duration_ms, t.duration_ms))
-                    || (tight_dur && title_ok))
+            catalog_match(title, artist, duration_ms, t) && is_meaningful_resolution(title,artist,t)
         })
         .min_by_key(|t| {
             if duration_ms > 0 && t.duration_ms > 0 {
                 duration_ms.abs_diff(t.duration_ms)
             } else {
-                0
+                u64::MAX
             }
         });
 
@@ -332,4 +333,19 @@ mod tests {
         assert_eq!(extract_cjk_core("Gurenge / 紅蓮華"), "紅蓮華");
         assert_eq!(extract_cjk_core("アイドル"), "アイドル");
     }
+}
+
+#[test]
+fn jp_fallback_does_not_accept_shared_title_or_artist_alone() {
+    let mut t = ItunesTrack {
+        track_id: 1,
+        title: "Blush".into(),
+        artist: "Maika".into(),
+        album: String::new(),
+        duration_ms: 180000,
+    };
+    assert!(!catalog_match("Blush", "AIKA", 180000, &t));
+    t.artist = "AIKA".into();
+    assert!(catalog_match("Blush", "AIKA", 180000, &t));
+    assert!(!catalog_match("Different", "AIKA", 180000, &t));
 }

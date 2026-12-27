@@ -1,3 +1,4 @@
+use crate::matching::{gate::*,decision::select_recording};
 pub mod apple_resolve;
 pub mod lrclib;
 pub mod netease;
@@ -23,7 +24,7 @@ pub struct FetchedLyrics {
     pub artist: String,
     pub album: String,
     pub duration_ms: u64,
-    pub offset_ms: i64,
+    pub offset_ms: Option<i64>,
     pub lyric_type: LyricType,
     pub lines: Vec<LyricLine>,
     pub cover_url: Option<String>,
@@ -229,100 +230,6 @@ pub fn build_smart_queries(title: &str, artist: &str, album: &str) -> Vec<String
         .collect()
 }
 
-const MIN_AUTO_MATCH_SCORE: f64 = 58.0;
-const MIN_AUTO_TITLE_SIM: f64 = 0.60;
-const MAX_AUTO_DURATION_DIFF_MS: u64 = 15_000;
-const MAX_AUTO_DURATION_DIFF_ALBUM_MISMATCH_MS: u64 = 8_000;
-
-fn candidate_best_title_sim(accepted_titles: &[String], cand: &SearchCandidate) -> f64 {
-    let mut best = 0.0f64;
-    for exp in accepted_titles {
-        best = best.max(title_similarity(exp, &cand.title));
-        for alias in &cand.title_aliases {
-            if !alias.trim().is_empty() {
-                best = best.max(title_similarity(exp, alias));
-            }
-        }
-    }
-    best
-}
-
-fn candidate_best_artist_match(
-    accepted_pairs: &[(String, String)],
-    cand: &SearchCandidate,
-) -> Option<f64> {
-    let mut saw_expected = false;
-    let mut best = 0.0f64;
-    for (exp_artist, exp_title) in accepted_pairs {
-        if let Some(ratio) = artist_match_ratio(
-            exp_artist,
-            exp_title,
-            &cand.artist,
-            &cand.title,
-            &cand.artist_aliases,
-        ) {
-            saw_expected = true;
-            if ratio > best {
-                best = ratio;
-            }
-        }
-    }
-    saw_expected.then_some(best)
-}
-
-/// Strict anti-mismatch gate for automatic lyric fetching:
-/// - Rejects low score or low title similarity
-/// - HARD-REJECTS candidates with mismatched artist whenever the track has a non-generic artist
-/// - HARD-REJECTS candidates whose duration differs significantly (>15s, or >8s when albums differ)
-/// - When the playing track has only a generic/empty artist ("Various Artists" / "群星"), requires
-///   high title similarity plus album or tight duration agreement
-pub(crate) fn passes_auto_match_gate(
-    cand: &SearchCandidate,
-    accepted_titles: &[String],
-    accepted_pairs: &[(String, String)],
-    expected_album: &str,
-    expected_duration_ms: u64,
-) -> bool {
-    if cand.source != "qqmusic" && cand.source != "netease" {
-        return false;
-    }
-    if cand.score < MIN_AUTO_MATCH_SCORE {
-        return false;
-    }
-
-    let t_sim = candidate_best_title_sim(accepted_titles, cand);
-    if t_sim < MIN_AUTO_TITLE_SIM {
-        return false;
-    }
-
-    let primary_title = accepted_titles.first().map(String::as_str).unwrap_or("");
-    let album_status = album_match_status(expected_album, &cand.album, primary_title);
-
-    if expected_duration_ms > 0 && cand.duration_ms > 0 {
-        let diff = expected_duration_ms.abs_diff(cand.duration_ms);
-        let max_diff = if album_status == Some(false) {
-            MAX_AUTO_DURATION_DIFF_ALBUM_MISMATCH_MS
-        } else {
-            MAX_AUTO_DURATION_DIFF_MS
-        };
-        if diff > max_diff {
-            return false;
-        }
-    }
-
-    match candidate_best_artist_match(accepted_pairs, cand) {
-        Some(ratio) => ratio > 0.0,
-        None => {
-            // Expected artist is empty or a generic placeholder ("Various Artists", "群星"):
-            // require strong title match + score + (album match or tight duration match).
-            let dur_tight = expected_duration_ms > 0
-                && cand.duration_ms > 0
-                && expected_duration_ms.abs_diff(cand.duration_ms) <= 3500;
-            cand.score >= 70.0 && t_sim >= 0.80 && (album_status == Some(true) || dur_tight)
-        }
-    }
-}
-
 /// Automatic fast waterfall fetch targeting QQ Music & NetEase Cloud Music,
 /// with automatic Apple Music / iTunes cross-region canonical title resolution when
 /// non-origin storefronts emit translated or romanized English metadata.
@@ -393,7 +300,8 @@ pub async fn auto_fetch_best_with_options(
     dedup_and_sort_candidates(&mut all_candidates);
 
     let best_after_p1 = all_candidates
-        .first()
+        .iter()
+        .find(|c| passes_auto_match_gate(c, &accepted_titles, &accepted_pairs, album, duration_ms))
         .map(|c| c.score)
         .unwrap_or(f64::NEG_INFINITY);
 
@@ -542,10 +450,28 @@ pub async fn auto_fetch_best_with_options(
     }
 
     // Strict anti-mismatch filter: NEVER auto-select different-artist or wrong-duration tracks!
-    let verified: Vec<&SearchCandidate> = all_candidates
+    let eligible: Vec<_> = all_candidates
         .iter()
-        .filter(|c| passes_auto_match_gate(c, &accepted_titles, &accepted_pairs, album, duration_ms))
+        .filter(
+            |c| match check_match(c, &accepted_titles, &accepted_pairs, album, duration_ms) {
+                Ok(()) => true,
+                Err(reason) => {
+                    log.push_str(&format!(
+                        "Rejected [{}:{}]: {reason}\n",
+                        c.source, c.source_id
+                    ));
+                    false
+                }
+            },
+        )
         .collect();
+    let Some(verified) = select_recording(&eligible) else {
+        log.push_str("Result: AMBIGUOUS (conflicting recordings within 5 points)\n");
+        return AutoFetchOutcome {
+            result: Err("存在多个相近版本，请手动选择歌词".into()),
+            diagnostic_log: log,
+        };
+    };
 
     if verified.is_empty() {
         log.push_str(&format!(

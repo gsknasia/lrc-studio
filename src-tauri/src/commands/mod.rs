@@ -1,3 +1,5 @@
+mod lifecycle;
+pub use lifecycle::*;
 pub mod annotate;
 pub mod fonts;
 pub mod library;

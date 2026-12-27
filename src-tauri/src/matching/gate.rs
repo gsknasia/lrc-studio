@@ -1,0 +1,158 @@
+use super::{
+    artist::{artist_match_ratio, lead_agreement},
+    scoring::{album_match_status, title_similarity},
+    versions_agree,
+};
+use crate::model::SearchCandidate;
+pub(crate) const MIN_AUTO_MATCH_SCORE: f64 = 58.0;
+pub(crate) const MIN_AUTO_TITLE_SIM: f64 = 0.60;
+pub(crate) const MAX_AUTO_DURATION_DIFF_MS: u64 = 15_000;
+pub(crate) const MAX_AUTO_DURATION_DIFF_ALBUM_MISMATCH_MS: u64 = 8_000;
+
+pub(crate) fn candidate_best_title_sim(accepted_titles: &[String], cand: &SearchCandidate) -> f64 {
+    let mut best = 0.0f64;
+    for exp in accepted_titles {
+        best = best.max(title_similarity(exp, &cand.title));
+        for alias in &cand.title_aliases {
+            if !alias.trim().is_empty() {
+                best = best.max(title_similarity(exp, alias));
+            }
+        }
+    }
+    best
+}
+
+pub(crate) fn candidate_best_artist_match(
+    accepted_pairs: &[(String, String)],
+    cand: &SearchCandidate,
+) -> Option<f64> {
+    let mut saw_expected = false;
+    let mut best = 0.0f64;
+    for (exp_artist, exp_title) in accepted_pairs {
+        if let Some(ratio) = artist_match_ratio(
+            exp_artist,
+            exp_title,
+            &cand.artist,
+            &cand.title,
+            &cand.artist_aliases,
+        ) {
+            saw_expected = true;
+            if ratio > best {
+                best = ratio;
+            }
+        }
+    }
+    saw_expected.then_some(best)
+}
+
+/// Strict anti-mismatch gate for automatic lyric fetching:
+/// - Rejects low score or low title similarity
+/// - HARD-REJECTS candidates with mismatched artist whenever the track has a non-generic artist
+/// - HARD-REJECTS candidates whose duration differs significantly (>15s, or >8s when albums differ)
+/// - When the playing track has only a generic/empty artist ("Various Artists" / "群星"), requires
+///   high title similarity plus album or tight duration agreement
+pub(crate) fn passes_auto_match_gate(
+    cand: &SearchCandidate,
+    accepted_titles: &[String],
+    accepted_pairs: &[(String, String)],
+    expected_album: &str,
+    expected_duration_ms: u64,
+) -> bool {
+    check_match(
+        cand,
+        accepted_titles,
+        accepted_pairs,
+        expected_album,
+        expected_duration_ms,
+    )
+    .is_ok()
+}
+
+pub(crate) fn check_match(
+    cand: &SearchCandidate,
+    accepted_titles: &[String],
+    accepted_pairs: &[(String, String)],
+    expected_album: &str,
+    expected_duration_ms: u64,
+) -> Result<(), &'static str> {
+    if !matches!(cand.source.as_str(), "qqmusic" | "netease") {
+        return Err("unsupported source");
+    }
+    if !cand.score.is_finite() || cand.score < MIN_AUTO_MATCH_SCORE {
+        return Err("low score");
+    }
+    let title = accepted_titles.first().ok_or("missing title")?;
+    if !versions_agree(title, &cand.title, expected_duration_ms, cand.duration_ms) {
+        return Err("version conflict");
+    }
+    let t_sim = candidate_best_title_sim(accepted_titles, cand);
+    if t_sim < MIN_AUTO_TITLE_SIM {
+        return Err("title mismatch");
+    }
+    let album = album_match_status(expected_album, &cand.album, title);
+    if !duration_ok(expected_duration_ms, cand.duration_ms, album) {
+        return Err("duration conflict");
+    }
+    let mut known = false;
+    for (artist, _) in accepted_pairs {
+        match lead_agreement(artist, &cand.artist, &cand.artist_aliases) {
+            Some(true) => return Ok(()),
+            Some(false) => known = true,
+            None => {}
+        }
+    }
+    if known {
+        return Err("lead artist mismatch");
+    }
+    if cand.score >= 70.
+        && t_sim >= 0.80
+        && corroborated(expected_duration_ms, cand.duration_ms, album)
+    {
+        Ok(())
+    } else {
+        Err("insufficient evidence without artist")
+    }
+}
+
+pub(crate) fn duration_ok(a: u64, b: u64, album: Option<bool>) -> bool {
+    a == 0
+        || b == 0
+        || a.abs_diff(b)
+            <= if album == Some(false) {
+                MAX_AUTO_DURATION_DIFF_ALBUM_MISMATCH_MS
+            } else {
+                MAX_AUTO_DURATION_DIFF_MS
+            }
+}
+
+pub(crate) fn corroborated(a: u64, b: u64, album: Option<bool>) -> bool {
+    album == Some(true) || (a > 0 && b > 0 && a.abs_diff(b) <= 3500)
+}
+
+pub(crate) fn local_match(
+    title: &str,
+    artist: &str,
+    album: &str,
+    ms: u64,
+    meta: &crate::model::SongMeta,
+) -> bool {
+    use super::{artist::same_artist, normalize::normalize_key};
+    let key = normalize_key(title);
+    if title.trim().is_empty()
+        || (!title.trim().eq_ignore_ascii_case(meta.title.trim())
+            && (key.is_empty() || key != normalize_key(&meta.title)))
+    {
+        return false;
+    }
+    let albums = album_match_status(album, &meta.album, title);
+    if !versions_agree(title, &meta.title, ms, meta.duration_ms)
+        || !duration_ok(ms, meta.duration_ms, albums)
+    {
+        return false;
+    }
+    match lead_agreement(artist, &meta.artist, &[]) {
+        Some(true) => same_artist(artist, &meta.artist),
+        Some(false) => false,
+        None => corroborated(ms, meta.duration_ms, albums),
+    }
+}

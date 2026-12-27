@@ -1,0 +1,188 @@
+use super::{atomic_write, CUSTOM_READINGS_FILE};
+use crate::model::{AppSettings, OverlaySettings, PlayerGlobalOffsets};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct CustomReadingsFile {
+    #[serde(default)]
+    pub readings: BTreeMap<String, String>,
+}
+
+pub(crate) fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".lrcstudio_write_probe_{}.tmp", std::process::id()));
+    match fs::File::create_new(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn default_data_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // In dev mode under `src-tauri/target/debug`, place `data/` in project root
+            let dir_str = dir.to_string_lossy().to_lowercase();
+            if dir_str.contains("target\\debug") || dir_str.contains("target/debug") {
+                if let Some(proj) = dir
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                {
+                    return proj.join("data");
+                }
+            }
+            // Installed under Program Files (All Users / read-only) -> store data in %LOCALAPPDATA%\LrcStudio\data
+            let in_program_files = dir_str.contains("\\program files\\")
+                || dir_str.contains("\\program files (x86)\\");
+            if !in_program_files && dir_is_writable(dir) {
+                return dir.join("data");
+            }
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                if !local_app_data.trim().is_empty() {
+                    return PathBuf::from(local_app_data).join("LrcStudio").join("data");
+                }
+            }
+            return dir.join("data");
+        }
+    }
+    PathBuf::from("data")
+}
+
+pub fn load_settings(data_root: &Path) -> AppSettings {
+    let lyrics_dir = data_root.join("lyrics");
+    let defaults = AppSettings {
+        lyrics_dir: lyrics_dir.to_string_lossy().to_string(),
+        preferred_player: "auto".to_string(),
+        preferred_lyric_source: "netease".to_string(),
+        language: "auto".to_string(),
+        global_offset_ms: 0,
+        player_offsets: PlayerGlobalOffsets::default(),
+        auto_generate_ruby: true,
+        auto_generate_romaji: true,
+        toggle_lock_shortcut: "Ctrl+Shift+L".to_string(),
+        ui_scale: 1.0,
+        ui_font_family: "'Microsoft YaHei UI', 'Segoe UI', 'Yu Gothic UI', sans-serif".to_string(),
+        global_shortcut_enabled: false,
+        auto_start: false,
+        start_minimized_to_tray: false,
+        close_action: "tray".to_string(),
+        animation_fps_limit: 120,
+        overlay: OverlaySettings::default(),
+    };
+    for name in [
+        "settings.json",
+        "settings.json.bak",
+        "settings.json.bak.1",
+        "settings.json.bak.2",
+    ] {
+        let path = data_root.join(name);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                eprintln!("{}: {err}", path.display());
+                continue;
+            }
+        };
+        let Some(mut settings) = parse_settings(&text, &defaults) else {
+            eprintln!("Invalid settings: {}", path.display());
+            continue;
+        };
+        settings.ui_scale = settings.ui_scale.clamp(0.85, 1.8);
+        settings.overlay.bg_opacity = settings.overlay.bg_opacity.clamp(0.0, 1.0);
+        if !matches!(settings.animation_fps_limit, 0 | 30 | 60 | 90 | 120 | 240) {
+            settings.animation_fps_limit = defaults.animation_fps_limit;
+        }
+        return settings;
+    }
+    defaults
+}
+
+fn parse_settings(text: &str, defaults: &AppSettings) -> Option<AppSettings> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let obj = value.as_object_mut()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let fallback = serde_json::to_value(defaults).ok()?;
+    for (key, default) in fallback.as_object()? {
+        obj.entry(key.clone()).or_insert_with(|| default.clone());
+    }
+    let parsed: AppSettings = serde_json::from_value(value).ok()?;
+    if parsed.lyrics_dir.trim().is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+pub fn save_settings(data_root: &Path, settings: &AppSettings) -> Result<(), String> {
+    fs::create_dir_all(data_root).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let settings_path = data_root.join("settings.json");
+    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&settings.lyrics_dir).map_err(|e| e.to_string())?;
+    atomic_write(&settings_path, json).map_err(|e| format!("写入 settings.json 失败: {e}"))?;
+    Ok(())
+}
+
+pub fn load_custom_readings(lyrics_dir: &Path) -> BTreeMap<String, String> {
+    let path = lyrics_dir.join(CUSTOM_READINGS_FILE);
+    if !path.exists() {
+        let mut defaults = BTreeMap::new();
+        defaults.insert("明日".to_string(), "あした".to_string());
+        defaults.insert("今日".to_string(), "きょう".to_string());
+        defaults.insert("昨日".to_string(), "きのう".to_string());
+        defaults.insert("大人".to_string(), "おとな".to_string());
+        defaults.insert("一人".to_string(), "ひとり".to_string());
+        defaults.insert("二人".to_string(), "ふたり".to_string());
+        let header = "# LrcStudio 全局日语自定义读音词典（优先级高于自动分词）\n\
+                      # 适合配置 J-Pop / 二次元歌曲常见的特殊读法（当て字），如：\n\
+                      # \"宇宙\" = \"そら\"\n\
+                      # \"運命\" = \"さだめ\"\n\
+                      # \"本気\" = \"マジ\"\n\n";
+        let file = CustomReadingsFile {
+            readings: defaults.clone(),
+        };
+        if let Ok(body) = toml::to_string_pretty(&file) {
+            let _ = fs::create_dir_all(lyrics_dir);
+            let _ = atomic_write(&path, format!("{}{}", header, body));
+        }
+        return defaults;
+    }
+
+    if let Ok(content) = fs::read_to_string(&path) {
+        if let Ok(parsed) = toml::from_str::<CustomReadingsFile>(&content) {
+            return parsed.readings;
+        }
+    }
+    BTreeMap::new()
+}
+
+pub fn upsert_custom_reading(
+    lyrics_dir: &Path,
+    surface: &str,
+    reading: &str,
+) -> Result<(), String> {
+    let source = lyrics_dir.join(CUSTOM_READINGS_FILE);
+    let mut map = match fs::read_to_string(&source) {
+        Ok(text) => {
+            toml::from_str::<CustomReadingsFile>(&text)
+                .map_err(|e| e.to_string())?
+                .readings
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_custom_readings(lyrics_dir),
+        Err(e) => return Err(e.to_string()),
+    };
+    map.insert(surface.to_string(), reading.to_string());
+    let path = lyrics_dir.join(CUSTOM_READINGS_FILE);
+    let header = "# LrcStudio 全局日语自定义读音词典（优先级高于自动分词）\n\n";
+    let body =
+        toml::to_string_pretty(&CustomReadingsFile { readings: map }).map_err(|e| e.to_string())?;
+    fs::create_dir_all(lyrics_dir).map_err(|e| e.to_string())?;
+    atomic_write(path, format!("{}{}", header, body)).map_err(|e| e.to_string())
+}

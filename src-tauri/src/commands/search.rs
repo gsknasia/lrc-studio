@@ -21,7 +21,7 @@ use crate::sources::qqmusic::{
 };
 use crate::sources::qrc_decrypt::{decrypt_qrc_bytes, decrypt_qrc_hex};
 use crate::storage::{
-    append_search_log, find_local_song_folder, load_custom_readings, load_song_from_folder,
+    append_search_log, load_local_recording, load_custom_readings, load_song_from_folder,
     sanitize_folder_name, save_bundle, save_song_bundle, SaveMode,
 };
 
@@ -174,7 +174,8 @@ pub async fn apply_search_candidate(
         duration_ms: target_dur,
         source: fetched.source,
         source_id: Some(fetched.source_id),
-        offset_ms: fetched.offset_ms,
+        offset_ms: fetched.offset_ms.unwrap_or_default(),
+        embedded_offset_ms: fetched.offset_ms,
         lyric_type: fetched.lyric_type,
         folder_name,
         song_number: None,
@@ -340,11 +341,7 @@ pub async fn import_local_lrc(
         let parsed_qrc = parse_qrc_content(&unwrapped);
         let is_verbatim = parsed_qrc.iter().any(|l| !l.words.is_empty());
         let off = extract_lrc_offset_ms(&unwrapped);
-        let off = if off != 0 {
-            off
-        } else {
-            extract_lrc_offset_ms(&raw_content)
-        };
+        let off = off.or_else(|| extract_lrc_offset_ms(&raw_content));
         (
             parsed_qrc,
             if is_verbatim {
@@ -409,7 +406,8 @@ pub async fn import_local_lrc(
         duration_ms: snap.duration_ms,
         source: source_name,
         source_id: None,
-        offset_ms: imported_offset_ms,
+        offset_ms: imported_offset_ms.unwrap_or_default(),
+        embedded_offset_ms: imported_offset_ms,
         lyric_type,
         folder_name,
         song_number: None,
@@ -453,29 +451,29 @@ pub async fn handle_track_changed(
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
 
     // 1. Always check local library first (user/AI edits take highest priority!)
-    if let Some(folder) = find_local_song_folder(&lyrics_dir, &artist, &title) {
-        match load_song_from_folder(&folder) {
-            Ok(loaded) => {
-                if !is_current() {
-                    return;
-                }
-                *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "ready".to_string();
-                let _ = app.emit("song-status", "ready");
-                broadcast_song_only(app, &state, Some(loaded));
-            }
-            Err(err) if is_current() => {
-                broadcast_song_only(app, &state, None);
-                let msg = format!("error: {err}");
-                *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = msg.clone();
-                let _ = app.emit("song-status", msg);
-            }
-            Err(_) => {}
-        }
-        return;
-    }
-
+    let local = load_local_recording(&lyrics_dir, &artist, &title, &album, duration_ms);
     if !is_current() {
         return;
+    }
+    match local {
+        Ok(Some(loaded)) => {
+            *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "ready".into();
+            let _ = app.emit("song-status", "ready");
+            broadcast_song_only(app, &state, Some(loaded));
+            return;
+        }
+        Err(err) => {
+            append_search_log(
+                &state.data_root,
+                &format!("Local match rejected: {artist:?} / {title:?}: {err}"),
+            );
+            broadcast_song_only(app, &state, None);
+            let msg = format!("error: {err}");
+            *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = msg.clone();
+            let _ = app.emit("song-status", msg);
+            return;
+        }
+        Ok(None) => {}
     }
 
     // 2. Clear previous song's lyrics immediately so old lyrics NEVER keep playing on the new track!
@@ -544,7 +542,8 @@ pub async fn handle_track_changed(
                 },
                 source: fetched.source,
                 source_id: Some(fetched.source_id),
-                offset_ms: fetched.offset_ms,
+                offset_ms: fetched.offset_ms.unwrap_or_default(),
+                embedded_offset_ms: fetched.offset_ms,
                 lyric_type: fetched.lyric_type,
                 folder_name,
                 song_number: None,

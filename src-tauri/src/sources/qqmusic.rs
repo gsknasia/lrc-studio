@@ -721,11 +721,7 @@ fn build_qq_lyrics(
         let parsed = parse_qrc_content(&content);
         if !parsed.is_empty() {
             let off = extract_lrc_offset_ms(&content);
-            let off = if off != 0 {
-                off
-            } else {
-                extract_lrc_offset_ms(lyric_text)
-            };
+            let off = off.or_else(|| extract_lrc_offset_ms(lyric_text));
             (parsed, LyricType::Verbatim, "qqmusic-qrc".to_string(), off)
         } else {
             let lrc = parse_lrc(&content);

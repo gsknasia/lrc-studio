@@ -28,29 +28,31 @@
 ## Overview
 
 **LrcStudio** is a lightweight, open-source Windows desktop lyrics application built with **Rust + Tauri v2 + React**. It connects natively to **Windows SMTC** to track **NetEase Cloud Music, QQ Music, Apple Music**, and other Windows players, delivering:
-1. A crisp, click-through **Desktop Verbatim Lyrics Overlay** with offline Japanese Kanji Furigana, Korean Romanization, and Chinese translations;
-2. A silky, frameless **Apple Music-Style High-Refresh Viewing Mode** (up to **240fps / Native**) with spring-physics scrolling and dynamic ambient album-art blur;
-3. A clean, **AI-Friendly Local Editable Studio** with 5-digit numbered plain-text folders, live hot-reload, and one-click ruby/translation workflows.
+1. A crisp, click-through **Desktop Verbatim Lyrics Overlay** with pixel-locked multi-layer alignment, offline Japanese Kanji Furigana, Korean Romanization, and Chinese translations;
+2. A silky, frameless **Apple Music-Style High-Refresh Viewing Mode** (up to **240fps / Native**) with spring-physics scrolling, dynamic ambient album-art blur, and a clean centered instrumental stage;
+3. A crash-safe, **AI-Friendly Local Editable Studio** with 5-digit numbered plain-text folders, live hot-reload, journaled multi-file writes, and one-click ruby/translation workflows.
 
 ---
 
 ## Key Features
 
 ### 1. Frameless Click-Through Desktop Verbatim Lyrics (Primary Highlight)
-- **Transparent Always-on-Top Overlay**: Frameless, hidden from the Windows taskbar, with global click-through lock (`Ctrl + Shift + L`) so lyrics float cleanly over games, videos, or work without stealing focus.
-- **Verbatim Karaoke Sweep & Multi-Layer Display**: Smooth word-by-word karaoke sweep synchronized across main lyrics and Japanese `<rt>` furigana, plus optional bottom **Romaji / Korean Romanization**, **Translation**, and **Dual-Line Preview**.
-- **Smart Docking & Full Typography Control**: Dock cleanly above the Windows taskbar (`bottom-center`), pin to `top-center`, or freely drag with remembered geometry; independently choose Windows system fonts, sizes, stroke, and colors for every single layer.
-- **Zero-Glitch Multi-Player Playback Sync**: Smoothly blends SMTC micro-jitter, gates stale previous-track tail timestamps at `0:00` so switching tracks never flashes the last lyric line, and stores **independent global timing offsets per player** (`Apple Music` / `QQ Music` / `NetEase`) plus per-song offsets with 400ms debounced rapid-click protection.
+- **Transparent Always-on-Top Overlay**: Frameless and hidden from the Windows taskbar, with click-through lock via system tray, main toolbar, or an optional global hotkey (`Ctrl + Shift + L`, **disabled by default** in Settings to avoid conflicts).
+- **Pixel-Locked Multi-Layer Alignment & Karaoke Sweep**: Dedicated fixed vertical tracks for **Furigana (`<rt>`)**, **Main Lyrics**, **Romaji / Korean Romanization**, **Translation**, and **Dual-Line Preview**—reserving the ruby lane consistently throughout songs with furigana so English, kana-only, and Kanji lines never jump up and down. Smooth word-by-word sweep stays synchronized across Kanji and `<rt>`.
+- **Smart Docking & Full Typography Control**: Dock above the Windows taskbar (`bottom-center`), pin cleanly to `top-center`, or freely drag with remembered geometry; independently configure Windows system fonts, sizes, stroke, and colors for every layer.
+- **No-Lyrics / Instrumental Mode**: Songs marked as no-lyrics keep the Desktop Overlay completely empty and unobtrusive.
+- **Zero-Glitch Sync, Embedded Offsets & Calibration**: Smooths SMTC micro-jitter, gates stale previous-track tail timestamps at `0:00`, preserves embedded `[offset:ms]` tags from fetched/imported/edited lyrics, stores **independent global offsets per player** (`Apple Music` / `QQ Music` / `NetEase`) plus per-song offsets, and provides one-click **Reset Library Calibration** in Settings to restore all songs to their embedded offsets (or `0 ms`) without changing player global offsets.
 
 ### 2. Apple Music-Style High-Refresh Viewing Mode
 - **Silky Spring-Physics & Verbatim Sweep**: One-click switch from the top-right icon into a frameless horizontal stage powered by `dt`-independent critically damped spring physics, staggered wave scrolling, synchronized Kanji + `<rt>` karaoke sweep, and soft bokeh depth-of-field blur (clears instantaneously on hover or click-to-peek).
-- **Natural Intro Experience**: During song intros before line 1 starts, the focal center stays cleanly open while upcoming lyrics wait gently dimmed below, gliding smoothly up into focus the instant vocals begin.
-- **Frameless Borderless UI & Floating Controls**: Native OS titlebar is hidden (drag anywhere along the top edge, double-click to maximize, press `Esc` to exit). Both Viewing Mode and Edit Mode tuck secondary tools into a collapsible `<` floating glass drawer.
-- **Independent Scaling, FPS Cap & Low Resource Footprint**: Locks Viewing Mode to native `1.0` scale with independent **Main Lyric scale (`70%–160%` / `Ctrl + Wheel`)** and **Viewing Translation size**; supports **`30 / 60 / 90 / 120 / 240 / Native`** FPS cap, pre-baked `128×128` offscreen canvas blur, viewport GPU layer culling, and idle/minimized pausing for low GPU & memory usage.
+- **Decoupled Display Controls & Centered Instrumental Stage**: Viewing Mode maintains its own independent **Furigana / Romaji / Translation** display toggles (completely decoupled from Desktop Overlay settings). When a track is marked as **No Lyrics / Instrumental**, the lyric column hides and the album cover, track info, and progress bar center horizontally.
+- **Natural Intro & Frameless Controls**: During intros before line 1 starts, the center stays cleanly open while upcoming lyrics wait gently dimmed below; native OS chrome is hidden (drag top edge, double-click to maximize, press `Esc` to exit) with collapsible `<` floating glass drawers.
+- **Independent Scaling, FPS Cap & Low Resource Footprint**: Locks Viewing Mode to native `1.0` scale with independent **Main Lyric scale (`70%–160%` / `Ctrl + Wheel`)** and **Viewing Translation size**; supports **`30 / 60 / 90 / 120 / 240 / Native`** FPS cap, pre-baked `128×128` offscreen blur, viewport GPU layer culling, and WebView2 suspension (`TrySuspend`) + Windows working-set trimming when hidden to tray.
 
-### 3. AI-Friendly Editable Local Library & Offline Furigana / Romaji Engine
-- **Local Library Always Wins & Edit-While-Playing**: Previously saved local lyrics load first and are never silently overwritten. Click any song in the sidebar to edit without interrupting Desktop Overlay playback, use `▶` to switch playback, or click locate to jump to the active track.
-- **5-Digit Sequential Plain-Text Storage & Hot Reload**: Every song lives under `data/lyrics/00001/`, `00002/`, … (oldest → newest) indexed by `data/lyrics/index.json` with real-time **`notify` file watching** so manual or AI edits apply instantly:
+### 3. Crash-Safe, AI-Friendly Local Studio & Offline Furigana / Romaji Engine
+- **Local Library Always Wins & Edit-While-Playing**: Previously saved local lyrics load first and are never silently overwritten. Click any song in the sidebar to edit without interrupting Desktop Overlay playback, use `▶` to switch overlay playback, and return to the currently playing track anytime (even when it has no lyrics yet) via the **Now Playing** card, Locate button, or banner.
+- **No-Lyrics Marking Anywhere**: Mark songs as **No Lyrics / Instrumental** directly from the Lyrics tab, from the empty state when no online lyrics exist, or from the Files/Import tab (creating a local `meta.json` record automatically even without an existing folder).
+- **5-Digit Sequential Storage, Crash Recovery & Draft Persistence**: Every song lives under `data/lyrics/00001/`, `00002/`, … (oldest → newest) indexed by `data/lyrics/index.json` with real-time **`notify` file watching**, atomic journaled multi-file commits (`.lrcstudio-pending.json`), 3-generation backups (`.bak`, `.bak.1`, `.bak.2`), resilient companion error warnings, and persistent raw-editor drafts:
 
 ```text
 data/lyrics/
@@ -61,18 +63,18 @@ data/lyrics/
     ├── trans.lrc                # Clean line-level translation (one-click AI template & clipboard copy)
     ├── ruby.lrc                 # Japanese furigana in human/AI-readable {漢字|かんじ} syntax
     ├── roma.lrc                 # Japanese Hepburn / Korean Revised Romanization (auto-syncs with ruby.lrc)
-    └── meta.json                # Track metadata, source info, and per-song offset
+    └── meta.json                # Track metadata, source info, no-lyrics flag, and offsets
 ```
 
-- **Offline Japanese Furigana & Korean Romanization**: Lazy-loaded `lindera` (IPADIC) + `jmdict-furigana` per-Kanji alignment (strict Unicode check, click-to-edit + `custom_readings.toml`, never mis-annotates Chinese tracks), plus pure-Rust Korean Revised Romanization with phonological rules.
+- **Offline Japanese Furigana & Korean Romanization**: Lazy-loaded `lindera` (IPADIC, auto-unloaded when idle to save RAM) + `jmdict-furigana` per-Kanji alignment (strict Unicode check, click-to-edit + `custom_readings.toml`, never mis-annotates Chinese tracks), plus pure-Rust Korean Revised Romanization with phonological rules.
 
-### 4. Multi-Player SMTC Capture, Multi-Source Fetching & Local Encrypted QRC
-- **Broad Windows Player Support & Apple Music Cross-Region Resolution**: Auto-detect prioritizes dedicated music players (**NetEase Cloud Music, QQ Music, Apple Music**, Spotify, Foobar2000, etc.) and automatically resolves translated/romanized Apple Music titles (e.g., `Show` → `唱`, `Spinning Globe` → `地球儀`) back to canonical originals before matching.
-- **Configurable Source Priority, Preview & Encrypted `.qrc` Import**:
-  - Defaults to **NetEase Cloud Music** (`YRC` verbatim / `LRC` + translations), switchable to **QQ Music** (pure-Rust `QRC` decryptor with orphan `(ms,dur)` tag sanitization);
-  - Manual search adds **LRCLIB** fallback, **expandable inline lyric previews** with quality badges, and direct import for `.lrc`, Enhanced LRC, plaintext `.qrc`, and **local encrypted QQ Music `.qrc` (`_qm.qrc`) files** (`QMC1 + 11B + 3DES + Zlib`);
-  - Filters out `Various Artists` / `群星`, NetEase JSON credit blobs, `00:00` unsynced text, and credits-only lyrics.
-- **4-Language UI**: Auto-detects Windows language across **English / 简体中文 / 繁體中文 / 日本語**, with `85%–180%` Edit Mode zoom and Minimize-to-Tray / Exit options.
+### 4. Strict Multi-Source Matching, 3-File Encrypted QRC Import & Windows Integration
+- **Strict Anti-Mismatch Auto-Matching**: Automatic fetching enforces artist identity verification (preventing short ASCII substring traps, guest-only mismatches, or different-artist hits on instrumental tracks), version/remix checks, and duration gates (≤15s, or ≤8s when albums differ), while still supporting NetEase cross-language aliases and Apple Music cross-region title resolution (`Show` → `唱`, `Spinning Globe` → `地球儀`).
+- **Configurable Source Priority, Preview & 3-File `.qrc` Import**:
+  - Defaults to **NetEase Cloud Music** (`YRC` verbatim / `LRC` + translations), switchable to **QQ Music** (pure-Rust `QRC` decryptor with orphan `(ms,dur)` sanitization);
+  - Manual search adds **LRCLIB** fallback and **expandable inline previews** with quality badges;
+  - Direct import supports `.lrc`, Enhanced LRC, plaintext `.qrc`, and **multi-selecting all 3 encrypted QQ Music `.qrc` files** (`_qm.qrc` original + `_qmRoma.qrc` romaji + `_qmts.qrc` translation) at once (`QMC1 + 11B + 3DES + Zlib`), with timestamp-coverage validation (`0%` rejected, `<80%` asks confirmation) and atomic bundle commit.
+- **Desktop Polish**: Single-instance guard (re-launching activates the existing window), optional **Launch on Windows Startup** & **Start Minimized to Tray** (zero window flash—only the Desktop Overlay appears), 4-language UI (**English / 简体中文 / 繁體中文 / 日本語**), `85%–180%` Edit Mode zoom, and version indicator in Settings.
 
 ---
 
@@ -91,7 +93,7 @@ data/lyrics/
 
 | Shortcut | Scope | Action |
 | :--- | :--- | :--- |
-| `Ctrl + Shift + L` | Global | Toggle desktop overlay click-through lock |
+| `Ctrl + Shift + L` | Global *(optional)* | Toggle desktop overlay click-through lock *(disabled by default; enable in Settings)* |
 | `Esc` | Viewing Mode | Return to Edit Mode |
 | `Ctrl + Wheel` | Viewing Mode | Scale Viewing Mode main lyrics (`70%–160%`) |
 | `Ctrl + Wheel` / `Ctrl + ±` | Edit Mode | Zoom Edit Mode UI (`85%–180%`) |
@@ -100,11 +102,14 @@ data/lyrics/
 
 ---
 
-## Download & Portable Usage
+## Download & Installation
 
-1. Download **`LrcStudio-windows-x64-portable.zip`** from the [GitHub Releases](https://github.com/gsknasia/lrc-studio/releases) page (built with MSVC, statically linked, no external DLLs required).
-2. Extract to any folder (e.g., `D:\Apps\LrcStudio\`) and double-click **`lrc-studio.exe`** (Windows 10/11 includes WebView2 out of the box).
-3. All lyrics, settings, and custom readings are saved portably in the `data\` folder next to `lrc-studio.exe`.
+Choose either package from [GitHub Releases](https://github.com/gsknasia/lrc-studio/releases) (both are MSVC statically linked; Windows 10/11 includes WebView2 out of the box):
+
+- **Windows Installer (Recommended)**: Download **`LrcStudio-windows-x64-setup.exe`** (NSIS installer supporting both current-user install without UAC and all-users install with UAC, plus seamless upgrades).
+- **Portable ZIP**: Download **`LrcStudio-windows-x64-portable.zip`**, extract to any folder (e.g., `D:\Apps\LrcStudio\`), and double-click **`lrc-studio.exe`**.
+
+**Data Directory**: When launched from a writable folder (portable ZIP or per-user install), lyrics and settings are stored portably in `data\` beside `lrc-studio.exe`. When installed for all users under `Program Files`, data is automatically stored in `%LOCALAPPDATA%\LrcStudio\data` (the lyrics directory can also be changed anytime in Settings).
 
 ---
 
@@ -112,7 +117,7 @@ data/lyrics/
 
 ### Prerequisites
 - **OS**: Windows 10 / 11 (64-bit)
-- **Node.js**: v18+
+- **Node.js**: v20+ (v18+ supported)
 - **Rust**: Stable toolchain (1.80+)
 - **C/C++ Build Tools**: Visual Studio Build Tools ("Desktop development with C++") for `x86_64-pc-windows-msvc` (recommended), or `x86_64-pc-windows-gnu` with a C compiler / Zig.
 
@@ -125,18 +130,21 @@ npm install
 
 # Build standalone Release binary (embeds frontend dist/)
 .\scripts\build.ps1
+
+# Or build the NSIS Windows installer
+npm run tauri -- build --bundles nsis
 ```
 
-Output binary: `src-tauri\target\release\lrc-studio.exe`
+Output binary: `src-tauri\target\release\lrc-studio.exe` (and NSIS installer under `src-tauri\target\release\bundle\nsis\`).
 *(Note: if building with `x86_64-pc-windows-gnu`, copy `src-tauri\target\release\WebView2Loader.dll` alongside `lrc-studio.exe`. MSVC builds and GitHub Releases link it statically.)*
 
 ---
 
 ## Tech Stack
 
-- **Desktop Shell**: [Tauri v2](https://v2.tauri.app/)
-- **Backend**: Rust · `tokio` · `reqwest` · `windows` (WinRT SMTC) · `notify` · `flate2`
-- **Japanese NLP**: `lindera` (embedded IPADIC, lazy-loaded) · `jmdict-furigana`
+- **Desktop Shell**: [Tauri v2](https://v2.tauri.app/) (`tauri-plugin-single-instance`, `tauri-plugin-dialog`, `tauri-plugin-global-shortcut`, `tauri-plugin-opener`)
+- **Backend**: Rust · `tokio` · `reqwest` · `windows` (WinRT SMTC + Registry + working-set trim) · `notify` · `flate2`
+- **Japanese NLP**: `lindera` (embedded IPADIC, lazy-loaded & idle-trimmed) · `jmdict-furigana`
 - **Frontend**: React 19 · TypeScript · Vite · `lucide-react`
 
 ---

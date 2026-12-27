@@ -1,10 +1,7 @@
-use std::path::PathBuf;
-
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::commands::AppState;
 use crate::model::AppSettings;
-use crate::storage::list_local_songs;
 
 pub fn capture_overlay_geometry(app: &AppHandle, settings: &mut AppSettings) {
     if let Some(overlay) = app.get_webview_window("overlay") {
@@ -198,8 +195,12 @@ pub fn apply_auto_start(enabled: bool) -> Result<(), String> {
                 }
             } else {
                 // Ignore ERROR_FILE_NOT_FOUND when deleting an already-absent entry
-                let _ = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
-                Ok(())
+                let status = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
+                if status.is_ok() || status == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(format!("Cannot disable auto-start: {status:?}"))
+                }
             };
 
             let _ = RegCloseKey(hkey);
@@ -214,17 +215,18 @@ pub fn apply_auto_start(enabled: bool) -> Result<(), String> {
 }
 
 /// Register or unregister the global lock-toggle shortcut (Ctrl+Shift+L) according to the setting.
-pub fn apply_global_shortcut(app: &AppHandle, enabled: bool) {
+pub fn apply_global_shortcut(app: &AppHandle, enabled: bool) -> Result<(), String> {
     use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
     let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
     let gs = app.global_shortcut();
     if enabled {
         if !gs.is_registered(shortcut) {
-            let _ = gs.register(shortcut);
+            gs.register(shortcut).map_err(|e| e.to_string())?;
         }
     } else if gs.is_registered(shortcut) {
-        let _ = gs.unregister(shortcut);
+        gs.unregister(shortcut).map_err(|e| e.to_string())?;
     }
+    Ok(())
 }
 
 pub fn apply_overlay_window_state(app: &AppHandle, settings: &AppSettings) {
@@ -306,46 +308,65 @@ pub fn trim_process_working_set() {
 /// Suspend the hidden Main Window's WebView2 renderer process to release RAM while
 /// minimized to system tray (Desktop Overlay continues running undisturbed).
 pub fn suspend_main_webview(app: &AppHandle) {
-    #[cfg(windows)]
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.with_webview(|wv| unsafe {
-            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
-            use webview2_com::TrySuspendCompletedHandler;
-            use windows_core::Interface;
-            let controller = wv.controller();
-            let _ = controller.SetIsVisible(false);
-            if let Ok(core) = controller.CoreWebView2() {
-                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
-                    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
-                    let _ = core3.TrySuspend(&handler);
-                }
-            }
-        });
-    }
-    trim_process_working_set();
+    set_main_active(app, false);
 }
 
-/// Resume the Main Window's WebView2 renderer before showing it again.
-pub fn resume_main_webview(app: &AppHandle) {
+fn set_main_active(app: &AppHandle, active: bool) {
+    let lifecycle = app.state::<super::WindowLifecycle>().inner().clone();
+    let id = lifecycle.transition();
     #[cfg(windows)]
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.with_webview(|wv| unsafe {
-            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    if let Some(win) = app.get_webview_window("main") {
+        let result = win.with_webview(move |wv| unsafe {
+            use webview2_com::{
+                Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler,
+            };
             use windows_core::Interface;
+            if !lifecycle.current(id) {
+                return;
+            }
             let controller = wv.controller();
-            if let Ok(core) = controller.CoreWebView2() {
-                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
-                    let _ = core3.Resume();
+            let core = controller
+                .CoreWebView2()
+                .and_then(|c| c.cast::<ICoreWebView2_3>());
+            if active {
+                if let Ok(c) = &core {
+                    if let Err(err) = c.Resume() {
+                        eprintln!("Resume failed: {err}");
+                    }
                 }
             }
-            let _ = controller.SetIsVisible(true);
+            if let Err(err) = controller.SetIsVisible(active) {
+                eprintln!("WebView visibility failed: {err}");
+                return;
+            }
+            if active {
+                return;
+            }
+            if let Ok(c) = core {
+                let handler = TrySuspendCompletedHandler::create(Box::new(move |status, ok| {
+                    if lifecycle.current(id) {
+                        if status.is_ok() && ok {
+                            trim_process_working_set();
+                        } else {
+                            eprintln!("WebView suspension declined: {status:?}");
+                        }
+                    }
+                    Ok(())
+                }));
+                if let Err(err) = c.TrySuspend(&handler) {
+                    eprintln!("Suspend failed: {err}");
+                }
+            }
         });
+        if let Err(err) = result {
+            eprintln!("WebView dispatch failed: {err}");
+        }
     }
 }
 
 #[tauri::command]
 pub fn show_main_window(app: AppHandle) {
-    resume_main_webview(&app);
+    set_main_active(&app, true);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.unminimize();
@@ -353,12 +374,26 @@ pub fn show_main_window(app: AppHandle) {
     }
     // Resync latest track metadata, loaded song & library in case changes happened while suspended
     if let Some(state) = app.try_state::<AppState>() {
-        let song = state.current_song.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let song = state
+            .current_song
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let snap = state.player.snapshot();
-        let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
-        let lib = list_local_songs(&lyrics_dir);
+        let settings = state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let status = state
+            .fetch_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _ = app.emit_to("main", "settings-updated", &settings);
+        let _ = app.emit_to("main", "song-status", &status);
         let _ = app.emit_to("main", "player-meta-updated", &snap);
         let _ = app.emit_to("main", "song-loaded", &song);
-        let _ = app.emit_to("main", "library-updated", &lib);
+        let _ = app.emit_to("main", "library-refresh-requested", ());
     }
 }

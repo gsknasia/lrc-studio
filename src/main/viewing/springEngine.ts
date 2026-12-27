@@ -1,12 +1,6 @@
 import type { TimedCharChunk } from "../../shared/lyricRender";
 
-export interface LiveClockRef {
-  basePosMs: number;
-  basePerfMs: number;
-  isPlaying: boolean;
-  effectiveOffsetMs: number;
-  durationMs: number;
-}
+export type { LiveClockRef } from "../../shared/player";
 
 export interface LineSpring {
   y: number;

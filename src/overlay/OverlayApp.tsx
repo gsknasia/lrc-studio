@@ -1,3 +1,4 @@
+import { playbackPosition, detectPlayerKeyClient, getPlayerOffsetFromSettings } from "../shared/player";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -45,35 +46,7 @@ const DEFAULT_OVERLAY: OverlaySettings = {
   bottom_margin: 14,
 };
 
-interface ClockRef {
-  basePosMs: number;
-  basePerfMs: number;
-  isPlaying: boolean;
-  effectiveOffsetMs: number;
-  durationMs: number;
-}
-
-function detectOverlayPlayerKey(appId: string | undefined | null): string {
-  const lower = (appId || "").toLowerCase();
-  if (lower.includes("qqmusic")) return "qqmusic";
-  if (lower.includes("cloudmusic") || lower.includes("netease")) return "cloudmusic";
-  if (lower.includes("applemusic") || lower.includes("appleinc.applemusic") || lower.includes("itunes")) {
-    return "applemusic";
-  }
-  return "other";
-}
-
-function getOverlayGlobalOffset(settings: AppSettings, appId: string): number {
-  const key = detectOverlayPlayerKey(appId);
-  const po = settings.player_offsets;
-  if (po) {
-    if (key === "qqmusic") return po.qqmusic ?? 0;
-    if (key === "cloudmusic") return po.cloudmusic ?? 0;
-    if (key === "applemusic") return po.applemusic ?? 0;
-    if ((po.other ?? 0) !== 0) return po.other;
-  }
-  return settings.global_offset_ms ?? 0;
-}
+import type { LiveClockRef as ClockRef } from "../shared/player";
 
 export default function OverlayApp() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -148,13 +121,7 @@ export default function OverlayApp() {
       lastDrawNow = now;
 
       const c = clockRef.current;
-      let pos = c.basePosMs;
-      if (c.isPlaying) {
-        pos += now - c.basePerfMs;
-        if (c.durationMs > 0 && pos > c.durationMs) {
-          pos = c.durationMs;
-        }
-      }
+      const pos = playbackPosition(c, now);
       const nextDisplay = Math.max(0, Math.round(pos + c.effectiveOffsetMs));
       const curSong = songRef.current;
       const songChanged = songSyncVerRef.current !== lastSeenSongVer;
@@ -218,7 +185,7 @@ export default function OverlayApp() {
             : "",
         );
         const effOff =
-          getOverlayGlobalOffset(init.settings, init.app_id) +
+          getPlayerOffsetFromSettings(init.settings, detectPlayerKeyClient(init.app_id)) +
           (init.current_song?.meta.offset_ms ?? 0);
         clockRef.current = {
           basePosMs: init.position_ms,

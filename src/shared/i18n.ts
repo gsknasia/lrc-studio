@@ -253,6 +253,10 @@ export interface Messages {
   lyricSourceDesc: string;
   lyricSourceNetEase: string;
   lyricSourceQQ: string;
+  resetLibraryTitle: string;
+  resetLibraryDesc: string;
+  resetLibraryBtn: string;
+  resetLibraryResult: string;
   globalOffsetTitle: string;
   globalOffsetDesc: string;
   autoRubyTitle: string;

@@ -261,3 +261,141 @@ fn another_songs_recovery_conflict_does_not_block_a_save() {
     assert_ne!(first, second);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn import_replaces_embedded_offset_without_losing_calibration() {
+    let root = fixture("reimport-offset");
+    let dir = create_no_lyrics_song(&root, "Echo", "Alpha", "", 0).unwrap();
+    let mut meta = load_song_from_folder(&dir).unwrap().meta;
+    meta.no_lyrics = false;
+    let path = dir.join(LYRIC_FILE);
+    for (tag, expected, base) in [
+        (Some(175), 175, 175),
+        (Some(-50), 50, -50),
+        (None, 50, -50),
+        (Some(0), 100, 0),
+    ] {
+        meta.embedded_offset_ms = tag;
+        meta.offset_ms = tag.unwrap_or_default();
+        let lines = parse_lrc("[00:01.00]text").lines;
+        save_song_bundle(&root, &mut meta, &lines).unwrap();
+        let loaded = load_song_from_folder(&dir).unwrap();
+        assert_eq!(loaded.meta.offset_ms, expected);
+        assert_eq!(
+            parse_lrc(&fs::read_to_string(&path).unwrap()).offset_ms,
+            Some(base)
+        );
+        if tag == Some(175) {
+            update_song_offset(&dir, 275).unwrap();
+            // Simulate a library written before the embedded offset field existed.
+            let mut json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(dir.join(META_FILE)).unwrap()).unwrap();
+            json.as_object_mut().unwrap().remove("embedded_offset_ms");
+            fs::write(dir.join(META_FILE), json.to_string()).unwrap();
+        }
+    }
+    let original = fs::read_to_string(&path).unwrap();
+    let edited = original.replace("[offset:0]", "[offset : +200]");
+    save_checked(&path, &original, &edited).unwrap();
+    assert_eq!(load_song_from_folder(&dir).unwrap().meta.offset_ms, 300);
+    save_checked(&path, &edited, "[00:01.00]text").unwrap();
+    assert_eq!(load_song_from_folder(&dir).unwrap().meta.offset_ms, 100);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reset_calibration_preserves_embedded_offsets_and_skips_corruption() {
+    let root = fixture("reset-library");
+    for (name, text, expected) in [
+        ("positive", "[offset:175]\n[00:01.00]row", 175),
+        ("negative", "[offset:-75]\n[00:01.00]row", -75),
+        ("plain", "[00:01.00]row", 0),
+    ] {
+        let dir = create_no_lyrics_song(&root, name, "A", "", 0).unwrap();
+        fs::write(dir.join(LYRIC_FILE), text).unwrap();
+        update_song_offset(&dir, if expected == 175 {0} else {800}).unwrap();
+        let result = reset_library_offsets(&root).unwrap();
+        assert_eq!(result.changed.len(), 1);
+        assert_eq!(load_song_from_folder(&dir).unwrap().meta.offset_ms, expected);
+        assert_eq!(fs::read_to_string(dir.join(LYRIC_FILE)).unwrap(), text);
+        assert!(dir.join("meta.json.bak").exists());
+    }
+    let broken = create_no_lyrics_song(&root, "broken", "A", "", 0).unwrap();
+    fs::write(broken.join(META_FILE), "{").unwrap();
+    let result = reset_library_offsets(&root).unwrap();
+    assert!(result.changed.is_empty());
+    assert_eq!(result.skipped.len(), 1);
+    assert_eq!(fs::read_to_string(broken.join(META_FILE)).unwrap(), "{");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn corrupt_settings_fall_back_without_overwriting_original() {
+    let root = fixture("config-backup");
+    let mut expected = load_settings(&root);
+    expected.language = "ja".into();
+    save_settings(&root, &expected).unwrap();
+    fs::write(root.join("settings.json.bak.1"), fs::read(root.join("settings.json")).unwrap()).unwrap();
+    fs::write(root.join("settings.json.bak"), "{}").unwrap();
+    fs::write(root.join("settings.json"), "{").unwrap();
+    assert_eq!(load_settings(&root).language, "ja");
+    assert_eq!(fs::read_to_string(root.join("settings.json")).unwrap(), "{");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn older_settings_keep_user_fields_and_fill_defaults() {
+    let root = fixture("config-legacy");
+    fs::write(root.join("settings.json"), "\u{feff}{\"ui_scale\":9,\"animation_fps_limit\":42,\"overlay\":{\"visible\":false},\"player_offsets\":{\"qqmusic\":-125}}").unwrap();
+    let settings = load_settings(&root);
+    assert!(!settings.overlay.visible);
+    assert_eq!(settings.ui_scale, 1.8);
+    assert_eq!(settings.animation_fps_limit, 120);
+    assert_eq!(settings.global_offset_for_key("qqmusic"), -125);
+    assert_eq!(settings.global_offset_for_key("applemusic"), 0);
+    assert_eq!(Path::new(&settings.lyrics_dir), root.join("lyrics"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn local_artist_and_duration_are_checked_with_or_without_index() {
+    let root = fixture("local-identity");
+    for (i, (artist, wrong)) in [
+        ("AIKA", "Maika"),
+        ("Eve", "Steve"),
+        ("Ado", "Shadow"),
+        ("AIKA", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let title = format!("Blush {i}");
+        create_no_lyrics_song(&root, &title, wrong, "", 180000).unwrap();
+        assert!(find_local_song_folder(&root, artist, &title).is_none());
+        fs::remove_file(root.join(INDEX_FILE)).unwrap();
+        assert!(find_local_song_folder(&root, artist, &title).is_none());
+    }
+    let path = create_no_lyrics_song(&root, "Blush", "AIKA", "", 180000).unwrap();
+    assert_eq!(
+        find_local_song_folder(&root, "aika", "Blush"),
+        Some(path.clone())
+    );
+    assert!(find_local_recording(&root, "AIKA", "Blush", "", 220000).is_err());
+    let before = fs::read(path.join(META_FILE)).unwrap();
+    assert!(find_local_song_folder(&root, "Maika", "Blush").is_none());
+    assert_eq!(fs::read(path.join(META_FILE)).unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn local_index_cannot_override_metadata_or_choose_between_duplicates() {
+    let root = fixture("local-ambiguity");
+    let first = create_no_lyrics_song(&root, "Echo", "Alpha", "", 180000).unwrap();
+    let second = create_no_lyrics_song(&root, "Echo", "Beta", "", 180000).unwrap();
+    let stale = fs::read(root.join(INDEX_FILE)).unwrap();
+    fs::copy(first.join(META_FILE), second.join(META_FILE)).unwrap();
+    assert!(find_local_song_folder(&root, "Beta", "Echo").is_none());
+    assert!(find_local_recording(&root, "Alpha", "Echo", "", 180000).is_err());
+    assert_eq!(fs::read(root.join(INDEX_FILE)).unwrap(), stale);
+    fs::remove_dir_all(root).unwrap();
+}

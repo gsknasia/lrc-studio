@@ -1,4 +1,4 @@
-import type { AppSettings } from "../../shared/types";
+export { detectPlayerKeyClient, getPlayerOffsetFromSettings } from "../../shared/player";
 
 // Keep the same ASCII case folding and missing-artist fallback as Rust.
 function trackPart(text: string): string {
@@ -18,38 +18,6 @@ export function matchesPlayingTrack(player: Track | null, track: Track): boolean
   const a = trackPart(player.artist);
   const b = trackPart(track.artist);
   return !a || !b || a === b;
-}
-
-export function detectPlayerKeyClient(
-  appId: string | undefined | null,
-): string {
-  const lower = (appId || "").toLowerCase();
-  if (lower.includes("qqmusic")) return "qqmusic";
-  if (lower.includes("cloudmusic") || lower.includes("netease"))
-    return "cloudmusic";
-  if (
-    lower.includes("applemusic") ||
-    lower.includes("appleinc.applemusic") ||
-    lower.includes("itunes")
-  ) {
-    return "applemusic";
-  }
-  return "other";
-}
-
-export function getPlayerOffsetFromSettings(
-  settings: AppSettings | null,
-  key: string,
-): number {
-  if (!settings) return 0;
-  const po = settings.player_offsets;
-  if (po) {
-    if (key === "qqmusic") return po.qqmusic ?? 0;
-    if (key === "cloudmusic") return po.cloudmusic ?? 0;
-    if (key === "applemusic") return po.applemusic ?? 0;
-    if ((po.other ?? 0) !== 0) return po.other;
-  }
-  return settings.global_offset_ms ?? 0;
 }
 
 const GENERIC_ARTIST_RE =

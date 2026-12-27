@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -16,6 +17,11 @@ interface SettingsTabProps {
   player: PlayerSnapshot | null;
   systemFonts: string[];
   onSaveSettings: (next: AppSettings) => void;
+  offsetMs: number;
+  offsetLabel: string;
+  onOffsetChange: (delta: number) => void;
+  onResetLibrary: () => void;
+  resettingLibrary: boolean;
   onSetUiScalePct: (pct: number) => void;
   onShowToast: (msg: string) => void;
   t: Messages;
@@ -26,10 +32,24 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   player,
   systemFonts,
   onSaveSettings,
+  offsetMs,
+  offsetLabel,
+  onOffsetChange,
+  onResetLibrary,
+  resettingLibrary,
   onSetUiScalePct,
   onShowToast,
   t,
 }) => {
+  const [offsetDraft, setOffsetDraft] = useState<string | null>(null);
+  useEffect(() => setOffsetDraft(null), [offsetLabel]);
+  const [directory, setDirectory] = useState(settings.lyrics_dir);
+  useEffect(() => setDirectory(settings.lyrics_dir), [settings.lyrics_dir]);
+  const applyDirectory = (value: string) => {
+    if (value.trim() && value.trim() !== settings.lyrics_dir) {
+      onSaveSettings({ ...settings, lyrics_dir: value.trim() });
+    }
+  };
   const [appVersion, setAppVersion] = useState<string>("");
   useEffect(() => {
     getVersion()
@@ -298,7 +318,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
           <div className="setting-row">
             <div className="setting-row-info">
-              <span className="setting-row-title">{t.globalOffsetTitle}</span>
+              <span className="setting-row-title">{offsetLabel}</span>
               <span className="setting-row-desc">{t.globalOffsetDesc}</span>
             </div>
             <div className="size-input-wrap">
@@ -307,16 +327,33 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 className="size-num-input"
                 style={{ width: 84 }}
                 step={50}
-                value={settings.global_offset_ms}
-                onChange={(e) =>
-                  onSaveSettings({
-                    ...settings,
-                    global_offset_ms: Number(e.target.value) || 0,
-                  })
-                }
+                key={offsetLabel}
+                value={offsetDraft ?? offsetMs}
+                onChange={(e) => setOffsetDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.currentTarget.blur();
+                  if (e.key === "Escape") setOffsetDraft(null);
+                }}
+                onBlur={() => {
+                  const value = Number(offsetDraft);
+                  if (offsetDraft?.trim() && Number.isSafeInteger(value) && value !== offsetMs) {
+                    onOffsetChange(value - offsetMs);
+                  }
+                  setOffsetDraft(null);
+                }}
               />
               <span className="size-unit">ms</span>
             </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-info">
+              <span className="setting-row-title">{t.resetLibraryTitle}</span>
+              <span className="setting-row-desc">{t.resetLibraryDesc}</span>
+            </div>
+            <button type="button" className="btn sm" disabled={resettingLibrary} onClick={onResetLibrary}>
+              {resettingLibrary ? "…" : t.resetLibraryBtn}
+            </button>
           </div>
 
           <div className="setting-row">
@@ -356,11 +393,24 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             <div style={{ display: "flex", gap: 8 }}>
               <input
                 className="input"
-                value={settings.lyrics_dir}
-                onChange={(e) =>
-                  onSaveSettings({ ...settings, lyrics_dir: e.target.value })
-                }
+                value={directory}
+                onChange={(e) => setDirectory(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") applyDirectory(directory);
+                  if (e.key === "Escape") setDirectory(settings.lyrics_dir);
+                }}
               />
+              <button className="btn" type="button" onClick={async () => {
+                try {
+                  const path = await open({ directory: true, defaultPath: settings.lyrics_dir });
+                  if (typeof path === "string") setDirectory(path);
+                } catch (e) {
+                  onShowToast(String(e));
+                }
+              }}>…</button>
+              <button className="btn" type="button"
+                disabled={!directory.trim() || directory.trim() === settings.lyrics_dir}
+                onClick={() => applyDirectory(directory)}>{t.saveAndReloadBtn}</button>
               <button
                 className="btn"
                 style={{ flexShrink: 0 }}

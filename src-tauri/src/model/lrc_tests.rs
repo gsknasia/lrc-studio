@@ -10,6 +10,7 @@ fn test_elrc_roundtrip() {
         source: "qqmusic-qrc".into(),
         source_id: Some("123".into()),
         offset_ms: 0,
+        embedded_offset_ms: None,
         lyric_type: LyricType::Verbatim,
         folder_name: "YOASOBI - 夜に駆ける".into(),
         song_number: None,
@@ -170,22 +171,37 @@ fn large_duplicate_timeline_preserves_input_order() {
 fn embedded_offset_tag_parsed_case_insensitively_and_bounded() {
     assert_eq!(
         parse_lrc("[offset:+500]\n[00:01.00]hello").offset_ms,
-        500
+        Some(500)
     );
     assert_eq!(
         parse_lrc("[OFFSET: -350]\n[00:01.00]hello").offset_ms,
-        -350
+        Some(-350)
     );
     assert_eq!(
         parse_lrc("[offset:99999999]\n[00:01.00]hello").offset_ms,
-        0
+        None
     );
     assert_eq!(
         extract_lrc_offset_ms("[ti:Test]\n[offset:-200]\n[1000,500]hi(1000,500)"),
-        -200
+        Some(-200)
     );
     assert_eq!(
         extract_lrc_offset_ms("[offset:120000]\n[1000,500]hi(1000,500)"),
-        0
+        None
     );
+}
+
+#[test]
+fn offset_parsers_agree_on_spacing_duplicates_and_explicit_zero() {
+    for (text, expected) in [
+        ("[offset : +175]", Some(175)),
+        ("[offset:50]\n[OFFSET:175]\n[offset:60001]", Some(175)),
+        ("[offset:10]\n[offset:0]", Some(0)),
+        ("[offset:-60000]", Some(-60000)),
+        ("[offset:bad]", None),
+        ("[ti:Echo]", None),
+    ] {
+        assert_eq!(parse_lrc(text).offset_ms, expected);
+        assert_eq!(extract_lrc_offset_ms(text), expected);
+    }
 }

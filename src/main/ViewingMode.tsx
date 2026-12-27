@@ -1,3 +1,4 @@
+import { playbackPosition } from "../shared/player";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Music2 } from "lucide-react";
 
@@ -389,13 +390,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
 
       const c = clockRef.current;
-      let rawPos = c.basePosMs;
-      if (c.isPlaying) {
-        rawPos += now - c.basePerfMs;
-        if (c.durationMs > 0 && rawPos > c.durationMs) {
-          rawPos = c.durationMs;
-        }
-      }
+      const rawPos = playbackPosition(c, now);
       const posMs = Math.max(0, rawPos + c.effectiveOffsetMs);
 
       // Update ambient blurred cover drift & progress bar even in no-lyrics / empty mode

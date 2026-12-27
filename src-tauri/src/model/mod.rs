@@ -56,7 +56,10 @@ pub struct SongMeta {
     pub duration_ms: u64,
     pub source: String,
     pub source_id: Option<String>,
+    /// Effective playback offset, including manual calibration.
     pub offset_ms: i64,
+    #[serde(default)]
+    pub embedded_offset_ms: Option<i64>,
     pub lyric_type: LyricType,
     pub folder_name: String,
     #[serde(default)]
@@ -154,6 +157,7 @@ fn default_bottom_margin() -> i32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OverlaySettings {
     pub visible: bool,
     pub locked: bool,
@@ -319,6 +323,7 @@ pub struct AppSettings {
     pub close_action: String,
     #[serde(default = "default_animation_fps_limit")]
     pub animation_fps_limit: u32,
+    #[serde(default)]
     pub overlay: OverlaySettings,
 }
 

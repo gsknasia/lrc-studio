@@ -60,7 +60,7 @@ pub struct ParsedLrc {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub by: Option<String>,
-    pub offset_ms: i64,
+    pub offset_ms: Option<i64>,
     pub lyric_type: Option<LyricType>,
     pub lines: Vec<LyricLine>,
 }
@@ -125,32 +125,26 @@ pub fn is_credit_or_meta_line(text: &str) -> bool {
     false
 }
 
-/// Parse Enhanced LRC (`[mm:ss.xx]<mm:ss.xxx>word...`) or standard LRC (`[mm:ss.xx]line`)
-/// or plain text lyrics into a normalized `ParsedLrc`.
 const MAX_EMBEDDED_OFFSET_MS: i64 = 60_000;
 
-/// Extract `[offset:ms]` from raw LRC/QRC/YRC text (case-insensitive, supports `+`/`-` signs).
-/// Ignores unreasonable values outside `±60s` so malformed tags never break playback.
-pub fn extract_lrc_offset_ms(input: &str) -> i64 {
-    let re = Regex::new(r"(?i)^\[offset\s*:\s*([+-]?\d+)\s*\]$").unwrap();
-    for raw_line in input.trim_start_matches('\u{feff}').lines() {
-        let line = raw_line.trim();
-        if let Some(caps) = re.captures(line) {
-            if let Ok(off) = caps[1].parse::<i64>() {
-                if (-MAX_EMBEDDED_OFFSET_MS..=MAX_EMBEDDED_OFFSET_MS).contains(&off) {
-                    return off;
-                }
-            }
-        }
-    }
-    0
+fn parse_offset(value: &str) -> Option<i64> {
+    value.trim().parse().ok().filter(|n| (-MAX_EMBEDDED_OFFSET_MS..=MAX_EMBEDDED_OFFSET_MS).contains(n))
+}
+
+// All formats use the last valid tag. An explicit zero overrides a fallback tag.
+pub fn extract_lrc_offset_ms(input: &str) -> Option<i64> {
+    input.trim_start_matches('\u{feff}').lines().rev().find_map(|line| {
+        let (key, value) = line.trim().strip_prefix('[')?.strip_suffix(']')?.split_once(':')?;
+        if !key.trim_end().eq_ignore_ascii_case("offset") { return None; }
+        parse_offset(value)
+    })
 }
 
 pub fn parse_lrc(input: &str) -> ParsedLrc {
     let input = input.trim_start_matches('\u{feff}');
     let ts_re = Regex::new(r"\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap();
     let word_re = Regex::new(r"<(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)>").unwrap();
-    let tag_re = Regex::new(r"(?i)^\[(ti|ar|al|by|offset):(.*)\]$").unwrap();
+    let tag_re = Regex::new(r"(?i)^\[(ti|ar|al|by|offset)\s*:(.*)\]$").unwrap();
 
     let mut result = ParsedLrc::default();
     let mut raw_entries: Vec<(u64, String, Vec<WordSpan>)> = Vec::new();
@@ -173,10 +167,8 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
                 "al" => result.album = Some(val),
                 "by" => result.by = Some(val),
                 "offset" => {
-                    if let Ok(off) = val.parse::<i64>() {
-                        if (-MAX_EMBEDDED_OFFSET_MS..=MAX_EMBEDDED_OFFSET_MS).contains(&off) {
-                            result.offset_ms = off;
-                        }
+                    if let Some(off) = parse_offset(&val) {
+                        result.offset_ms = Some(off);
                     }
                 }
                 _ => {}
@@ -489,8 +481,8 @@ pub fn serialize_elrc(meta: &SongMeta, lines: &[LyricLine]) -> String {
     if !meta.source.is_empty() {
         out.push_str(&format!("[by:{}]\n", meta.source));
     }
-    if meta.offset_ms != 0 {
-        out.push_str(&format!("[offset:{}]\n", meta.offset_ms));
+    if let Some(offset) = meta.embedded_offset_ms {
+        out.push_str(&format!("[offset:{offset}]\n"));
     }
 
     for line in lines {

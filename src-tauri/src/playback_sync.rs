@@ -1,0 +1,205 @@
+use crate::{
+    annotator, commands,
+    commands::{handle_track_changed, AppState, PlayerTickPayload},
+    model,
+};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+use tauri::{Emitter, Manager};
+pub fn start(tick_handle: tauri::AppHandle) {
+    // Spawn adaptive SMTC sync & auto-track-change lyric loader loop:
+    //    - Uses `snapshot_light()` so the base64 cover art string is NEVER cloned on ticks.
+    //    - Emits `player-tick` immediately on state/seek changes, at ~5Hz while playing
+    //      (frontends interpolate locally via `clockRef`), and at 1Hz when paused/idle.
+
+    tauri::async_runtime::spawn(async move {
+        let mut last_meta_sig = String::new();
+        let mut last_tick_state_sig = String::new();
+        let mut last_emit_at = Instant::now() - Duration::from_secs(5);
+        let mut last_trim_check_at = Instant::now();
+        let mut last_emit_pos_ms: u64 = 0;
+        let mut last_emit_playing = false;
+        let mut last_main_visible = true;
+        let mut last_overlay_visible = true;
+        let mut pending_track: Option<(String, Instant)> = None;
+        let mut prev_track_duration_ms: u64 = 0;
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if last_trim_check_at.elapsed() >= Duration::from_secs(15) {
+                last_trim_check_at = Instant::now();
+                if annotator::trim_idle_tokenizer(Duration::from_secs(60)) {
+                    commands::trim_process_working_set();
+                }
+            }
+
+            let state = tick_handle.state::<AppState>();
+            commands::flush_geometry_if_due(&tick_handle);
+            let snap = state.player.snapshot_light();
+            let active_player_key = model::detect_player_key(&snap.app_id).to_string();
+            let global_off = state
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .global_offset_for_key(&active_player_key);
+            let song_off = state
+                .current_song
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|s| s.meta.offset_ms)
+                .unwrap_or(0);
+            let eff_off = global_off.saturating_add(song_off);
+
+            let main_visible = tick_handle
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let overlay_visible = tick_handle
+                .get_webview_window("overlay")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let visibility_resumed =
+                (main_visible && !last_main_visible) || (overlay_visible && !last_overlay_visible);
+            last_main_visible = main_visible;
+            last_overlay_visible = overlay_visible;
+
+            let state_sig = format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}",
+                snap.connected,
+                snap.is_playing,
+                snap.app_id,
+                snap.title,
+                snap.artist,
+                snap.duration_ms,
+                snap.has_timeline,
+                eff_off
+            );
+            let elapsed_ms = last_emit_at.elapsed().as_millis() as u64;
+            let expected_pos = if last_emit_playing {
+                last_emit_pos_ms.saturating_add(elapsed_ms)
+            } else {
+                last_emit_pos_ms
+            };
+            let pos_drift = (snap.position_ms as i64 - expected_pos as i64).abs();
+            let state_changed = state_sig != last_tick_state_sig;
+            let seek_detected = pos_drift > 120;
+            let due_interval = if snap.connected && snap.is_playing {
+                elapsed_ms >= 200
+            } else {
+                elapsed_ms >= 1000
+            };
+
+            if (main_visible || overlay_visible)
+                && (state_changed || seek_detected || visibility_resumed || due_interval)
+            {
+                last_tick_state_sig = state_sig;
+                last_emit_at = Instant::now();
+                last_emit_pos_ms = snap.position_ms;
+                last_emit_playing = snap.connected && snap.is_playing;
+
+                let tick = PlayerTickPayload {
+                    connected: snap.connected,
+                    app_id: snap.app_id.clone(),
+                    active_player_key,
+                    title: snap.title.clone(),
+                    artist: snap.artist.clone(),
+                    album: snap.album.clone(),
+                    is_playing: snap.is_playing,
+                    position_ms: snap.position_ms,
+                    duration_ms: snap.duration_ms,
+                    has_timeline: snap.has_timeline,
+                    player_global_offset_ms: global_off,
+                    effective_offset_ms: eff_off,
+                };
+                if main_visible {
+                    let _ = tick_handle.emit_to("main", "player-tick", &tick);
+                }
+                if overlay_visible {
+                    let _ = tick_handle.emit_to("overlay", "player-tick", &tick);
+                }
+            }
+
+            let meta_sig = format!(
+                "{}|{}|{}|{}|{}|{}",
+                snap.connected,
+                snap.app_id,
+                snap.title,
+                snap.artist,
+                snap.smtc_sessions.join(","),
+                snap.thumbnail_len
+            );
+            if main_visible && (meta_sig != last_meta_sig || visibility_resumed) {
+                last_meta_sig = meta_sig;
+                let full_snap = state.player.snapshot();
+                // Only Main Window uses cover art & SMTC session list — never send base64 art to Overlay!
+                let _ = tick_handle.emit_to("main", "player-meta-updated", &full_snap);
+            }
+
+            if snap.connected && !snap.title.trim().is_empty() {
+                let track_key = format!("{}|{}", snap.title.trim(), snap.artist.trim());
+                let already_loaded = {
+                    let last = state
+                        .last_loaded_track_key
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *last == track_key
+                };
+
+                if !already_loaded {
+                    match &mut pending_track {
+                        Some((pk, since)) if *pk == track_key => {
+                            let dur_settled =
+                                snap.duration_ms > 0 && snap.duration_ms != prev_track_duration_ms;
+                            let timed_out = since.elapsed() >= Duration::from_millis(550);
+                            if (dur_settled && since.elapsed() >= Duration::from_millis(120))
+                                || timed_out
+                            {
+                                pending_track = None;
+                                let raw_d = snap.duration_ms;
+                                // If SMTC still reports the previous track's stale duration, pass 0
+                                // so scoring won't falsely penalize the new song!
+                                let safe_d = if !dur_settled && raw_d == prev_track_duration_ms {
+                                    0
+                                } else {
+                                    prev_track_duration_ms = raw_d;
+                                    raw_d
+                                };
+                                *state
+                                    .last_loaded_track_key
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = track_key;
+                                let gen = state.track_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                                let h = tick_handle.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    handle_track_changed(
+                                        &h,
+                                        gen,
+                                        snap.app_id,
+                                        snap.title,
+                                        snap.artist,
+                                        snap.album,
+                                        safe_d,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
+                        _ => {
+                            pending_track = Some((track_key, Instant::now()));
+                        }
+                    }
+                } else {
+                    if snap.duration_ms > 0 {
+                        prev_track_duration_ms = snap.duration_ms;
+                    }
+                    pending_track = None;
+                }
+            } else {
+                pending_track = None;
+            }
+        }
+    });
+}

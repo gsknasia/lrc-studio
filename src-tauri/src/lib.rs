@@ -1,3 +1,4 @@
+mod matching;
 pub mod annotator;
 pub mod commands;
 pub mod model;
@@ -5,24 +6,24 @@ pub mod player;
 pub mod sources;
 pub mod storage;
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+mod playback_sync;
+mod library_watcher;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use notify::{EventKind, RecursiveMode, Watcher};
+
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 use crate::commands::{
-    apply_main_window_zoom, apply_overlay_window_state, broadcast_library_and_song,
-    capture_overlay_geometry, handle_track_changed, restore_overlay_geometry, AppState,
-    PlayerTickPayload,
+    apply_main_window_zoom, apply_overlay_window_state,
+    capture_overlay_geometry, restore_overlay_geometry, AppState,
 };
 use crate::player::PlayerMonitor;
-use crate::storage::{default_data_root, load_settings, load_song_from_folder};
+use crate::storage::{default_data_root, load_settings};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -53,22 +54,16 @@ pub fn run() {
             commands::show_main_window(app.clone());
         }))
         .manage(app_state)
+        .manage(commands::WindowLifecycle::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
                     if event.state == ShortcutState::Pressed && shortcut == &lock_shortcut {
-                        let state = app.state::<AppState>();
-                        let updated = {
-                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-                            capture_overlay_geometry(app, &mut guard);
-                            guard.overlay.locked = !guard.overlay.locked;
-                            guard.clone()
-                        };
-                        let _ = storage::save_settings(&state.data_root, &updated);
-                        apply_overlay_window_state(app, &updated);
-                        let _ = app.emit("settings-updated", &updated);
+                        if let Err(err) = commands::toggle_overlay_lock(app.clone(), app.state()) {
+                            eprintln!("Overlay lock failed: {err}");
+                        }
                     }
                 })
                 .build(),
@@ -97,6 +92,7 @@ pub fn run() {
             commands::update_ruby_span,
             commands::export_translation_template,
             commands::set_song_offset,
+            commands::clear_library_calibration,
             commands::set_song_no_lyrics,
             commands::set_player_global_offset,
             commands::manual_sync_position,
@@ -119,43 +115,32 @@ pub fn run() {
                     let _ = storage::save_settings(&state.data_root, &snapshot);
                     if snapshot.close_action == "tray" {
                         api.prevent_close();
-                        let _ = window.hide();
-                        commands::suspend_main_webview(app);
+                        if window.hide().is_ok() {
+                            commands::suspend_main_webview(app);
+                        }
                     } else {
                         app.exit(0);
                     }
                 }
             } else if window.label() == "overlay" {
                 match event {
-                    WindowEvent::Resized(_) => {
-                        let state = app.state::<AppState>();
-                        let snapshot = {
-                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-                            if matches!(
-                                guard.overlay.position_mode.as_str(),
-                                "bottom_center" | "top_center"
-                            ) {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        if let Err(err) = commands::set_overlay_visibility(app.clone(), app.state(), Some(false)) {
+                            eprintln!("Cannot hide overlay: {err}");
+                        }
+                    }
+                    WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                        app.state::<commands::WindowLifecycle>().geometry_changed();
+                        if matches!(event, WindowEvent::Resized(_)) {
+                            let state = app.state::<AppState>();
+                            let cfg = state.settings.lock().unwrap_or_else(|e| e.into_inner()).overlay.clone();
+                            if matches!(cfg.position_mode.as_str(), "bottom_center" | "top_center") {
                                 if let Some(ov) = app.get_webview_window("overlay") {
-                                    commands::apply_pinned_position(
-                                        &ov,
-                                        &guard.overlay.position_mode,
-                                        guard.overlay.bottom_margin,
-                                    );
+                                    commands::apply_pinned_position(&ov, &cfg.position_mode, cfg.bottom_margin);
                                 }
                             }
-                            capture_overlay_geometry(app, &mut guard);
-                            guard.clone()
-                        };
-                        let _ = storage::save_settings(&state.data_root, &snapshot);
-                    }
-                    WindowEvent::Moved(_) => {
-                        let state = app.state::<AppState>();
-                        let snapshot = {
-                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-                            capture_overlay_geometry(app, &mut guard);
-                            guard.clone()
-                        };
-                        let _ = storage::save_settings(&state.data_root, &snapshot);
+                        }
                     }
                     _ => {}
                 }
@@ -163,6 +148,8 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            #[cfg(windows)]
+            commands::watch_renderers(&handle);
 
             // 1. Restore saved main window zoom, title & overlay window position/size/state
             let init_lang = {
@@ -250,31 +237,14 @@ pub fn run() {
                         commands::show_main_window(app.clone());
                     }
                     "toggle_overlay" => {
-                        let state = app.state::<AppState>();
-                        let updated = {
-                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-                            capture_overlay_geometry(app, &mut guard);
-                            guard.overlay.visible = !guard.overlay.visible;
-                            guard.clone()
-                        };
-                        let _ = storage::save_settings(&state.data_root, &updated);
-                        apply_overlay_window_state(app, &updated);
-                        if updated.overlay.visible {
-                            restore_overlay_geometry(app, &updated);
+                        if let Err(err) = commands::toggle_overlay_visible(app.clone(), app.state()) {
+                            eprintln!("Overlay toggle failed: {err}");
                         }
-                        let _ = app.emit("settings-updated", &updated);
                     }
                     "toggle_lock" => {
-                        let state = app.state::<AppState>();
-                        let updated = {
-                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-                            capture_overlay_geometry(app, &mut guard);
-                            guard.overlay.locked = !guard.overlay.locked;
-                            guard.clone()
-                        };
-                        let _ = storage::save_settings(&state.data_root, &updated);
-                        apply_overlay_window_state(app, &updated);
-                        let _ = app.emit("settings-updated", &updated);
+                        if let Err(err) = commands::toggle_overlay_lock(app.clone(), app.state()) {
+                            eprintln!("Overlay lock failed: {err}");
+                        }
                     }
                     "open_dir" => {
                         let state = app.state::<AppState>();
@@ -314,284 +284,8 @@ pub fn run() {
             //    on the first Japanese song that actually requires furigana generation,
             //    keeping idle RAM low when playing already-saved or non-Japanese tracks!
 
-            // 5. Spawn adaptive SMTC sync & auto-track-change lyric loader loop:
-            //    - Uses `snapshot_light()` so the base64 cover art string is NEVER cloned on ticks.
-            //    - Emits `player-tick` immediately on state/seek changes, at ~5Hz while playing
-            //      (frontends interpolate locally via `clockRef`), and at 1Hz when paused/idle.
-            let tick_handle = handle.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut last_meta_sig = String::new();
-                let mut last_tick_state_sig = String::new();
-                let mut last_emit_at = Instant::now() - Duration::from_secs(5);
-                let mut last_trim_check_at = Instant::now();
-                let mut last_emit_pos_ms: u64 = 0;
-                let mut last_emit_playing = false;
-                let mut last_main_visible = true;
-                let mut last_overlay_visible = true;
-                let mut pending_track: Option<(String, String, String, String, String, u64, Instant)> =
-                    None;
-                let mut prev_track_duration_ms: u64 = 0;
-
-                loop {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    if last_trim_check_at.elapsed() >= Duration::from_secs(15) {
-                        last_trim_check_at = Instant::now();
-                        if annotator::trim_idle_tokenizer(Duration::from_secs(60)) {
-                            commands::trim_process_working_set();
-                        }
-                    }
-
-                    let state = tick_handle.state::<AppState>();
-                    let snap = state.player.snapshot_light();
-                    let active_player_key = model::detect_player_key(&snap.app_id).to_string();
-                    let global_off = state
-                        .settings
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .global_offset_for_key(&active_player_key);
-                    let song_off = state
-                        .current_song
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .map(|s| s.meta.offset_ms)
-                        .unwrap_or(0);
-                    let eff_off = global_off + song_off;
-
-                    let main_visible = tick_handle
-                        .get_webview_window("main")
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false);
-                    let overlay_visible = tick_handle
-                        .get_webview_window("overlay")
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false);
-                    let visibility_resumed = (main_visible && !last_main_visible)
-                        || (overlay_visible && !last_overlay_visible);
-                    last_main_visible = main_visible;
-                    last_overlay_visible = overlay_visible;
-
-                    let state_sig = format!(
-                        "{}|{}|{}|{}|{}|{}|{}|{}",
-                        snap.connected,
-                        snap.is_playing,
-                        snap.app_id,
-                        snap.title,
-                        snap.artist,
-                        snap.duration_ms,
-                        snap.has_timeline,
-                        eff_off
-                    );
-                    let elapsed_ms = last_emit_at.elapsed().as_millis() as u64;
-                    let expected_pos = if last_emit_playing {
-                        last_emit_pos_ms.saturating_add(elapsed_ms)
-                    } else {
-                        last_emit_pos_ms
-                    };
-                    let pos_drift = (snap.position_ms as i64 - expected_pos as i64).abs();
-                    let state_changed = state_sig != last_tick_state_sig;
-                    let seek_detected = pos_drift > 120;
-                    let due_interval = if snap.connected && snap.is_playing {
-                        elapsed_ms >= 200
-                    } else {
-                        elapsed_ms >= 1000
-                    };
-
-                    if (main_visible || overlay_visible)
-                        && (state_changed || seek_detected || visibility_resumed || due_interval)
-                    {
-                        last_tick_state_sig = state_sig;
-                        last_emit_at = Instant::now();
-                        last_emit_pos_ms = snap.position_ms;
-                        last_emit_playing = snap.connected && snap.is_playing;
-
-                        let tick = PlayerTickPayload {
-                            connected: snap.connected,
-                            app_id: snap.app_id.clone(),
-                            active_player_key,
-                            title: snap.title.clone(),
-                            artist: snap.artist.clone(),
-                            album: snap.album.clone(),
-                            is_playing: snap.is_playing,
-                            position_ms: snap.position_ms,
-                            duration_ms: snap.duration_ms,
-                            has_timeline: snap.has_timeline,
-                            player_global_offset_ms: global_off,
-                            effective_offset_ms: eff_off,
-                        };
-                        if main_visible {
-                            let _ = tick_handle.emit_to("main", "player-tick", &tick);
-                        }
-                        if overlay_visible {
-                            let _ = tick_handle.emit_to("overlay", "player-tick", &tick);
-                        }
-                    }
-
-                    let meta_sig = format!(
-                        "{}|{}|{}|{}|{}|{}",
-                        snap.connected,
-                        snap.app_id,
-                        snap.title,
-                        snap.artist,
-                        snap.smtc_sessions.join(","),
-                        snap.thumbnail_len
-                    );
-                    if meta_sig != last_meta_sig {
-                        last_meta_sig = meta_sig;
-                        let full_snap = state.player.snapshot();
-                        // Only Main Window uses cover art & SMTC session list — never send base64 art to Overlay!
-                        let _ = tick_handle.emit_to("main", "player-meta-updated", &full_snap);
-                    }
-
-                    if snap.connected && !snap.title.trim().is_empty() {
-                        let track_key = format!("{}|{}", snap.title.trim(), snap.artist.trim());
-                        let already_loaded = {
-                            let last = state.last_loaded_track_key.lock().unwrap_or_else(|e| e.into_inner());
-                            *last == track_key
-                        };
-
-                        if !already_loaded {
-                            match &mut pending_track {
-                                Some((pk, papp, pt, pa, pal, pd, since)) if *pk == track_key => {
-                                    // Refresh latest album & duration as SMTC finishes settling
-                                    *papp = snap.app_id.clone();
-                                    *pt = snap.title.clone();
-                                    *pa = snap.artist.clone();
-                                    *pal = snap.album.clone();
-                                    *pd = snap.duration_ms;
-
-                                    let dur_settled = snap.duration_ms > 0
-                                        && snap.duration_ms != prev_track_duration_ms;
-                                    let timed_out = since.elapsed() >= Duration::from_millis(550);
-                                    if (dur_settled && since.elapsed() >= Duration::from_millis(120))
-                                        || timed_out
-                                    {
-                                        let (_, app_id, t, a, al, raw_d, _) = pending_track.take().unwrap();
-                                        // If SMTC still reports the previous track's stale duration, pass 0
-                                        // so scoring won't falsely penalize the new song!
-                                        let safe_d = if !dur_settled && raw_d == prev_track_duration_ms {
-                                            0
-                                        } else {
-                                            prev_track_duration_ms = raw_d;
-                                            raw_d
-                                        };
-                                        *state.last_loaded_track_key.lock().unwrap_or_else(|e| e.into_inner()) = track_key;
-                                        let gen = state
-                                            .track_generation
-                                            .fetch_add(1, Ordering::SeqCst)
-                                            + 1;
-                                        let h = tick_handle.clone();
-                                        tauri::async_runtime::spawn(async move {
-                                            handle_track_changed(&h, gen, app_id, t, a, al, safe_d).await;
-                                        });
-                                    }
-                                }
-                                _ => {
-                                    pending_track = Some((
-                                        track_key,
-                                        snap.app_id.clone(),
-                                        snap.title.clone(),
-                                        snap.artist.clone(),
-                                        snap.album.clone(),
-                                        snap.duration_ms,
-                                        Instant::now(),
-                                    ));
-                                }
-                            }
-                        } else {
-                            if snap.duration_ms > 0 {
-                                prev_track_duration_ms = snap.duration_ms;
-                            }
-                            pending_track = None;
-                        }
-                    }
-                }
-            });
-
-            // 6. Spawn local lyrics folder watcher for instant hot-reload when user/AI edits files
-            let watch_handle = handle.clone();
-            let watch_dir = {
-                let state = handle.state::<AppState>();
-                let dir = state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone();
-                PathBuf::from(dir)
-            };
-            std::thread::Builder::new()
-                .name("lyrics-file-watcher".to_string())
-                .spawn(move || {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let Ok(mut watcher) = notify::recommended_watcher(move |res| {
-                        let _ = tx.send(res);
-                    }) else {
-                        return;
-                    };
-                    let _ = std::fs::create_dir_all(&watch_dir);
-                    if watcher.watch(&watch_dir, RecursiveMode::Recursive).is_err() {
-                        return;
-                    }
-
-                    let mut last_reload = Instant::now() - Duration::from_secs(5);
-                    for res in rx {
-                        let Ok(ev) = res else { continue };
-                        let interesting = matches!(
-                            ev.kind,
-                            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-                        ) && ev.paths.iter().any(|p| {
-                            matches!(
-                                p.extension().and_then(|e| e.to_str()),
-                                Some("lrc" | "json" | "toml")
-                            )
-                        });
-                        if !interesting {
-                            continue;
-                        }
-                        if last_reload.elapsed() < Duration::from_millis(250) {
-                            continue;
-                        }
-                        last_reload = Instant::now();
-                        std::thread::sleep(Duration::from_millis(120));
-
-                        let state = watch_handle.state::<AppState>();
-                        // Skip self-generated writes from inside LrcStudio (avoids duplicate reloads & 300+ folder rescans!)
-                        if state
-                            .last_internal_write_at
-                            .lock()
-                            .map(|t| t.elapsed() < Duration::from_millis(450))
-                            .unwrap_or(false)
-                        {
-                            continue;
-                        }
-                        let current_folder = state
-                            .current_song
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_ref()
-                            .map(|s| PathBuf::from(&s.folder_path));
-
-                        // Notify main window about any changed song folder so detached editing hot-reloads too
-                        for p in &ev.paths {
-                            if let Some(parent) = p.parent() {
-                                if parent.join("lyric.lrc").exists() {
-                                    let _ = watch_handle.emit_to(
-                                        "main",
-                                        "local-song-file-changed",
-                                        parent.to_string_lossy().to_string(),
-                                    );
-                                }
-                            }
-                        }
-
-                        if let Some(folder) = current_folder {
-                            if let Ok(reloaded) = load_song_from_folder(&folder) {
-                                broadcast_library_and_song(&watch_handle, &state, Some(reloaded));
-                                continue;
-                            }
-                        }
-                        let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
-                        let lib = storage::list_local_songs(&lyrics_dir);
-                        let _ = watch_handle.emit_to("main", "library-updated", &lib);
-                    }
-                })
-                .ok();
+            playback_sync::start(handle.clone());
+            library_watcher::start(handle)?;
 
             Ok(())
         })

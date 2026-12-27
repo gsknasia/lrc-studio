@@ -40,6 +40,7 @@ export interface SongMeta {
   source: string;
   source_id: string | null;
   offset_ms: number;
+  embedded_offset_ms?: number | null;
   lyric_type: LyricType;
   folder_name: string;
   song_number?: number | null;

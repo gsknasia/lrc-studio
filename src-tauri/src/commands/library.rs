@@ -9,7 +9,7 @@ use crate::commands::{
 };
 use crate::model::{AppSettings, LoadedSong, SongMeta};
 use crate::storage::{
-    create_no_lyrics_song, find_local_song_folder, list_local_songs, load_song_from_folder,
+    create_no_lyrics_song, load_local_recording, list_local_songs, load_song_from_folder,
     save_settings, search_log_path, update_song_no_lyrics, update_song_offset, LYRIC_FILE,
     ROMA_FILE, RUBY_FILE, TRANS_FILE,
 };
@@ -40,9 +40,38 @@ pub fn load_local_song(
 }
 
 #[tauri::command]
-pub fn list_local_library(state: State<'_, AppState>) -> Vec<SongMeta> {
+pub async fn list_local_library(state: State<'_, AppState>) -> Result<Vec<SongMeta>, String> {
     let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
-    list_local_songs(&lyrics_dir)
+    tauri::async_runtime::spawn_blocking(move || list_local_songs(&lyrics_dir))
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn clear_library_calibration(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    lyrics_dir: String,
+) -> Result<crate::storage::OffsetReset, String> {
+    let current = state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone();
+    if current != lyrics_dir { return Err("Lyrics directory changed".into()); }
+    let root = PathBuf::from(current);
+    let dir = root.clone();
+    mark_internal_write(&state);
+    let report = tokio::task::spawn_blocking(move || crate::storage::reset_library_offsets(&dir))
+        .await.map_err(|e| e.to_string())??;
+    mark_internal_write(&state);
+    let mut active = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(song) = active.as_mut() {
+        if let Some(offset) = report.changed.get(&song.meta.folder_name) {
+            if crate::commands::paths_same_dir(Path::new(&song.folder_path), &root.join(&song.meta.folder_name)) {
+                song.meta.offset_ms = offset.unwrap_or_default();
+                song.meta.embedded_offset_ms = *offset;
+                let _ = app.emit("song-loaded", Some(song.clone()));
+            }
+        }
+    }
+    Ok(report)
 }
 
 #[tauri::command]
@@ -66,14 +95,6 @@ fn matches_track(title: &str, artist: &str, other_title: &str, other_artist: &st
             || artist.trim().eq_ignore_ascii_case(other_artist.trim()))
 }
 
-fn restore_track(dir: &Path, title: &str, artist: &str) -> Result<Option<LoadedSong>, String> {
-    let Some(folder) = find_local_song_folder(dir, artist, title) else {
-        return Ok(None);
-    };
-    // A failed read must leave the manual selection available for retry.
-    let loaded = load_song_from_folder(&folder)?;
-    Ok(matches_track(title, artist, &loaded.meta.title, &loaded.meta.artist).then_some(loaded))
-}
 
 /// Reset `current_song` back to the locally stored song matching the current SMTC playing track
 /// (or `None` if the playing track has no local lyrics yet). Used when returning from a manually
@@ -101,7 +122,7 @@ pub fn reset_to_playing_track(
             .unwrap_or_else(|e| e.into_inner())
             .lyrics_dir,
     );
-    if let Some(loaded) = restore_track(&lyrics_dir, &snap.title, &snap.artist)? {
+    if let Some(loaded) = load_local_recording(&lyrics_dir, &snap.artist, &snap.title, &snap.album, snap.duration_ms)? {
         *state
             .fetch_status
             .lock()
@@ -259,10 +280,12 @@ pub fn set_player_global_offset(
 ) -> Result<AppSettings, String> {
     let updated = {
         let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-        guard.set_player_offset(&player_key, offset_ms);
-        guard.clone()
+        let mut next = guard.clone();
+        next.set_player_offset(&player_key, offset_ms);
+        save_settings(&state.data_root, &next)?;
+        *guard = next.clone();
+        next
     };
-    save_settings(&state.data_root, &updated)?;
     let _ = app.emit("settings-updated", &updated);
     Ok(updated)
 }
@@ -368,15 +391,15 @@ mod playback_tests {
             chrono::Utc::now().timestamp_nanos_opt().unwrap()
         ));
         fs::create_dir(&root).unwrap();
-        assert!(restore_track(&root, "Echo", "Alpha").unwrap().is_none());
+        assert!(load_local_recording(&root, "Alpha", "Echo", "", 0).unwrap().is_none());
         let folder = create_no_lyrics_song(&root, "Echo", "Alpha Duo", "", 0).unwrap();
-        assert!(restore_track(&root, "Echo", "Alpha").unwrap().is_none());
+        assert!(load_local_recording(&root, "Alpha", "Echo", "", 0).unwrap().is_none());
         let path = folder.join(LYRIC_FILE);
         let original = fs::read(&path).unwrap();
         fs::write(&path, [255]).unwrap();
-        assert!(restore_track(&root, "Echo", "Alpha Duo").is_err());
+        assert!(load_local_recording(&root, "Alpha Duo", "Echo", "", 0).is_err());
         fs::write(&path, original).unwrap();
-        let restored = restore_track(&root, "Echo", "Alpha Duo").unwrap().unwrap();
+        let restored = load_local_recording(&root, "Alpha Duo", "Echo", "", 0).unwrap().unwrap();
         assert!(restored.meta.no_lyrics);
         fs::remove_dir_all(root).unwrap();
     }
