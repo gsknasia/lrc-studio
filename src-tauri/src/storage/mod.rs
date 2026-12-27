@@ -36,6 +36,8 @@ pub struct LibraryIndexEntry {
     pub has_trans: bool,
     pub has_ruby: bool,
     pub has_roma: bool,
+    #[serde(default)]
+    pub no_lyrics: bool,
     pub updated_at: String,
 }
 
@@ -78,10 +80,21 @@ fn normalize_match_key(s: &str) -> String {
         .collect()
 }
 
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".lrcstudio_write_probe_{}.tmp", std::process::id()));
+    match fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 pub fn default_data_root() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            // In dev mode under `src-tauri/target/debug`, place `lyrics/` in project root for easy access
+            // In dev mode under `src-tauri/target/debug`, place `data/` in project root
             let dir_str = dir.to_string_lossy().to_lowercase();
             if dir_str.contains("target\\debug") || dir_str.contains("target/debug") {
                 if let Some(proj) = dir
@@ -90,6 +103,17 @@ pub fn default_data_root() -> PathBuf {
                     .and_then(|p| p.parent())
                 {
                     return proj.join("data");
+                }
+            }
+            // Installed under Program Files (All Users / read-only) -> store data in %LOCALAPPDATA%\LrcStudio\data
+            let in_program_files =
+                dir_str.contains("\\program files\\") || dir_str.contains("\\program files (x86)\\");
+            if !in_program_files && dir_is_writable(dir) {
+                return dir.join("data");
+            }
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                if !local_app_data.trim().is_empty() {
+                    return PathBuf::from(local_app_data).join("LrcStudio").join("data");
                 }
             }
             return dir.join("data");
@@ -120,6 +144,8 @@ pub fn load_settings(data_root: &Path) -> AppSettings {
         ui_scale: 1.0,
         ui_font_family: "'Microsoft YaHei UI', 'Segoe UI', 'Yu Gothic UI', sans-serif".to_string(),
         global_shortcut_enabled: false,
+        auto_start: false,
+        start_minimized_to_tray: false,
         close_action: "tray".to_string(),
         animation_fps_limit: 120,
         overlay: OverlaySettings::default(),
@@ -363,6 +389,7 @@ fn rename_and_update_meta(
                 song_number: Some(song_num),
                 updated_at: Utc::now().to_rfc3339(),
                 cover_url: None,
+                no_lyrics: false,
             }
         });
     meta.folder_name = new_name.to_string();
@@ -393,14 +420,23 @@ pub fn write_library_index(lyrics_dir: &Path) {
         let meta = fs::read_to_string(path.join(META_FILE))
             .ok()
             .and_then(|t| serde_json::from_str::<SongMeta>(&t).ok());
-        let (title, artist, album, source, lyric_type, updated_at) = match meta {
-            Some(m) => (m.title, m.artist, m.album, m.source, m.lyric_type, m.updated_at),
+        let (title, artist, album, source, lyric_type, no_lyrics, updated_at) = match meta {
+            Some(m) => (
+                m.title,
+                m.artist,
+                m.album,
+                m.source,
+                m.lyric_type,
+                m.no_lyrics,
+                m.updated_at,
+            ),
             None => (
                 folder_name.clone(),
                 String::new(),
                 String::new(),
                 "local".to_string(),
                 LyricType::Line,
+                false,
                 String::new(),
             ),
         };
@@ -422,6 +458,7 @@ pub fn write_library_index(lyrics_dir: &Path) {
                 has_trans,
                 has_ruby,
                 has_roma,
+                no_lyrics,
                 updated_at,
             },
         );
@@ -560,6 +597,7 @@ pub fn list_local_songs(lyrics_dir: &Path) -> Vec<SongMeta> {
             song_number: parsed_num,
             updated_at: String::new(),
             cover_url: None,
+            no_lyrics: false,
         });
     }
     list.sort_by(|a, b| {
@@ -641,6 +679,7 @@ pub fn load_song_from_folder(folder: &Path) -> Result<LoadedSong, String> {
             song_number: parse_folder_number(&folder_name),
             updated_at: Utc::now().to_rfc3339(),
             cover_url: None,
+            no_lyrics: false,
         });
 
     meta.lyric_type = parsed.lyric_type.unwrap_or(meta.lyric_type);
@@ -790,6 +829,106 @@ pub fn save_roma_file(folder: &Path, lines: &[LyricLine]) -> Result<(), String> 
         |l| l.romaji.as_deref(),
     );
     atomic_write(folder.join(ROMA_FILE), content).map_err(|e| format!("写入 roma.lrc 失败: {e}"))
+}
+
+/// Write only `trans.lrc` for a song folder.
+pub fn save_trans_file(folder: &Path, lines: &[LyricLine]) -> Result<(), String> {
+    let content = serialize_companion_lrc(
+        "LrcStudio 歌词翻译文件 (纯净逐行时间戳，可直接交由 AI 翻译或润色，不影响原逐字时间轴)",
+        lines,
+        |l| l.translation.as_deref(),
+    );
+    atomic_write(folder.join(TRANS_FILE), content).map_err(|e| format!("写入 trans.lrc 失败: {e}"))
+}
+
+/// Update `no_lyrics` flag in `meta.json` atomically.
+pub fn update_song_no_lyrics(folder: &Path, no_lyrics: bool) -> Result<(), String> {
+    let meta_path = folder.join(META_FILE);
+    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta: SongMeta = match fs::read_to_string(&meta_path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("meta.json: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_song_from_folder(folder)?.meta,
+        Err(e) => return Err(e.to_string()),
+    };
+    meta.no_lyrics = no_lyrics;
+    meta.updated_at = Utc::now().to_rfc3339();
+    let json = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+    transaction::commit(&[(meta_path, &json)]).map_err(|e| e.to_string())
+}
+
+/// Create (or reuse) a local song folder marked as `no_lyrics = true` (e.g. instrumental tracks
+/// that have no lyrics online), so future plays recognize it locally without redundant searches.
+pub fn create_no_lyrics_song(
+    lyrics_dir: &Path,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: u64,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(lyrics_dir).map_err(|e| e.to_string())?;
+    ensure_numbered_folders_once(lyrics_dir);
+    let guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (folder_name, song_num) = if let Some(existing) =
+        find_local_song_folder(lyrics_dir, artist, title)
+    {
+        let existing_name = existing
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| sanitize_folder_name(artist, title));
+        let num = parse_folder_number(&existing_name);
+        (existing_name, num)
+    } else {
+        let num = next_song_number(lyrics_dir);
+        (format_numbered_folder(num), Some(num))
+    };
+
+    let folder = lyrics_dir.join(&folder_name);
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+
+    let meta_path = folder.join(META_FILE);
+    let mut meta = match read_optional(&meta_path)? {
+        Some(json) => serde_json::from_str::<SongMeta>(&json)
+            .map_err(|e| format!("meta.json: {e}"))?,
+        None => SongMeta {
+            title: title.trim().to_string(),
+            artist: artist.trim().to_string(),
+            album: album.trim().to_string(),
+            duration_ms,
+            source: "no-lyrics".to_string(),
+            source_id: None,
+            offset_ms: 0,
+            lyric_type: LyricType::Plain,
+            folder_name: folder_name.clone(),
+            song_number: song_num,
+            updated_at: Utc::now().to_rfc3339(),
+            cover_url: None,
+            no_lyrics: true,
+        },
+    };
+    meta.no_lyrics = true;
+    meta.folder_name = folder_name;
+    meta.song_number = song_num;
+    meta.updated_at = Utc::now().to_rfc3339();
+
+    let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+    let mut writes: Vec<(PathBuf, Vec<u8>)> = vec![(meta_path, meta_json.into_bytes())];
+    let lyric_path = folder.join(LYRIC_FILE);
+    if !lyric_path.try_exists().map_err(|e| e.to_string())? {
+        let placeholder = format!(
+            "[ti:{}]\n[ar:{}]\n# LrcStudio: marked as no-lyrics / instrumental\n",
+            meta.title, meta.artist
+        );
+        writes.push((lyric_path, placeholder.into_bytes()));
+    }
+    let refs: Vec<(PathBuf, &[u8])> = writes
+        .iter()
+        .map(|(p, b)| (p.clone(), b.as_slice()))
+        .collect();
+    transaction::commit(&refs).map_err(|e| e.to_string())?;
+    drop(guard);
+    write_library_index(lyrics_dir);
+    Ok(folder)
 }
 
 /// Write an AI-ready translation scaffold (`trans.lrc`) containing song context, prompt rules,

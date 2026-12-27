@@ -1,9 +1,10 @@
 import React from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { FolderOpen, Upload } from "lucide-react";
+import { FolderOpen, Upload, X } from "lucide-react";
 
 import { fmt, type Messages } from "../../shared/i18n";
 import type { LoadedSong, PlayerSnapshot } from "../../shared/types";
+import type { ImportSlotKind } from "../utils/playerHelpers";
 
 export type RawFileKind = "lyric" | "trans" | "ruby" | "roma";
 
@@ -23,8 +24,14 @@ interface FilesTabProps {
   onImportTitleChange: (v: string) => void;
   importArtist: string;
   onImportArtistChange: (v: string) => void;
+  importSlot: ImportSlotKind;
+  onImportSlotChange: (slot: ImportSlotKind) => void;
   importText: string;
   onImportTextChange: (v: string) => void;
+  importRoma: string;
+  onImportRomaChange: (v: string) => void;
+  importTrans: string;
+  onImportTransChange: (v: string) => void;
   onFileUpload: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onImportLrc: () => void;
   t: Messages;
@@ -46,12 +53,37 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   onImportTitleChange,
   importArtist,
   onImportArtistChange,
+  importSlot,
+  onImportSlotChange,
   importText,
   onImportTextChange,
+  importRoma,
+  onImportRomaChange,
+  importTrans,
+  onImportTransChange,
   onFileUpload,
   onImportLrc,
   t,
 }) => {
+  const activeImportVal =
+    importSlot === "roma"
+      ? importRoma
+      : importSlot === "trans"
+        ? importTrans
+        : importText;
+  const setActiveImportVal =
+    importSlot === "roma"
+      ? onImportRomaChange
+      : importSlot === "trans"
+        ? onImportTransChange
+        : onImportTextChange;
+  const activeImportPlaceholder =
+    importSlot === "roma"
+      ? t.importRomaPlaceholder
+      : importSlot === "trans"
+        ? t.importTransPlaceholder
+        : t.importTextareaPlaceholder;
+
   return (
     <div className="tab-panel-anim">
       {song && (
@@ -123,11 +155,17 @@ export const FilesTab: React.FC<FilesTabProps> = ({
                   : t.rawHintDefault}
             </span>
             <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
-              <button className="btn" onClick={onReloadRaw}>{t.reloadRaw}</button>
+              <button className="btn" onClick={onReloadRaw}>
+                {t.reloadRaw}
+              </button>
               <button className="btn" onClick={onCopyRawContent}>
                 {t.copyAllBtn}
               </button>
-              <button className="btn primary" disabled={rawBusy || !rawContent.trim()} onClick={onSaveRawFile}>
+              <button
+                className="btn primary"
+                disabled={rawBusy || !rawContent.trim()}
+                onClick={onSaveRawFile}
+              >
                 {t.saveAndReloadBtn}
               </button>
             </div>
@@ -142,6 +180,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
             <Upload size={12} /> {t.pickLocalFileBtn}
             <input
               type="file"
+              multiple
               accept=".lrc,.qrc,.txt"
               style={{ display: "none" }}
               onChange={onFileUpload}
@@ -170,12 +209,46 @@ export const FilesTab: React.FC<FilesTabProps> = ({
           </div>
         </div>
 
+        <div
+          className="file-tabs"
+          style={{ justifyContent: "space-between", alignItems: "center" }}
+        >
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {(
+              [
+                ["lyric", t.importSlotLyric, Boolean(importText.trim())],
+                ["roma", t.importSlotRoma, Boolean(importRoma.trim())],
+                ["trans", t.importSlotTrans, Boolean(importTrans.trim())],
+              ] as [ImportSlotKind, string, boolean][]
+            ).map(([slot, label, hasData]) => (
+              <button
+                key={slot}
+                type="button"
+                className={`btn sm ${importSlot === slot ? "primary" : ""}`}
+                onClick={() => onImportSlotChange(slot)}
+              >
+                {label}
+                {hasData ? " ✓" : ""}
+              </button>
+            ))}
+          </div>
+          {activeImportVal.trim() && (
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setActiveImportVal("")}
+            >
+              <X size={12} /> {t.importClearSlot}
+            </button>
+          )}
+        </div>
+
         <textarea
           className="textarea"
           rows={8}
-          value={importText}
-          onChange={(e) => onImportTextChange(e.target.value)}
-          placeholder={t.importTextareaPlaceholder}
+          value={activeImportVal}
+          onChange={(e) => setActiveImportVal(e.target.value)}
+          placeholder={activeImportPlaceholder}
         />
         <div
           style={{

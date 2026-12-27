@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Ban,
   FileCode2,
   Music2,
   RefreshCw,
@@ -11,7 +12,7 @@ import {
 
 import type { Messages } from "../../shared/i18n";
 import { buildRenderSegments, formatTimeClock } from "../../shared/lyricRender";
-import type { LoadedSong, RubySpan } from "../../shared/types";
+import type { LoadedSong, PlayerSnapshot, RubySpan } from "../../shared/types";
 import type { TabId } from "./Sidebar";
 
 export interface EditingRubyState {
@@ -23,12 +24,14 @@ export interface EditingRubyState {
 
 interface LyricsTabProps {
   song: LoadedSong | null;
+  player: PlayerSnapshot | null;
   activeIdx: number;
   activeRowRef: React.MutableRefObject<HTMLDivElement | null>;
   onSelectTab: (tab: TabId) => void;
   onRegenerateRuby: (forceJapanese: boolean) => void;
   onRegenerateRomaji: () => void;
   onExportTransTemplate: () => void;
+  onToggleNoLyrics: (next: boolean) => void;
   onFixMismatchLine: (lineIndex: number) => void;
   onEditRuby: (state: EditingRubyState) => void;
   t: Messages;
@@ -36,12 +39,14 @@ interface LyricsTabProps {
 
 export const LyricsTab: React.FC<LyricsTabProps> = ({
   song,
+  player,
   activeIdx,
   activeRowRef,
   onSelectTab,
   onRegenerateRuby,
   onRegenerateRomaji,
   onExportTransTemplate,
+  onToggleNoLyrics,
   onFixMismatchLine,
   onEditRuby,
   t,
@@ -125,13 +130,18 @@ export const LyricsTab: React.FC<LyricsTabProps> = ({
         <Music2 size={40} opacity={0.5} />
         <h3>{t.emptyLyricsTitle}</h3>
         <p style={{ maxWidth: 440, lineHeight: 1.6 }}>{t.emptyLyricsDesc}</p>
-        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+        <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap", justifyContent: "center" }}>
           <button className="btn primary" onClick={() => onSelectTab("search")}>
             <Search size={14} /> {t.manualSearchBtn}
           </button>
           <button className="btn" onClick={() => onSelectTab("files")}>
             <Upload size={14} /> {t.importLocalLrcBtn}
           </button>
+          {player?.connected && player.title && (
+            <button className="btn" onClick={() => onToggleNoLyrics(true)}>
+              <Ban size={14} /> {t.markNoLyricsBtn}
+            </button>
+          )}
         </div>
       </div>
     );
@@ -144,6 +154,13 @@ export const LyricsTab: React.FC<LyricsTabProps> = ({
           {t.lyricSubbarHint}
         </span>
         <div className="pill-group">
+          <button
+            className={`btn ${song.meta.no_lyrics ? "active" : ""}`}
+            onClick={() => onToggleNoLyrics(!song.meta.no_lyrics)}
+          >
+            <Ban size={12} />{" "}
+            {song.meta.no_lyrics ? t.unmarkNoLyricsBtn : t.markNoLyricsBtn}
+          </button>
           <button className="btn" onClick={() => onRegenerateRuby(false)}>
             <Sparkles size={12} /> {t.refreshRubyBtn}
           </button>
@@ -155,6 +172,21 @@ export const LyricsTab: React.FC<LyricsTabProps> = ({
           </button>
         </div>
       </div>
+
+      {song.meta.no_lyrics && (
+        <div className="warning-banner" style={{ borderColor: "rgba(56, 249, 215, 0.3)", background: "rgba(56, 249, 215, 0.08)" }}>
+          <span>
+            <Ban
+              size={14}
+              style={{ verticalAlign: "middle", marginRight: 6 }}
+            />
+            <b>{t.noLyricsBannerTitle}</b> — {t.noLyricsBannerDesc}
+          </span>
+          <button className="btn sm" onClick={() => onToggleNoLyrics(false)}>
+            {t.unmarkNoLyricsBtn}
+          </button>
+        </div>
+      )}
 
       {song.has_ruby_warnings && (
         <div className="warning-banner">

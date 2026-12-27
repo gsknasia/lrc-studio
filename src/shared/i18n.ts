@@ -155,7 +155,23 @@ export interface Messages {
   importArtistLabel: string;
   importArtistPlaceholder: string;
   importTextareaPlaceholder: string;
+  importSlotLyric: string;
+  importSlotRoma: string;
+  importSlotTrans: string;
+  importRomaPlaceholder: string;
+  importTransPlaceholder: string;
+  importClearSlot: string;
   importAndSaveBtn: string;
+  markNoLyricsBtn: string;
+  unmarkNoLyricsBtn: string;
+  noLyricsBadge: string;
+  lyricTypeNoLyrics: string;
+  noLyricsBannerTitle: string;
+  noLyricsBannerDesc: string;
+  toastMarkedNoLyrics: string;
+  toastUnmarkedNoLyrics: string;
+  toastNoLyricsFailed: string;
+  toastQrcMultiLoaded: string;
 
   // Tab 4: Settings
   previewTag: string;
@@ -212,6 +228,10 @@ export interface Messages {
   closeActionDesc: string;
   globalShortcutTitle: string;
   globalShortcutDesc: string;
+  autoStartTitle: string;
+  autoStartDesc: string;
+  startMinimizedTitle: string;
+  startMinimizedDesc: string;
   closeActionTray: string;
   closeActionExit: string;
   fpsLimitTitle: string;

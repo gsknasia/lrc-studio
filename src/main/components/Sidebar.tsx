@@ -123,9 +123,11 @@ const LibraryList = React.memo<LibraryListProps>(
                     {item.artist || t.unknownArtist}
                   </span>
                   <span className="lib-item-type">
-                    {item.lyric_type === "verbatim"
-                      ? t.lyricTypeVerbatim
-                      : t.lyricTypeLine}
+                    {item.no_lyrics
+                      ? t.lyricTypeNoLyrics
+                      : item.lyric_type === "verbatim"
+                        ? t.lyricTypeVerbatim
+                        : t.lyricTypeLine}
                   </span>
                 </div>
               </button>

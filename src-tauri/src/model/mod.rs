@@ -64,6 +64,8 @@ pub struct SongMeta {
     pub updated_at: String,
     #[serde(default)]
     pub cover_url: Option<String>,
+    #[serde(default)]
+    pub no_lyrics: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +305,10 @@ pub struct AppSettings {
     pub ui_font_family: String,
     #[serde(default = "default_global_shortcut_enabled")]
     pub global_shortcut_enabled: bool,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub start_minimized_to_tray: bool,
     #[serde(default = "default_close_action")]
     pub close_action: String,
     #[serde(default = "default_animation_fps_limit")]

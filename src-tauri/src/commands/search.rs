@@ -9,16 +9,20 @@ use crate::annotator::{annotate_song_lines, detect_song_language, DetectedLangua
 use crate::commands::{
     broadcast_library_and_song, broadcast_song_only, mark_internal_write, AppState,
 };
-use crate::model::lrc::{classify_lyric_quality, parse_lrc, LyricQualityIssue};
+use crate::model::lrc::{
+    classify_lyric_quality, merge_companion_lines, parse_companion_lrc, parse_lrc,
+    LyricQualityIssue,
+};
 use crate::model::{LoadedSong, LyricType, SearchCandidate, SongMeta};
 use crate::sources;
 use crate::sources::qqmusic::{
     extract_qrc_lyric_content, extract_qrc_meta_tags, looks_like_qrc, parse_qrc_content,
+    sanitize_qq_qrc_text,
 };
 use crate::sources::qrc_decrypt::{decrypt_qrc_bytes, decrypt_qrc_hex};
 use crate::storage::{
     append_search_log, find_local_song_folder, load_custom_readings, load_song_from_folder,
-    sanitize_folder_name, save_song_bundle,
+    sanitize_folder_name, save_roma_file, save_song_bundle, save_trans_file,
 };
 
 #[tauri::command]
@@ -171,6 +175,7 @@ pub async fn apply_search_candidate(
         song_number: None,
         updated_at: Utc::now().to_rfc3339(),
         cover_url: fetched.cover_url,
+        no_lyrics: false,
     };
 
     // Overwrite companions since user explicitly selected a new lyric source
@@ -207,7 +212,8 @@ pub fn decrypt_local_qrc(bytes: Vec<u8>) -> Result<DecryptedQrcPayload, String> 
     } else {
         let parsed = parse_lrc(&content);
         let is_v = matches!(parsed.lyric_type, Some(LyricType::Verbatim));
-        (parsed.lines.len(), is_v)
+        let cnt = parsed.lines.len().max(parse_companion_lrc(&content).len());
+        (cnt, is_v)
     };
     if line_count == 0 {
         return Err("QRC 解密后未发现有效歌词行，请确认该文件为有效的 QQ 音乐 QRC 歌词".to_string());
@@ -222,6 +228,40 @@ pub fn decrypt_local_qrc(bytes: Vec<u8>) -> Result<DecryptedQrcPayload, String> 
     })
 }
 
+fn unwrap_qrc_or_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 32
+        && trimmed.len() % 2 == 0
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        match decrypt_qrc_hex(trimmed) {
+            Ok(dec) => extract_qrc_lyric_content(&dec),
+            Err(_) => raw.to_string(),
+        }
+    } else if trimmed.contains("LyricContent=") {
+        extract_qrc_lyric_content(trimmed)
+    } else {
+        raw.to_string()
+    }
+}
+
+fn parse_companion_qrc_or_lrc(raw: &str) -> Vec<(u64, String)> {
+    let content = unwrap_qrc_or_text(raw);
+    let pairs = if looks_like_qrc(&content) {
+        parse_qrc_content(&content)
+            .into_iter()
+            .map(|l| (l.start_ms, l.text))
+            .collect::<Vec<_>>()
+    } else {
+        parse_companion_lrc(&content)
+    };
+    pairs
+        .into_iter()
+        .map(|(ts, t)| (ts, sanitize_qq_qrc_text(&t)))
+        .filter(|(_, t)| !t.is_empty() && t != "//")
+        .collect()
+}
+
 #[tauri::command]
 pub async fn import_local_lrc(
     app: AppHandle,
@@ -229,27 +269,31 @@ pub async fn import_local_lrc(
     raw_content: String,
     title: String,
     artist: String,
+    raw_roma: Option<String>,
+    raw_trans: Option<String>,
 ) -> Result<LoadedSong, String> {
-    if raw_content.len() > 4 * 1024 * 1024 { return Err("File exceeds 4 MiB".into()); }
-    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if raw_content.len() > 4 * 1024 * 1024 {
+        return Err("File exceeds 4 MiB".into());
+    }
+    if let Some(ref r) = raw_roma {
+        if r.len() > 4 * 1024 * 1024 {
+            return Err("Romaji file exceeds 4 MiB".into());
+        }
+    }
+    if let Some(ref tr) = raw_trans {
+        if tr.len() > 4 * 1024 * 1024 {
+            return Err("Translation file exceeds 4 MiB".into());
+        }
+    }
+    let settings = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
     let snap = state.player.snapshot_light();
 
-    // Auto-decrypt hex-encoded QRC and unwrap `<QrcInfos ... LyricContent="..."/>` XML if pasted directly
-    let trimmed_raw = raw_content.trim();
-    let unwrapped = if trimmed_raw.len() >= 32
-        && trimmed_raw.len() % 2 == 0
-        && trimmed_raw.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        match decrypt_qrc_hex(trimmed_raw) {
-            Ok(dec) => extract_qrc_lyric_content(&dec),
-            Err(_) => raw_content.clone(),
-        }
-    } else if trimmed_raw.contains("LyricContent=") {
-        extract_qrc_lyric_content(trimmed_raw)
-    } else {
-        raw_content.clone()
-    };
+    let unwrapped = unwrap_qrc_or_text(&raw_content);
 
     let (mut lines, lyric_type, source_name) = if looks_like_qrc(&unwrapped) {
         let parsed_qrc = parse_qrc_content(&unwrapped);
@@ -274,6 +318,29 @@ pub async fn import_local_lrc(
 
     if lines.is_empty() {
         return Err("未能从导入内容中解析出任何歌词行".to_string());
+    }
+
+    // Merge optional companion qmts (translation) and qmRoma (romaji) files
+    let mut imported_trans = false;
+    if let Some(ref tr) = raw_trans {
+        if !tr.trim().is_empty() {
+            let pairs = parse_companion_qrc_or_lrc(tr);
+            if !pairs.is_empty() {
+                merge_companion_lines(&mut lines, &pairs, true);
+                imported_trans = true;
+            }
+        }
+    }
+
+    let mut imported_roma = false;
+    if let Some(ref rm) = raw_roma {
+        if !rm.trim().is_empty() {
+            let pairs = parse_companion_qrc_or_lrc(rm);
+            if !pairs.is_empty() {
+                merge_companion_lines(&mut lines, &pairs, false);
+                imported_roma = true;
+            }
+        }
     }
 
     if settings.auto_generate_ruby && detect_song_language(&lines) == DetectedLanguage::Japanese {
@@ -315,10 +382,18 @@ pub async fn import_local_lrc(
         song_number: None,
         updated_at: Utc::now().to_rfc3339(),
         cover_url: None,
+        no_lyrics: false,
     };
 
     mark_internal_write(&state);
     let folder = save_song_bundle(&lyrics_dir, &mut meta, &lines)?;
+    // Explicitly supplied qmts / qmRoma files overwrite existing companion files (with atomic .bak backup)
+    if imported_trans {
+        save_trans_file(&folder, &lines)?;
+    }
+    if imported_roma {
+        save_roma_file(&folder, &lines)?;
+    }
     mark_internal_write(&state);
     let loaded = load_song_from_folder(&folder)?;
     broadcast_library_and_song(&app, &state, Some(loaded.clone()));
@@ -424,6 +499,7 @@ pub async fn handle_track_changed(
                 song_number: None,
                 updated_at: Utc::now().to_rfc3339(),
                 cover_url: fetched.cover_url,
+                no_lyrics: false,
             };
 
             mark_internal_write(&state);

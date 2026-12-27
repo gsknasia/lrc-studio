@@ -45,6 +45,7 @@ export interface SongMeta {
   song_number?: number | null;
   updated_at: string;
   cover_url?: string | null;
+  no_lyrics?: boolean;
 }
 
 export interface RawFilesPresent {
@@ -153,6 +154,8 @@ export interface AppSettings {
   ui_scale: number;
   ui_font_family: string;
   global_shortcut_enabled?: boolean;
+  auto_start?: boolean;
+  start_minimized_to_tray?: boolean;
   close_action: "tray" | "exit" | string;
   animation_fps_limit?: number;
   overlay: OverlaySettings;

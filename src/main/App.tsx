@@ -28,9 +28,11 @@ import { useCoverArt } from "./hooks/useCoverArt";
 import { useMainWindowZoom } from "./hooks/useMainWindowZoom";
 import {
   buildCleanSearchBoxText,
+  classifyImportFileKind,
   detectPlayerKeyClient,
   getPlayerOffsetFromSettings,
   parseFileNameMeta,
+  type ImportSlotKind,
 } from "./utils/playerHelpers";
 import { ViewingMode, type LiveClockRef } from "./ViewingMode";
 
@@ -199,7 +201,10 @@ export default function App() {
     else drafts.current.set(rawKey, next);
     setRaw({ key: rawKey, draft: next });
   };
+  const [importSlot, setImportSlot] = useState<ImportSlotKind>("lyric");
   const [importText, setImportText] = useState("");
+  const [importRoma, setImportRoma] = useState("");
+  const [importTrans, setImportTrans] = useState("");
   const [importTitle, setImportTitle] = useState("");
   const [importArtist, setImportArtist] = useState("");
 
@@ -616,8 +621,13 @@ export default function App() {
         rawContent: importText,
         title,
         artist,
+        rawRoma: importRoma.trim() ? importRoma : null,
+        rawTrans: importTrans.trim() ? importTrans : null,
       });
       setImportText("");
+      setImportRoma("");
+      setImportTrans("");
+      setImportSlot("lyric");
       setEditingSong(null);
       showToast(t.toastImported);
       setTab("lyrics");
@@ -627,49 +637,116 @@ export default function App() {
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const picked = Array.from(e.target.files ?? []);
     e.target.value = "";
-    if (!file) return;
+    if (picked.length === 0) return;
 
-    const guessed = parseFileNameMeta(file.name);
-    const isQrc = /\.qrc$/i.test(file.name);
+    let nextTitle = importTitle;
+    let nextArtist = importArtist;
+    const loadedLabels: string[] = [];
+    let lastLoadedSlot: ImportSlotKind | null = null;
 
     try {
-      if (file.size > 4 * 1024 * 1024) throw new Error("File exceeds 4 MiB");
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let hasBinary = false;
-      for (let i = 0; i < Math.min(bytes.length, 256); i++) {
-        const b = bytes[i];
-        if (b === 0 || b < 0x09 || (b > 0x0d && b < 0x20)) {
-          hasBinary = true;
-          break;
+      for (const file of picked) {
+        if (file.size > 4 * 1024 * 1024) {
+          throw new Error(`${file.name}: File exceeds 4 MiB`);
+        }
+        const guessed = parseFileNameMeta(file.name);
+        const classified = classifyImportFileKind(file.name);
+        const targetSlot: ImportSlotKind =
+          classified.explicit || picked.length > 1
+            ? classified.kind
+            : importSlot;
+
+        const isQrc = /\.qrc$/i.test(file.name);
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let hasBinary = false;
+        for (let i = 0; i < Math.min(bytes.length, 256); i++) {
+          const b = bytes[i];
+          if (b === 0 || b < 0x09 || (b > 0x0d && b < 0x20)) {
+            hasBinary = true;
+            break;
+          }
+        }
+
+        const utf16 =
+          bytes[0] === 0xff && bytes[1] === 0xfe
+            ? "utf-16le"
+            : bytes[0] === 0xfe && bytes[1] === 0xff
+              ? "utf-16be"
+              : null;
+
+        let contentText = "";
+        let metaTitle: string | undefined = guessed.title;
+        let metaArtist: string | undefined = guessed.artist;
+
+        if (!utf16 && (isQrc || hasBinary)) {
+          const res = await invoke<{
+            content: string;
+            title?: string | null;
+            artist?: string | null;
+            album?: string | null;
+            line_count: number;
+            is_verbatim: boolean;
+          }>("decrypt_local_qrc", { bytes: Array.from(bytes) });
+          contentText = res.content;
+          if (res.title) metaTitle = res.title;
+          if (res.artist) metaArtist = res.artist;
+        } else {
+          contentText = new TextDecoder(utf16 ?? "utf-8", {
+            fatal: true,
+          }).decode(bytes);
+        }
+
+        if (targetSlot === "roma") {
+          setImportRoma(contentText);
+          loadedLabels.push(t.importSlotRoma);
+        } else if (targetSlot === "trans") {
+          setImportTrans(contentText);
+          loadedLabels.push(t.importSlotTrans);
+        } else {
+          setImportText(contentText);
+          loadedLabels.push(t.importSlotLyric);
+        }
+        lastLoadedSlot = targetSlot;
+
+        if (!nextTitle && metaTitle) {
+          nextTitle = metaTitle;
+          setImportTitle(metaTitle);
+        }
+        if (!nextArtist && metaArtist) {
+          nextArtist = metaArtist;
+          setImportArtist(metaArtist);
         }
       }
 
-      const utf16 = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
-        : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : null;
-      if (!utf16 && (isQrc || hasBinary)) {
-        const res = await invoke<{
-          content: string;
-          title?: string | null;
-          artist?: string | null;
-          album?: string | null;
-          line_count: number;
-          is_verbatim: boolean;
-        }>("decrypt_local_qrc", { bytes: Array.from(bytes) });
-        setImportText(res.content);
-        if (!importTitle) setImportTitle(res.title || guessed.title || "");
-        if (!importArtist) setImportArtist(res.artist || guessed.artist || "");
-        showToast(fmt(t.toastQrcDecrypted, { count: res.line_count }));
-      } else {
-        const text = new TextDecoder(utf16 ?? "utf-8", { fatal: true }).decode(bytes);
-        setImportText(text);
-        if (!importTitle && guessed.title) setImportTitle(guessed.title);
-        if (!importArtist && guessed.artist) setImportArtist(guessed.artist);
+      if (picked.length > 1) {
+        setImportSlot("lyric");
+      } else if (lastLoadedSlot) {
+        setImportSlot(lastLoadedSlot);
+      }
+
+      if (loadedLabels.length > 0) {
+        showToast(
+          fmt(t.toastQrcMultiLoaded, { summary: loadedLabels.join(" + ") }),
+        );
       }
     } catch (err) {
       showToast(fmt(t.toastImportFailed, { err: String(err) }));
+    }
+  };
+
+  const handleToggleNoLyrics = async (next: boolean) => {
+    try {
+      const reloaded = await invoke<LoadedSong>("set_song_no_lyrics", {
+        noLyrics: next,
+        folderPath: song?.folder_path ?? null,
+      });
+      syncAfterEdit(reloaded);
+      showToast(next ? t.toastMarkedNoLyrics : t.toastUnmarkedNoLyrics);
+    } catch (e) {
+      showToast(fmt(t.toastNoLyricsFailed, { err: String(e) }));
     }
   };
 
@@ -1007,12 +1084,14 @@ export default function App() {
           {tab === "lyrics" && (
             <LyricsTab
               song={song}
+              player={player}
               activeIdx={activeIdx}
               activeRowRef={activeRowRef}
               onSelectTab={setTab}
               onRegenerateRuby={handleRegenerateRuby}
               onRegenerateRomaji={handleRegenerateRomaji}
               onExportTransTemplate={handleExportTransTemplate}
+              onToggleNoLyrics={handleToggleNoLyrics}
               onFixMismatchLine={handleFixMismatchLine}
               onEditRuby={setEditingRuby}
               t={t}
@@ -1058,8 +1137,14 @@ export default function App() {
               onImportTitleChange={setImportTitle}
               importArtist={importArtist}
               onImportArtistChange={setImportArtist}
+              importSlot={importSlot}
+              onImportSlotChange={setImportSlot}
               importText={importText}
               onImportTextChange={setImportText}
+              importRoma={importRoma}
+              onImportRomaChange={setImportRoma}
+              importTrans={importTrans}
+              onImportTransChange={setImportTrans}
               onFileUpload={handleFileUpload}
               onImportLrc={handleImportLrc}
               t={t}

@@ -78,7 +78,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   onToggleOverlayVisible,
 }) => {
   const overlay = settings.overlay;
-  const lines = song?.lines ?? [];
+  const isNoLyrics = Boolean(song?.meta.no_lyrics);
+  const lines = isNoLyrics ? [] : (song?.lines ?? []);
 
   const shellRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -397,6 +398,28 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       }
       const posMs = Math.max(0, rawPos + c.effectiveOffsetMs);
 
+      // Update ambient blurred cover drift & progress bar even in no-lyrics / empty mode
+      if (c.isPlaying && bgCanvasRef.current) {
+        const phase = (now * 0.00022) % (Math.PI * 2);
+        const dx = Math.sin(phase) * 4.5;
+        const dy = Math.cos(phase * 0.8) * 3.8;
+        const sc = 1.24 + Math.sin(phase * 0.5) * 0.05;
+        bgCanvasRef.current.style.transform = `translate3d(${dx.toFixed(2)}%, ${dy.toFixed(2)}%, 0) scale(${sc.toFixed(4)})`;
+      }
+
+      const dur = c.durationMs;
+      const pct = dur > 0 ? Math.min(100, (rawPos / dur) * 100) : 0;
+      if (dProgFillRef.current) dProgFillRef.current.style.width = `${pct.toFixed(2)}%`;
+
+      const secNow = Math.floor(rawPos / 1000);
+      if (secNow !== lastTimeTextSec) {
+        lastTimeTextSec = secNow;
+        const curStr = formatTimeClock(rawPos);
+        const remStr = dur > 0 ? `-${formatTimeClock(Math.max(0, dur - rawPos))}` : "--:--";
+        if (dCurTimeRef.current) dCurTimeRef.current.textContent = curStr;
+        if (dRemTimeRef.current) dRemTimeRef.current.textContent = remStr;
+      }
+
       const vp = viewportRef.current;
       const count = lines.length;
       if (vp && count > 0) {
@@ -430,29 +453,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           return;
         }
 
-        if (c.isPlaying && bgCanvasRef.current) {
-          const phase = (now * 0.00022) % (Math.PI * 2);
-          const dx = Math.sin(phase) * 4.5;
-          const dy = Math.cos(phase * 0.8) * 3.8;
-          const sc = 1.24 + Math.sin(phase * 0.5) * 0.05;
-          bgCanvasRef.current.style.transform = `translate3d(${dx.toFixed(2)}%, ${dy.toFixed(2)}%, 0) scale(${sc.toFixed(4)})`;
-        }
-
         if (layoutWasDirty) {
           measureLayout(vp, count);
-        }
-
-        const dur = c.durationMs;
-        const pct = dur > 0 ? Math.min(100, (rawPos / dur) * 100) : 0;
-        if (dProgFillRef.current) dProgFillRef.current.style.width = `${pct.toFixed(2)}%`;
-
-        const secNow = Math.floor(rawPos / 1000);
-        if (secNow !== lastTimeTextSec) {
-          lastTimeTextSec = secNow;
-          const curStr = formatTimeClock(rawPos);
-          const remStr = dur > 0 ? `-${formatTimeClock(Math.max(0, dur - rawPos))}` : "--:--";
-          if (dCurTimeRef.current) dCurTimeRef.current.textContent = curStr;
-          if (dRemTimeRef.current) dRemTimeRef.current.textContent = remStr;
         }
 
         if (focusIdx !== activeIdxRef.current) {
@@ -620,6 +622,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         if (c.isPlaying || hasActivePeek || !idleSettled) {
           rafId = requestAnimationFrame(tick);
         }
+      } else if (c.isPlaying) {
+        rafId = requestAnimationFrame(tick);
       }
     };
 
@@ -742,8 +746,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         t={t}
       />
 
-      {/* Landscape Viewing Grid */}
-      <div className="vm-grid">
+      {/* Landscape Viewing Grid (centers cover + metadata horizontally when marked as no-lyrics) */}
+      <div className={`vm-grid${isNoLyrics ? " vm-no-lyrics" : ""}`}>
         <div className="vm-left-col">
           <div className={`vm-cover-lg ${player && !player.is_playing ? "paused" : ""}`}>
             {coverSrc && !coverFailed ? (
@@ -786,8 +790,9 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           </div>
         </div>
 
-        {/* Apple Music 120fps Spring-Physics Lyric Stream */}
-        <div ref={viewportRef} className="vm-lyric-viewport">
+        {/* Apple Music 120fps Spring-Physics Lyric Stream (hidden when marked as no-lyrics) */}
+        {!isNoLyrics && (
+          <div ref={viewportRef} className="vm-lyric-viewport">
           {renderedLines.length === 0 ? (
             <div className="vm-empty">
               <Music2 size={42} opacity={0.45} />
@@ -896,7 +901,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
               </div>
             ))
           )}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

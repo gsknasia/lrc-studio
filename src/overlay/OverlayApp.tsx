@@ -534,7 +534,7 @@ export default function OverlayApp() {
       )}
 
       <div className="lyric-stage" style={{ filter: shadowFilter }}>
-        {currentLine ? (
+        {song?.meta.no_lyrics ? null : currentLine ? (
           <>
             <div
               className="lyric-main-line"

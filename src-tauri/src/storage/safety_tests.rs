@@ -110,3 +110,21 @@ fn invalid_edit_cannot_strip_timestamps() {
     assert_eq!(fs::read_to_string(&path).unwrap(), timed);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn no_lyrics_marker_roundtrip_and_toggle() {
+    let root = fixture("nolyrics");
+    let folder = create_no_lyrics_song(&root, "Instrumental Theme", "Composer", "OST", 180_000).unwrap();
+    let loaded = load_song_from_folder(&folder).unwrap();
+    assert!(loaded.meta.no_lyrics);
+    assert!(loaded.lines.is_empty());
+
+    let listed = list_local_songs(&root);
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].no_lyrics);
+
+    update_song_no_lyrics(&folder, false).unwrap();
+    let reloaded = load_song_from_folder(&folder).unwrap();
+    assert!(!reloaded.meta.no_lyrics);
+    fs::remove_dir_all(root).unwrap();
+}

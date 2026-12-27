@@ -3,9 +3,9 @@ use std::path::Path;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::commands::{
-    apply_global_shortcut, apply_main_window_title, apply_main_window_zoom, apply_overlay_window_state,
-    apply_pinned_position, capture_overlay_geometry, restore_overlay_geometry, AppState,
-    InitialStatePayload, OverlayInitialStatePayload,
+    apply_auto_start, apply_global_shortcut, apply_main_window_title, apply_main_window_zoom,
+    apply_overlay_window_state, apply_pinned_position, capture_overlay_geometry,
+    restore_overlay_geometry, AppState, InitialStatePayload, OverlayInitialStatePayload,
 };
 use crate::model::{AppSettings, PlayerSnapshot};
 use crate::storage::{list_local_songs, save_settings};
@@ -79,6 +79,7 @@ pub fn update_settings(
     apply_main_window_zoom(&app, &new_settings);
     apply_main_window_title(&app, &new_settings);
     apply_global_shortcut(&app, new_settings.global_shortcut_enabled);
+    apply_auto_start(new_settings.auto_start)?;
     apply_overlay_window_state(&app, &new_settings);
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = new_settings.clone();
     let _ = app.emit("settings-updated", &new_settings);

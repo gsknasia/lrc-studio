@@ -49,6 +49,9 @@ pub fn run() {
     let lock_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            commands::show_main_window(app.clone());
+        }))
         .manage(app_state)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -93,6 +96,7 @@ pub fn run() {
             commands::update_ruby_span,
             commands::export_translation_template,
             commands::set_song_offset,
+            commands::set_song_no_lyrics,
             commands::set_player_global_offset,
             commands::manual_sync_position,
             commands::open_path_in_explorer,
@@ -163,10 +167,24 @@ pub fn run() {
             let init_lang = {
                 let state = handle.state::<AppState>();
                 let current_settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if current_settings.auto_start {
+                    // Keep Windows startup registry entry synced if portable exe moved folders
+                    let _ = commands::apply_auto_start(true);
+                }
                 apply_main_window_zoom(&handle, &current_settings);
                 commands::apply_main_window_title(&handle, &current_settings);
                 restore_overlay_geometry(&handle, &current_settings);
                 apply_overlay_window_state(&handle, &current_settings);
+
+                let start_minimized = current_settings.start_minimized_to_tray
+                    || std::env::args().any(|a| a == "--minimized");
+                if start_minimized {
+                    commands::suspend_main_webview(&handle);
+                } else if let Some(main_win) = handle.get_webview_window("main") {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
+
                 current_settings.language.clone()
             };
 

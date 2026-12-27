@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 
 import { fmt, type Messages } from "../../shared/i18n";
@@ -29,6 +30,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onShowToast,
   t,
 }) => {
+  const [appVersion, setAppVersion] = useState<string>("");
+  useEffect(() => {
+    getVersion()
+      .then((v) => setAppVersion(v))
+      .catch(() => {});
+  }, []);
+
   return (
     <div className="settings-wrap tab-panel-anim">
       <OverlayAppearanceSections
@@ -110,6 +118,30 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 }
               />
             </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-info">
+              <span className="setting-row-title">{t.autoStartTitle}</span>
+              <span className="setting-row-desc">{t.autoStartDesc}</span>
+            </div>
+            <ToggleSwitch
+              checked={settings.auto_start ?? false}
+              onChange={(v) => onSaveSettings({ ...settings, auto_start: v })}
+            />
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-info">
+              <span className="setting-row-title">{t.startMinimizedTitle}</span>
+              <span className="setting-row-desc">{t.startMinimizedDesc}</span>
+            </div>
+            <ToggleSwitch
+              checked={settings.start_minimized_to_tray ?? false}
+              onChange={(v) =>
+                onSaveSettings({ ...settings, start_minimized_to_tray: v })
+              }
+            />
           </div>
 
           <div className="setting-row">
@@ -361,6 +393,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
       <div className="settings-footnote">
         <span>
+          <strong style={{ color: "var(--text)", fontWeight: 600 }}>
+            LrcStudio{appVersion ? ` v${appVersion}` : ""}
+          </strong>
+          {" · "}
           {t.footnoteShortcutPrefix}
           <code>Ctrl + Shift + L</code>
           {t.footnoteShortcutSuffix}

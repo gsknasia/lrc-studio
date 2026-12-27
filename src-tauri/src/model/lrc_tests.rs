@@ -15,6 +15,7 @@ fn test_elrc_roundtrip() {
         song_number: None,
         updated_at: "2026-01-01".into(),
         cover_url: None,
+        no_lyrics: false,
     };
     let input = "[00:01.200]<00:01.200>沈<00:01.450>む<00:01.600>よう<00:01.950>に<00:02.100>\n";
     let parsed = parse_lrc(input);

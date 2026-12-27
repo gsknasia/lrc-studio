@@ -55,13 +55,38 @@ export function buildCleanSearchBoxText(title: string, artist: string): string {
   return firstArtist ? `${cleanTitle} ${firstArtist}` : cleanTitle;
 }
 
+export type ImportSlotKind = "lyric" | "roma" | "trans";
+
+/**
+ * Auto-classify QQ Music local cache QRC / LRC filenames:
+ * - `*_qmRoma.qrc` / `*qmRoma.qrc` -> `"roma"` (romaji / transliteration)
+ * - `*_qmts.qrc` / `*qmts.qrc` -> `"trans"` (translation)
+ * - `*_qm.qrc` / `*qm.qrc` / other -> `"lyric"` (main verbatim/line lyrics)
+ */
+export function classifyImportFileKind(
+  fileName: string,
+): { kind: ImportSlotKind; explicit: boolean } {
+  const stem = fileName.replace(/\.(lrc|qrc|txt)$/i, "").trim();
+  if (/(?:^|[_\-\s])qmroma$/i.test(stem) || /qmroma$/i.test(stem)) {
+    return { kind: "roma", explicit: true };
+  }
+  if (/(?:^|[_\-\s])qmts$/i.test(stem) || /qmts$/i.test(stem)) {
+    return { kind: "trans", explicit: true };
+  }
+  if (/(?:^|[_\-\s])qm$/i.test(stem)) {
+    return { kind: "lyric", explicit: true };
+  }
+  return { kind: "lyric", explicit: false };
+}
+
 export function parseFileNameMeta(fileName: string): {
   artist?: string;
   title?: string;
 } {
   const stem = fileName
     .replace(/\.(lrc|qrc|txt)$/i, "")
-    .replace(/\s*-\s*_qm$/i, "")
+    .replace(/\s*-\s*_?qm(?:roma|ts)?$/i, "")
+    .replace(/_?qm(?:roma|ts)$/i, "")
     .replace(/_qm$/i, "")
     .replace(/\s*-\s*\d+\s*$/i, "")
     .trim();

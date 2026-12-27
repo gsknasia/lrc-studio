@@ -57,6 +57,9 @@ export const MainTopbar: React.FC<MainTopbarProps> = ({
           {song ? song.meta.title : t.noLyricsLoaded}
         </span>
         {song && <span className="badge info">{song.meta.source}</span>}
+        {song?.meta.no_lyrics && (
+          <span className="badge warn">{t.noLyricsBadge}</span>
+        )}
         {song?.has_ruby_warnings && (
           <span className="badge err">
             <AlertTriangle size={11} /> {t.rubyNeedsFixBadge}
