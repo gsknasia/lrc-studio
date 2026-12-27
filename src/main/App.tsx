@@ -32,7 +32,9 @@ import {
   classifyImportFileKind,
   detectPlayerKeyClient,
   getPlayerOffsetFromSettings,
+  matchesPlayingTrack,
   parseFileNameMeta,
+  playerTrackKey,
   type ImportSlotKind,
 } from "./utils/playerHelpers";
 import { ViewingMode, type LiveClockRef } from "./ViewingMode";
@@ -104,6 +106,7 @@ export default function App() {
   const [editingSong, setEditingSong] = useState<LoadedSong | null>(null);
   const [manualPlayingOverride, setManualPlayingOverride] = useState(false);
   const lastMetaTrackRef = useRef<string>("");
+  const returningRef = useRef(false);
   const [localSongs, setLocalSongs] = useState<SongMeta[]>([]);
   const [fetchStatus, setFetchStatus] = useState("idle");
   const [displayPosMs, setDisplayPosMs] = useState(0);
@@ -245,16 +248,28 @@ export default function App() {
   const [jumpFlash, setJumpFlash] = useState(false);
 
   const handleReturnToPlaying = async () => {
-    setEditingSong(null);
+    if (returningRef.current) return false;
     if (manualPlayingOverride) {
-      setManualPlayingOverride(false);
-      await invoke("reset_to_playing_track").catch(() => {});
+      returningRef.current = true;
+      try {
+        const restored = await invoke<LoadedSong | null>("reset_to_playing_track");
+        setPlayingSong(restored);
+        setManualPlayingOverride(false);
+      } catch (err) {
+        showToast(fmt(t.toastLoadSongFailed, { err: String(err) }));
+        return false;
+      } finally {
+        returningRef.current = false;
+      }
     }
+    setEditingSong(null);
+    return true;
   };
 
   const handleJumpToPlayingInLibrary = async () => {
     if (isDetachedEditing || manualPlayingOverride) {
-      await handleReturnToPlaying();
+      if (!(await handleReturnToPlaying())) return;
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
     }
     if (!playingSongRef.current) return;
     playingLibRowRef.current?.scrollIntoView({
@@ -276,6 +291,7 @@ export default function App() {
     invoke<InitialStatePayload>("get_initial_state")
       .then((init) => {
         setSettings(init.settings);
+        lastMetaTrackRef.current = playerTrackKey(init.player);
         setPlayer(init.player);
         setPlayingSong(init.current_song);
         setLocalSongs(init.local_songs);
@@ -365,7 +381,7 @@ export default function App() {
 
     const uMeta = listen<PlayerSnapshot>("player-meta-updated", (ev) => {
       setPlayer(ev.payload);
-      const trackKey = `${ev.payload.title}\0${ev.payload.artist}`;
+      const trackKey = playerTrackKey(ev.payload);
       if (trackKey !== lastMetaTrackRef.current) {
         lastMetaTrackRef.current = trackKey;
         setManualPlayingOverride(false);
@@ -841,10 +857,7 @@ export default function App() {
         title,
         artist,
       });
-      const matchesPlayer =
-        Boolean(player?.title) &&
-        player!.title.trim().toLowerCase() === title.toLowerCase();
-      if (matchesPlayer) {
+      if (matchesPlayingTrack(player, { title, artist })) {
         setEditingSong(null);
         setManualPlayingOverride(false);
       } else {
@@ -1078,11 +1091,9 @@ export default function App() {
     invoke<LoadedSong>("load_local_song", { folderName })
       .then((loaded) => {
         setEditingSong(null);
-        const matchesPlayer =
-          Boolean(player?.title) &&
-          loaded.meta.title.trim().toLowerCase() ===
-            player!.title.trim().toLowerCase();
-        setManualPlayingOverride(Boolean(player?.connected && player.title && !matchesPlayer));
+        setManualPlayingOverride(
+          Boolean(player?.connected && player.title.trim() && !matchesPlayingTrack(player, loaded.meta)),
+        );
         showToast(fmt(t.toastSwitchedOverlay, { title: loaded.meta.title }));
       })
       .catch((err) =>

@@ -1,5 +1,25 @@
 import type { AppSettings } from "../../shared/types";
 
+// Keep the same ASCII case folding and missing-artist fallback as Rust.
+function trackPart(text: string): string {
+  return text.trim().replace(/[A-Z]/g, c => c.toLowerCase());
+}
+
+type Track = { title: string; artist: string };
+
+export function playerTrackKey(track: Track): string {
+  return JSON.stringify([trackPart(track.title), trackPart(track.artist)]);
+}
+
+export function matchesPlayingTrack(player: Track | null, track: Track): boolean {
+  if (!player?.title.trim() || trackPart(player.title) !== trackPart(track.title)) {
+    return false;
+  }
+  const a = trackPart(player.artist);
+  const b = trackPart(track.artist);
+  return !a || !b || a === b;
+}
+
 export function detectPlayerKeyClient(
   appId: string | undefined | null,
 ): string {

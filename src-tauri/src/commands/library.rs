@@ -58,6 +58,23 @@ pub fn set_song_offset(
     reload_after_edit(&app, &state, &folder)
 }
 
+fn matches_track(title: &str, artist: &str, other_title: &str, other_artist: &str) -> bool {
+    !title.trim().is_empty()
+        && title.trim().eq_ignore_ascii_case(other_title.trim())
+        && (artist.trim().is_empty()
+            || other_artist.trim().is_empty()
+            || artist.trim().eq_ignore_ascii_case(other_artist.trim()))
+}
+
+fn restore_track(dir: &Path, title: &str, artist: &str) -> Result<Option<LoadedSong>, String> {
+    let Some(folder) = find_local_song_folder(dir, artist, title) else {
+        return Ok(None);
+    };
+    // A failed read must leave the manual selection available for retry.
+    let loaded = load_song_from_folder(&folder)?;
+    Ok(matches_track(title, artist, &loaded.meta.title, &loaded.meta.artist).then_some(loaded))
+}
+
 /// Reset `current_song` back to the locally stored song matching the current SMTC playing track
 /// (or `None` if the playing track has no local lyrics yet). Used when returning from a manually
 /// loaded library song without waiting for a new track change.
@@ -84,16 +101,14 @@ pub fn reset_to_playing_track(
             .unwrap_or_else(|e| e.into_inner())
             .lyrics_dir,
     );
-    if let Some(folder) = find_local_song_folder(&lyrics_dir, &snap.artist, &snap.title) {
-        if let Ok(loaded) = load_song_from_folder(&folder) {
-            *state
-                .fetch_status
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = "ready".to_string();
-            let _ = app.emit("song-status", "ready");
-            broadcast_song_only(&app, &state, Some(loaded.clone()));
-            return Ok(Some(loaded));
-        }
+    if let Some(loaded) = restore_track(&lyrics_dir, &snap.title, &snap.artist)? {
+        *state
+            .fetch_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = "ready".to_string();
+        let _ = app.emit("song-status", "ready");
+        broadcast_song_only(&app, &state, Some(loaded.clone()));
+        return Ok(Some(loaded));
     }
 
     *state
@@ -146,11 +161,7 @@ pub fn set_song_no_lyrics(
         }
         let raw_artist = artist.as_deref().map(str::trim).unwrap_or("");
         let snap = state.player.snapshot_light();
-        let matches_player = !snap.title.trim().is_empty()
-            && snap.title.trim().eq_ignore_ascii_case(raw_title)
-            && (raw_artist.is_empty()
-                || snap.artist.trim().is_empty()
-                || snap.artist.trim().eq_ignore_ascii_case(raw_artist));
+        let matches_player = matches_track(&snap.title, &snap.artist, raw_title, raw_artist);
         let (album, duration_ms) = if matches_player {
             (snap.album.as_str(), snap.duration_ms)
         } else {
@@ -332,4 +343,41 @@ pub fn save_raw_companion_file(
     mark_internal_write(&state);
     crate::storage::save_checked(&path, &original, &content)?;
     reload_after_edit(&app, &state, &folder)
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+
+    #[test]
+    fn identity_checks_both_fields_when_available() {
+        assert!(matches_track(" Echo ", "ALPHA", "echo", " Alpha "));
+        assert!(matches_track("Echo", "", "Echo", "Alpha"));
+        assert!(matches_track("Echo", "Alpha", "Echo", ""));
+        assert!(!matches_track("", "Alpha", "", "Alpha"));
+        assert!(!matches_track("Echo", "Alpha", "Echo", "Gamma"));
+        assert!(!matches_track("Echo", "Alpha", "Echo", "Alpha Duo"));
+        assert!(!matches_track("Echo", "Alpha", "Other", "Alpha"));
+    }
+
+    #[test]
+    fn restore_distinguishes_missing_unreadable_and_repaired_lyrics() {
+        let root = std::env::temp_dir().join(format!(
+            "lrc-restore-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        assert!(restore_track(&root, "Echo", "Alpha").unwrap().is_none());
+        let folder = create_no_lyrics_song(&root, "Echo", "Alpha Duo", "", 0).unwrap();
+        assert!(restore_track(&root, "Echo", "Alpha").unwrap().is_none());
+        let path = folder.join(LYRIC_FILE);
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, [255]).unwrap();
+        assert!(restore_track(&root, "Echo", "Alpha Duo").is_err());
+        fs::write(&path, original).unwrap();
+        let restored = restore_track(&root, "Echo", "Alpha Duo").unwrap().unwrap();
+        assert!(restored.meta.no_lyrics);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
