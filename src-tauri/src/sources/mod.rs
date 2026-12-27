@@ -23,6 +23,7 @@ pub struct FetchedLyrics {
     pub artist: String,
     pub album: String,
     pub duration_ms: u64,
+    pub offset_ms: i64,
     pub lyric_type: LyricType,
     pub lines: Vec<LyricLine>,
     pub cover_url: Option<String>,

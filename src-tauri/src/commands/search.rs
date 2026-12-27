@@ -10,8 +10,8 @@ use crate::commands::{
     broadcast_library_and_song, broadcast_song_only, mark_internal_write, AppState,
 };
 use crate::model::lrc::{
-    classify_lyric_quality, merge_companion_lines, parse_companion_lrc, parse_lrc,
-    LyricQualityIssue,
+    classify_lyric_quality, extract_lrc_offset_ms, merge_companion_lines, parse_companion_lrc,
+    parse_lrc, LyricQualityIssue,
 };
 use crate::model::{LoadedSong, LyricType, SearchCandidate, SongMeta};
 use crate::sources;
@@ -174,7 +174,7 @@ pub async fn apply_search_candidate(
         duration_ms: target_dur,
         source: fetched.source,
         source_id: Some(fetched.source_id),
-        offset_ms: 0,
+        offset_ms: fetched.offset_ms,
         lyric_type: fetched.lyric_type,
         folder_name,
         song_number: None,
@@ -336,9 +336,15 @@ pub async fn import_local_lrc(
 
     let unwrapped = unwrap_qrc_or_text(&raw_content);
 
-    let (mut lines, lyric_type, source_name) = if looks_like_qrc(&unwrapped) {
+    let (mut lines, lyric_type, source_name, imported_offset_ms) = if looks_like_qrc(&unwrapped) {
         let parsed_qrc = parse_qrc_content(&unwrapped);
         let is_verbatim = parsed_qrc.iter().any(|l| !l.words.is_empty());
+        let off = extract_lrc_offset_ms(&unwrapped);
+        let off = if off != 0 {
+            off
+        } else {
+            extract_lrc_offset_ms(&raw_content)
+        };
         (
             parsed_qrc,
             if is_verbatim {
@@ -347,6 +353,7 @@ pub async fn import_local_lrc(
                 LyricType::Line
             },
             "local-qrc".to_string(),
+            off,
         )
     } else {
         let parsed = parse_lrc(&unwrapped);
@@ -354,6 +361,7 @@ pub async fn import_local_lrc(
             parsed.lines,
             parsed.lyric_type.unwrap_or(LyricType::Line),
             "local-import".to_string(),
+            parsed.offset_ms,
         )
     };
 
@@ -401,7 +409,7 @@ pub async fn import_local_lrc(
         duration_ms: snap.duration_ms,
         source: source_name,
         source_id: None,
-        offset_ms: 0,
+        offset_ms: imported_offset_ms,
         lyric_type,
         folder_name,
         song_number: None,
@@ -536,7 +544,7 @@ pub async fn handle_track_changed(
                 },
                 source: fetched.source,
                 source_id: Some(fetched.source_id),
-                offset_ms: 0,
+                offset_ms: fetched.offset_ms,
                 lyric_type: fetched.lyric_type,
                 folder_name,
                 song_number: None,

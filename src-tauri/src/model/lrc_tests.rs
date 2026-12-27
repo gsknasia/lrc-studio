@@ -165,3 +165,27 @@ fn large_duplicate_timeline_preserves_input_order() {
     assert_eq!(merge_companion_lines(&mut lines, &pairs, false), 20000);
     assert_eq!(lines.last().unwrap().romaji.as_deref(), Some("19999"));
 }
+
+#[test]
+fn embedded_offset_tag_parsed_case_insensitively_and_bounded() {
+    assert_eq!(
+        parse_lrc("[offset:+500]\n[00:01.00]hello").offset_ms,
+        500
+    );
+    assert_eq!(
+        parse_lrc("[OFFSET: -350]\n[00:01.00]hello").offset_ms,
+        -350
+    );
+    assert_eq!(
+        parse_lrc("[offset:99999999]\n[00:01.00]hello").offset_ms,
+        0
+    );
+    assert_eq!(
+        extract_lrc_offset_ms("[ti:Test]\n[offset:-200]\n[1000,500]hi(1000,500)"),
+        -200
+    );
+    assert_eq!(
+        extract_lrc_offset_ms("[offset:120000]\n[1000,500]hi(1000,500)"),
+        0
+    );
+}

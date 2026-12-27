@@ -144,6 +144,7 @@ pub async fn fetch_lyrics(
         artist: artist.to_string(),
         album: album.to_string(),
         duration_ms,
+        offset_ms: parsed.offset_ms,
         lyric_type: parsed.lyric_type.unwrap_or(LyricType::Line),
         lines: parsed.lines,
         cover_url: None,

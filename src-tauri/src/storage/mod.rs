@@ -684,11 +684,13 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
     if content.len() > 4 * 1024 * 1024 || content.trim().is_empty() {
         return Err("Empty file or size exceeds 4 MiB".into());
     }
+    let mut updated_offset: Option<i64> = None;
     if path.ends_with(LYRIC_FILE) {
         let parsed = parse_lrc(content);
+        let orig_parsed = parse_lrc(original);
         if matches!(parsed.lyric_type, Some(LyricType::Plain))
             && matches!(
-                parse_lrc(original).lyric_type,
+                orig_parsed.lyric_type,
                 Some(LyricType::Line | LyricType::Verbatim)
             )
         {
@@ -696,6 +698,9 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
         }
         if !parsed.lines.iter().any(|line| !line.text.trim().is_empty()) {
             return Err("No valid lyric lines".into());
+        }
+        if parsed.offset_ms != orig_parsed.offset_ms {
+            updated_offset = Some(parsed.offset_ms);
         }
     } else {
         let pairs = parse_companion_lrc(content);
@@ -716,6 +721,21 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
     }
     if read_optional(path)?.unwrap_or_default() != original {
         return Err("File changed on disk. Copy your draft and reload before saving.".into());
+    }
+    if let (Some(new_offset), Some(parent)) = (updated_offset, path.parent()) {
+        let meta_path = parent.join(META_FILE);
+        if let Some(meta_text) = read_optional(&meta_path)? {
+            if let Ok(mut meta) = serde_json::from_str::<SongMeta>(&meta_text) {
+                meta.offset_ms = new_offset;
+                meta.updated_at = Utc::now().to_rfc3339();
+                let meta_json = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+                return transaction::commit(&[
+                    (path.to_owned(), content.as_bytes()),
+                    (meta_path, &meta_json),
+                ])
+                .map_err(|e| e.to_string());
+            }
+        }
     }
     transaction::commit(&[(path.to_owned(), content.as_bytes())]).map_err(|e| e.to_string())
 }

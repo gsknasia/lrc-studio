@@ -4,7 +4,8 @@ use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::model::lrc::{
-    has_valid_timeline, merge_companion_lines, parse_companion_lrc, parse_lrc,
+    extract_lrc_offset_ms, has_valid_timeline, merge_companion_lines, parse_companion_lrc,
+    parse_lrc,
 };
 use crate::model::{LyricLine, LyricType, RubyValidationStatus, SearchCandidate, WordSpan};
 
@@ -716,16 +717,23 @@ fn build_qq_lyrics(
     roma_text: &str,
 ) -> Result<FetchedLyrics, String> {
     let content = extract_qrc_lyric_content(lyric_text);
-    let (mut lines, lyric_type, source_label) = if looks_like_qrc(&content) {
+    let (mut lines, lyric_type, source_label, offset_ms) = if looks_like_qrc(&content) {
         let parsed = parse_qrc_content(&content);
         if !parsed.is_empty() {
-            (parsed, LyricType::Verbatim, "qqmusic-qrc".to_string())
+            let off = extract_lrc_offset_ms(&content);
+            let off = if off != 0 {
+                off
+            } else {
+                extract_lrc_offset_ms(lyric_text)
+            };
+            (parsed, LyricType::Verbatim, "qqmusic-qrc".to_string(), off)
         } else {
             let lrc = parse_lrc(&content);
             (
                 lrc.lines,
                 lrc.lyric_type.unwrap_or(LyricType::Line),
                 "qqmusic-lrc".to_string(),
+                lrc.offset_ms,
             )
         }
     } else {
@@ -734,6 +742,7 @@ fn build_qq_lyrics(
             lrc.lines,
             lrc.lyric_type.unwrap_or(LyricType::Line),
             "qqmusic-lrc".to_string(),
+            lrc.offset_ms,
         )
     };
 
@@ -794,6 +803,7 @@ fn build_qq_lyrics(
         artist: artist.to_string(),
         album: album.to_string(),
         duration_ms,
+        offset_ms,
         lyric_type: final_type,
         lines,
         cover_url: None,

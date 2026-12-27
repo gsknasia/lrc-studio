@@ -127,11 +127,30 @@ pub fn is_credit_or_meta_line(text: &str) -> bool {
 
 /// Parse Enhanced LRC (`[mm:ss.xx]<mm:ss.xxx>word...`) or standard LRC (`[mm:ss.xx]line`)
 /// or plain text lyrics into a normalized `ParsedLrc`.
+const MAX_EMBEDDED_OFFSET_MS: i64 = 60_000;
+
+/// Extract `[offset:ms]` from raw LRC/QRC/YRC text (case-insensitive, supports `+`/`-` signs).
+/// Ignores unreasonable values outside `±60s` so malformed tags never break playback.
+pub fn extract_lrc_offset_ms(input: &str) -> i64 {
+    let re = Regex::new(r"(?i)^\[offset\s*:\s*([+-]?\d+)\s*\]$").unwrap();
+    for raw_line in input.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim();
+        if let Some(caps) = re.captures(line) {
+            if let Ok(off) = caps[1].parse::<i64>() {
+                if (-MAX_EMBEDDED_OFFSET_MS..=MAX_EMBEDDED_OFFSET_MS).contains(&off) {
+                    return off;
+                }
+            }
+        }
+    }
+    0
+}
+
 pub fn parse_lrc(input: &str) -> ParsedLrc {
     let input = input.trim_start_matches('\u{feff}');
     let ts_re = Regex::new(r"\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap();
     let word_re = Regex::new(r"<(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)>").unwrap();
-    let tag_re = Regex::new(r"^\[(ti|ar|al|by|offset):(.*)\]$").unwrap();
+    let tag_re = Regex::new(r"(?i)^\[(ti|ar|al|by|offset):(.*)\]$").unwrap();
 
     let mut result = ParsedLrc::default();
     let mut raw_entries: Vec<(u64, String, Vec<WordSpan>)> = Vec::new();
@@ -155,7 +174,9 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
                 "by" => result.by = Some(val),
                 "offset" => {
                     if let Ok(off) = val.parse::<i64>() {
-                        result.offset_ms = off;
+                        if (-MAX_EMBEDDED_OFFSET_MS..=MAX_EMBEDDED_OFFSET_MS).contains(&off) {
+                            result.offset_ms = off;
+                        }
                     }
                 }
                 _ => {}

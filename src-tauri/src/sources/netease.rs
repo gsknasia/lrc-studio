@@ -2,7 +2,9 @@ use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::model::lrc::{merge_companion_lines, parse_companion_lrc, parse_lrc};
+use crate::model::lrc::{
+    extract_lrc_offset_ms, merge_companion_lines, parse_companion_lrc, parse_lrc,
+};
 use crate::model::{LyricLine, LyricType, RubyValidationStatus, SearchCandidate, WordSpan};
 
 use super::{score_candidate_with_aliases, FetchedLyrics};
@@ -188,16 +190,22 @@ pub async fn fetch_lyrics(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let (mut lines, lyric_type, source_label) = if !yrc.trim().is_empty() {
+    let (mut lines, lyric_type, source_label, offset_ms) = if !yrc.trim().is_empty() {
         let parsed = parse_yrc_content(yrc);
         if !parsed.is_empty() {
-            (parsed, LyricType::Verbatim, "netease-yrc".to_string())
+            (
+                parsed,
+                LyricType::Verbatim,
+                "netease-yrc".to_string(),
+                extract_lrc_offset_ms(yrc),
+            )
         } else {
             let p = parse_lrc(lrc);
             (
                 p.lines,
                 p.lyric_type.unwrap_or(LyricType::Line),
                 "netease-lrc".to_string(),
+                p.offset_ms,
             )
         }
     } else if !lrc.trim().is_empty() {
@@ -206,6 +214,7 @@ pub async fn fetch_lyrics(
             p.lines,
             p.lyric_type.unwrap_or(LyricType::Line),
             "netease-lrc".to_string(),
+            p.offset_ms,
         )
     } else {
         return Err("网易云未返回歌词".to_string());
@@ -231,6 +240,7 @@ pub async fn fetch_lyrics(
         artist: artist.to_string(),
         album: album.to_string(),
         duration_ms,
+        offset_ms,
         lyric_type,
         lines,
         cover_url: None,
