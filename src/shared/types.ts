@@ -56,6 +56,7 @@ export interface RawFilesPresent {
 }
 
 export interface LoadedSong {
+  read_warnings?: string[];
   meta: SongMeta;
   folder_path: string;
   lines: LyricLine[];

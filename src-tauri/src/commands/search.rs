@@ -22,7 +22,7 @@ use crate::sources::qqmusic::{
 use crate::sources::qrc_decrypt::{decrypt_qrc_bytes, decrypt_qrc_hex};
 use crate::storage::{
     append_search_log, find_local_song_folder, load_custom_readings, load_song_from_folder,
-    sanitize_folder_name, save_roma_file, save_song_bundle, save_trans_file,
+    sanitize_folder_name, save_bundle, save_song_bundle, SaveMode,
 };
 
 #[tauri::command]
@@ -112,11 +112,16 @@ pub async fn apply_search_candidate(
     bind_to_current_track: bool,
 ) -> Result<LoadedSong, String> {
     let mut fetched = sources::fetch_candidate(&state.http, &candidate).await?;
-    if classify_lyric_quality(&fetched.lines, fetched.lyric_type.clone()) == LyricQualityIssue::Empty
+    if classify_lyric_quality(&fetched.lines, fetched.lyric_type.clone())
+        == LyricQualityIssue::Empty
     {
         return Err("该歌词源仅包含无效元数据或为空，无法导入".to_string());
     }
-    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let settings = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
     let snap = state.player.snapshot_light();
 
@@ -178,7 +183,7 @@ pub async fn apply_search_candidate(
         no_lyrics: false,
     };
 
-    // Overwrite companions since user explicitly selected a new lyric source
+    // Preserve locally edited companions on source changes.
     mark_internal_write(&state);
     let folder = save_song_bundle(&lyrics_dir, &mut meta, &fetched.lines)?;
     mark_internal_write(&state);
@@ -201,7 +206,9 @@ pub struct DecryptedQrcPayload {
 /// raw 3DES + Zlib, hex-encoded QRC, or plaintext QRC/XML) and extract clean QRC text & metadata.
 #[tauri::command]
 pub fn decrypt_local_qrc(bytes: Vec<u8>) -> Result<DecryptedQrcPayload, String> {
-    if bytes.len() > 4 * 1024 * 1024 { return Err("File exceeds 4 MiB".into()); }
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err("File exceeds 4 MiB".into());
+    }
     let decrypted = decrypt_qrc_bytes(&bytes)?;
     let content = extract_qrc_lyric_content(&decrypted);
     let (title, artist, album) = extract_qrc_meta_tags(&content);
@@ -216,7 +223,9 @@ pub fn decrypt_local_qrc(bytes: Vec<u8>) -> Result<DecryptedQrcPayload, String> 
         (cnt, is_v)
     };
     if line_count == 0 {
-        return Err("QRC 解密后未发现有效歌词行，请确认该文件为有效的 QQ 音乐 QRC 歌词".to_string());
+        return Err(
+            "QRC 解密后未发现有效歌词行，请确认该文件为有效的 QQ 音乐 QRC 歌词".to_string(),
+        );
     }
     Ok(DecryptedQrcPayload {
         content,
@@ -245,6 +254,37 @@ fn unwrap_qrc_or_text(raw: &str) -> String {
     }
 }
 
+fn merge_imports(
+    lines: &mut [crate::model::LyricLine],
+    raw_trans: Option<&str>,
+    raw_roma: Option<&str>,
+    allow_partial: bool,
+) -> Result<(bool, bool), String> {
+    let mut warnings = Vec::new();
+    let mut merge = |raw: Option<&str>, translation: bool| -> Result<bool, String> {
+        let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+            return Ok(false);
+        };
+        let pairs = parse_companion_qrc_or_lrc(raw);
+        let label = if translation { "trans.lrc" } else { "roma.lrc" };
+        let matched = merge_companion_lines(lines, &pairs, translation);
+        if matched == 0 {
+            return Err(format!("NO_MATCH:{label}"));
+        }
+        if matched * 5 < pairs.len() * 4 {
+            warnings.push(format!("{label} {matched}/{}", pairs.len()));
+        }
+        Ok(true)
+    };
+    let trans = merge(raw_trans, true)?;
+    let roma = merge(raw_roma, false)?;
+    if !warnings.is_empty() && !allow_partial {
+        return Err(format!("PARTIAL:{}", warnings.join(", ")));
+    }
+
+    Ok((trans, roma))
+}
+
 fn parse_companion_qrc_or_lrc(raw: &str) -> Vec<(u64, String)> {
     let content = unwrap_qrc_or_text(raw);
     let pairs = if looks_like_qrc(&content) {
@@ -271,6 +311,7 @@ pub async fn import_local_lrc(
     artist: String,
     raw_roma: Option<String>,
     raw_trans: Option<String>,
+    allow_partial: Option<bool>,
 ) -> Result<LoadedSong, String> {
     if raw_content.len() > 4 * 1024 * 1024 {
         return Err("File exceeds 4 MiB".into());
@@ -320,28 +361,12 @@ pub async fn import_local_lrc(
         return Err("未能从导入内容中解析出任何歌词行".to_string());
     }
 
-    // Merge optional companion qmts (translation) and qmRoma (romaji) files
-    let mut imported_trans = false;
-    if let Some(ref tr) = raw_trans {
-        if !tr.trim().is_empty() {
-            let pairs = parse_companion_qrc_or_lrc(tr);
-            if !pairs.is_empty() {
-                merge_companion_lines(&mut lines, &pairs, true);
-                imported_trans = true;
-            }
-        }
-    }
-
-    let mut imported_roma = false;
-    if let Some(ref rm) = raw_roma {
-        if !rm.trim().is_empty() {
-            let pairs = parse_companion_qrc_or_lrc(rm);
-            if !pairs.is_empty() {
-                merge_companion_lines(&mut lines, &pairs, false);
-                imported_roma = true;
-            }
-        }
-    }
+    let (trans, roma) = merge_imports(
+        &mut lines,
+        raw_trans.as_deref(),
+        raw_roma.as_deref(),
+        allow_partial.unwrap_or(false),
+    )?;
 
     if settings.auto_generate_ruby && detect_song_language(&lines) == DetectedLanguage::Japanese {
         crate::annotator::init_annotator_async().await;
@@ -353,7 +378,7 @@ pub async fn import_local_lrc(
         &custom_readings,
         false,
         settings.auto_generate_ruby,
-        settings.auto_generate_romaji,
+        settings.auto_generate_romaji && !roma,
         false,
     );
 
@@ -386,14 +411,12 @@ pub async fn import_local_lrc(
     };
 
     mark_internal_write(&state);
-    let folder = save_song_bundle(&lyrics_dir, &mut meta, &lines)?;
-    // Explicitly supplied qmts / qmRoma files overwrite existing companion files (with atomic .bak backup)
-    if imported_trans {
-        save_trans_file(&folder, &lines)?;
-    }
-    if imported_roma {
-        save_roma_file(&folder, &lines)?;
-    }
+    let folder = save_bundle(
+        &lyrics_dir,
+        &mut meta,
+        &lines,
+        SaveMode::Import { trans, roma },
+    )?;
     mark_internal_write(&state);
     let loaded = load_song_from_folder(&folder)?;
     broadcast_library_and_song(&app, &state, Some(loaded.clone()));
@@ -414,20 +437,33 @@ pub async fn handle_track_changed(
 ) {
     let state = app.state::<AppState>();
     let is_current = || state.track_generation.load(Ordering::SeqCst) == generation;
-    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let settings = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
 
     // 1. Always check local library first (user/AI edits take highest priority!)
     if let Some(folder) = find_local_song_folder(&lyrics_dir, &artist, &title) {
-        if let Ok(loaded) = load_song_from_folder(&folder) {
-            if !is_current() {
-                return;
+        match load_song_from_folder(&folder) {
+            Ok(loaded) => {
+                if !is_current() {
+                    return;
+                }
+                *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "ready".to_string();
+                let _ = app.emit("song-status", "ready");
+                broadcast_song_only(app, &state, Some(loaded));
             }
-            *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "ready".to_string();
-            let _ = app.emit("song-status", "ready");
-            broadcast_song_only(app, &state, Some(loaded));
-            return;
+            Err(err) if is_current() => {
+                broadcast_song_only(app, &state, None);
+                let msg = format!("error: {err}");
+                *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = msg.clone();
+                let _ = app.emit("song-status", msg);
+            }
+            Err(_) => {}
         }
+        return;
     }
 
     if !is_current() {
@@ -470,7 +506,14 @@ pub async fn handle_track_changed(
             let auto_roma = settings.auto_generate_romaji;
             let annotated_lines = tokio::task::spawn_blocking(move || {
                 let mut l = lines_in;
-                let _ = annotate_song_lines(&mut l, &custom_readings, false, auto_ruby, auto_roma, false);
+                let _ = annotate_song_lines(
+                    &mut l,
+                    &custom_readings,
+                    false,
+                    auto_ruby,
+                    auto_roma,
+                    false,
+                );
                 l
             })
             .await
@@ -502,9 +545,17 @@ pub async fn handle_track_changed(
                 no_lyrics: false,
             };
 
+            if !is_current() {
+                return;
+            }
             mark_internal_write(&state);
-            let saved = save_song_bundle(&lyrics_dir, &mut meta, &fetched.lines)
-                .and_then(|folder| load_song_from_folder(&folder));
+            let saved = save_bundle(
+                &lyrics_dir,
+                &mut meta,
+                &fetched.lines,
+                SaveMode::Auto(&is_current),
+            )
+            .and_then(|folder| load_song_from_folder(&folder));
             mark_internal_write(&state);
 
             if !is_current() {
@@ -513,7 +564,8 @@ pub async fn handle_track_changed(
 
             match saved {
                 Ok(loaded) => {
-                    *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "ready".to_string();
+                    *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) =
+                        "ready".to_string();
                     let _ = app.emit("song-status", "ready");
                     broadcast_library_and_song(app, &state, Some(loaded));
                 }
@@ -529,6 +581,36 @@ pub async fn handle_track_changed(
             *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "not_found".to_string();
             let _ = app.emit("song-status", "not_found");
             broadcast_song_only(app, &state, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_unmatched_or_empty_even_if_partial_allowed() {
+        for raw in ["invalid", "[00:01.151]miss"] {
+            let mut lines = parse_lrc("[00:01.000]one").lines;
+            assert_eq!(
+                merge_imports(&mut lines, Some(raw), None, true).unwrap_err(),
+                "NO_MATCH:trans.lrc"
+            );
+        }
+    }
+
+    #[test]
+    fn requires_confirmation_for_low_coverage() {
+        let raw = Some("[00:01.000]one\n[00:10.000]two");
+        for allowed in [false, true] {
+            let mut lines = parse_lrc("[00:01.000]text").lines;
+            let result = merge_imports(&mut lines, None, raw, allowed);
+            if allowed {
+                assert_eq!(result.unwrap(), (false, true));
+            } else {
+                assert_eq!(result.unwrap_err(), "PARTIAL:roma.lrc 1/2");
+            }
         }
     }
 }

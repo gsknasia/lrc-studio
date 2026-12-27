@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { confirm as confirmImport } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -189,6 +190,20 @@ export default function App() {
   const rawKey = JSON.stringify([song?.folder_path, rawKind]);
   type Draft = { original: string; text: string };
   const drafts = useRef(new Map<string, Draft>());
+  const draftKey = "lrcstudio:draft:" + rawKey;
+  const draftWarning = useRef(false);
+  const updateDraft = (value?: Draft) => {
+    if (value) drafts.current.set(rawKey, value);
+    else drafts.current.delete(rawKey);
+    try {
+      if (value) localStorage.setItem(draftKey, JSON.stringify(value));
+      else localStorage.removeItem(draftKey);
+      draftWarning.current = false;
+    } catch {
+      if (!draftWarning.current) showToast(t.draftUnavailable);
+      draftWarning.current = true;
+    }
+  };
   const [raw, setRaw] = useState<{ key: string; draft: Draft } | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [saving, setSaving] = useState(false);
@@ -197,8 +212,7 @@ export default function App() {
   const setRawContent = (text: string) => {
     if (!draft || saving) return;
     const next = { ...draft, text };
-    if (text === draft.original) drafts.current.delete(rawKey);
-    else drafts.current.set(rawKey, next);
+    updateDraft(text === draft.original ? undefined : next);
     setRaw({ key: rawKey, draft: next });
   };
   const [importSlot, setImportSlot] = useState<ImportSlotKind>("lyric");
@@ -207,6 +221,9 @@ export default function App() {
   const [importTrans, setImportTrans] = useState("");
   const [importTitle, setImportTitle] = useState("");
   const [importArtist, setImportArtist] = useState("");
+  const [importBusy, setImportBusy] = useState(false);
+  const hasImport = useRef(false);
+  hasImport.current = Boolean(importText || importTrans || importRoma || importBusy);
 
   // Ruby inline edit modal & fonts
   const [editingRuby, setEditingRuby] = useState<EditingRubyState | null>(null);
@@ -338,8 +355,10 @@ export default function App() {
         setSearchQuery(
           buildCleanSearchBoxText(ev.payload.title, ev.payload.artist),
         );
-        setImportTitle(ev.payload.title);
-        setImportArtist(ev.payload.artist);
+        if (!hasImport.current) {
+          setImportTitle(ev.payload.title);
+          setImportArtist(ev.payload.artist);
+        }
         setPreviewCache({});
       }
     });
@@ -421,7 +440,19 @@ export default function App() {
   useEffect(() => {
     setRaw(null);
     if (tab !== "files" || !song) return;
-    const cached = drafts.current.get(rawKey);
+    let cached = drafts.current.get(rawKey);
+    if (!cached) {
+      try {
+        const stored = JSON.parse(localStorage.getItem(draftKey) ?? "null");
+        if (typeof stored?.text === "string" && typeof stored?.original === "string") {
+          cached = { text: stored.text, original: stored.original };
+          drafts.current.set(rawKey, cached);
+          showToast(t.draftRestored);
+        }
+      } catch {
+        showToast(t.draftUnavailable);
+      }
+    }
     if (cached) {
       setRaw({ key: rawKey, draft: cached });
       return;
@@ -608,7 +639,10 @@ export default function App() {
     }
   };
 
+  const importing = useRef(false);
+  const uploadId = useRef(0);
   const handleImportLrc = async () => {
+    if (importing.current) return;
     if (!importText.trim()) {
       showToast(t.toastPasteLrcFirst);
       return;
@@ -616,14 +650,28 @@ export default function App() {
     const title =
       importTitle.trim() || player?.title || t.manualImportDefaultTitle;
     const artist = importArtist.trim() || player?.artist || "";
+    importing.current = true;
+    setImportBusy(true);
     try {
-      await invoke("import_local_lrc", {
+      const args = {
         rawContent: importText,
         title,
         artist,
         rawRoma: importRoma.trim() ? importRoma : null,
         rawTrans: importTrans.trim() ? importTrans : null,
-      });
+      };
+      try {
+        await invoke("import_local_lrc", { ...args, allowPartial: false });
+      } catch (err) {
+        const message = String(err);
+        if (message.startsWith("NO_MATCH:")) {
+          showToast(fmt(t.noMatchingRows, { file: message.slice(9) }));
+          return;
+        }
+        if (!message.startsWith("PARTIAL:")) throw err;
+        if (!await confirmImport(fmt(t.partialImport, { rows: message.slice(8) }), { kind: "warning" })) return;
+        await invoke("import_local_lrc", { ...args, allowPartial: true });
+      }
       setImportText("");
       setImportRoma("");
       setImportTrans("");
@@ -633,6 +681,9 @@ export default function App() {
       setTab("lyrics");
     } catch (e) {
       showToast(fmt(t.toastImportFailed, { err: String(e) }));
+    } finally {
+      importing.current = false;
+      setImportBusy(false);
     }
   };
 
@@ -641,12 +692,17 @@ export default function App() {
     e.target.value = "";
     if (picked.length === 0) return;
 
+    if (importing.current) return;
+    setImportBusy(true);
+    const request = ++uploadId.current;
+    const staged = new Map<ImportSlotKind, string>();
     let nextTitle = importTitle;
     let nextArtist = importArtist;
     const loadedLabels: string[] = [];
     let lastLoadedSlot: ImportSlotKind | null = null;
 
     try {
+      if (picked.length > 3) throw new Error(t.duplicateSlot);
       for (const file of picked) {
         if (file.size > 4 * 1024 * 1024) {
           throw new Error(`${file.name}: File exceeds 4 MiB`);
@@ -658,6 +714,7 @@ export default function App() {
             ? classified.kind
             : importSlot;
 
+        if (staged.has(targetSlot)) throw new Error(t.duplicateSlot);
         const isQrc = /\.qrc$/i.test(file.name);
         const buf = await file.arrayBuffer();
         const bytes = new Uint8Array(buf);
@@ -699,28 +756,23 @@ export default function App() {
           }).decode(bytes);
         }
 
-        if (targetSlot === "roma") {
-          setImportRoma(contentText);
-          loadedLabels.push(t.importSlotRoma);
-        } else if (targetSlot === "trans") {
-          setImportTrans(contentText);
-          loadedLabels.push(t.importSlotTrans);
-        } else {
-          setImportText(contentText);
-          loadedLabels.push(t.importSlotLyric);
-        }
+        if (request !== uploadId.current) return;
+        staged.set(targetSlot, contentText);
+        loadedLabels.push(targetSlot === "roma" ? t.importSlotRoma : targetSlot === "trans" ? t.importSlotTrans : t.importSlotLyric);
         lastLoadedSlot = targetSlot;
 
-        if (!nextTitle && metaTitle) {
-          nextTitle = metaTitle;
-          setImportTitle(metaTitle);
-        }
-        if (!nextArtist && metaArtist) {
-          nextArtist = metaArtist;
-          setImportArtist(metaArtist);
-        }
+        if (!nextTitle && metaTitle) nextTitle = metaTitle;
+        if (!nextArtist && metaArtist) nextArtist = metaArtist;
       }
 
+      if (request !== uploadId.current) return;
+      for (const [kind, value] of staged) {
+        if (kind === "lyric") setImportText(value);
+        else if (kind === "roma") setImportRoma(value);
+        else setImportTrans(value);
+      }
+      setImportTitle(nextTitle);
+      setImportArtist(nextArtist);
       if (picked.length > 1) {
         setImportSlot("lyric");
       } else if (lastLoadedSlot) {
@@ -733,9 +785,16 @@ export default function App() {
         );
       }
     } catch (err) {
-      showToast(fmt(t.toastImportFailed, { err: String(err) }));
+      if (request === uploadId.current) showToast(fmt(t.toastImportFailed, { err: String(err) }));
+    } finally {
+      if (request === uploadId.current) setImportBusy(false);
     }
   };
+
+  const companionWarnings = song?.read_warnings?.join("\n");
+  useEffect(() => {
+    if (companionWarnings) showToast(fmt(t.companionWarning, { err: companionWarnings }));
+  }, [companionWarnings, song?.folder_path]);
 
   const handleToggleNoLyrics = async (next: boolean) => {
     try {
@@ -764,7 +823,7 @@ export default function App() {
         original: draft.original,
         folderPath: song.folder_path,
       });
-      drafts.current.delete(rawKey);
+      updateDraft();
       setRaw(current => current?.key === rawKey
         ? { key: rawKey, draft: { original: rawContent, text: rawContent } }
         : current);
@@ -1124,7 +1183,7 @@ export default function App() {
               rawBusy={!draft || saving}
               onReloadRaw={() => {
                 if (saving || (drafts.current.has(rawKey) && !window.confirm(t.discardDraft))) return;
-                drafts.current.delete(rawKey);
+                updateDraft();
                 setRaw(null);
                 setReloadToken(n => n + 1);
               }}
@@ -1146,6 +1205,7 @@ export default function App() {
               importTrans={importTrans}
               onImportTransChange={setImportTrans}
               onFileUpload={handleFileUpload}
+              importBusy={importBusy}
               onImportLrc={handleImportLrc}
               t={t}
             />

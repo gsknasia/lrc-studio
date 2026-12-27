@@ -146,6 +146,12 @@ export interface Messages {
   rawHintDefault: string;
   copyAllBtn: string;
   reloadRaw: string;
+  noMatchingRows: string;
+  partialImport: string;
+  duplicateSlot: string;
+  draftUnavailable: string;
+  draftRestored: string;
+  companionWarning: string;
   discardDraft: string;
   saveAndReloadBtn: string;
   importCardTitle: string;
@@ -258,8 +264,6 @@ export interface Messages {
   openDirBtn: string;
   searchLogBtn: string;
   searchLogTitle: string;
-  footnoteShortcutPrefix: string;
-  footnoteShortcutSuffix: string;
   footnoteSmtcPrefix: string;
   footnoteNoSmtc: string;
 

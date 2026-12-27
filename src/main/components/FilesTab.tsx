@@ -33,6 +33,7 @@ interface FilesTabProps {
   importTrans: string;
   onImportTransChange: (v: string) => void;
   onFileUpload: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  importBusy: boolean;
   onImportLrc: () => void;
   t: Messages;
 }
@@ -62,6 +63,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   importTrans,
   onImportTransChange,
   onFileUpload,
+  importBusy,
   onImportLrc,
   t,
 }) => {
@@ -173,7 +175,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
         </div>
       )}
 
-      <div className="card">
+      <fieldset disabled={importBusy} className="card" style={{ minWidth: 0, marginInline: 0 }}>
         <div className="card-title">
           <span>{t.importCardTitle}</span>
           <label className="btn sm" style={{ cursor: "pointer" }}>
@@ -261,7 +263,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
             <Upload size={14} /> {t.importAndSaveBtn}
           </button>
         </div>
-      </div>
+      </fieldset>
     </div>
   );
 };

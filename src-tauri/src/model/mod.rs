@@ -78,6 +78,8 @@ pub struct RawFilesPresent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedSong {
+    #[serde(default)]
+    pub read_warnings: Vec<String>,
     pub meta: SongMeta,
     pub folder_path: String,
     pub lines: Vec<LyricLine>,

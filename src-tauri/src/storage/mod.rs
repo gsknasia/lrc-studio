@@ -295,7 +295,7 @@ pub fn ensure_numbered_folders(lyrics_dir: &Path) {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() || !path.join(LYRIC_FILE).exists() {
+        if !path.is_dir() || !path.join(LYRIC_FILE).exists() || transaction::has_pending(&path) {
             continue;
         }
         let name = path
@@ -328,7 +328,10 @@ pub fn ensure_numbered_folders(lyrics_dir: &Path) {
         let mut new_name = format_numbered_folder(target_num);
         let mut new_path = lyrics_dir.join(&new_name);
         while new_path.exists() && new_path != old_path {
-            max_num += 1;
+            let Some(next) = max_num.checked_add(1) else {
+                return;
+            };
+            max_num = next;
             target_num = max_num;
             new_name = format_numbered_folder(target_num);
             new_path = lyrics_dir.join(&new_name);
@@ -342,11 +345,17 @@ pub fn ensure_numbered_folders(lyrics_dir: &Path) {
     unnumbered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut next_num = max_num;
     for (_, old_name, old_path) in unnumbered {
-        next_num += 1;
+        let Some(next) = next_num.checked_add(1) else {
+            return;
+        };
+        next_num = next;
         let mut new_name = format_numbered_folder(next_num);
         let mut new_path = lyrics_dir.join(&new_name);
         while new_path.exists() {
-            next_num += 1;
+            let Some(next) = next_num.checked_add(1) else {
+                return;
+            };
+            next_num = next;
             new_name = format_numbered_folder(next_num);
             new_path = lyrics_dir.join(&new_name);
         }
@@ -468,29 +477,62 @@ pub fn write_library_index(lyrics_dir: &Path) {
     }
 }
 
-fn next_song_number(lyrics_dir: &Path) -> u32 {
-    let mut max_num: u32 = 0;
-    if let Ok(entries) = fs::read_dir(lyrics_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if let Some(num) = parse_folder_number(name) {
-                    if num > max_num {
-                        max_num = num;
-                    }
-                }
-            }
+fn next_song_number(lyrics_dir: &Path) -> Result<u32, String> {
+    let mut max_num = 0u32;
+    for entry in fs::read_dir(lyrics_dir).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        if let Some(num) = name.to_str().and_then(parse_folder_number) {
+            max_num = max_num.max(num);
         }
     }
-    max_num + 1
+    max_num
+        .checked_add(1)
+        .ok_or_else(|| "Song folder numbering exhausted".to_string())
+}
+
+// Recheck on disk. A fuzzy playback match or stale index must never authorize replacement.
+fn exact_folder(root: &Path, artist: &str, title: &str) -> Result<Option<PathBuf>, String> {
+    let mut found = None;
+    let matches = |a: &str, t: &str| a.trim() == artist.trim() && t.trim() == title.trim();
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            continue;
+        }
+        let dir = entry.path();
+        let recovery = transaction::recover(&dir);
+        if !dir.join(LYRIC_FILE).is_file() {
+            continue;
+        }
+        let same = match read_optional(&dir.join(META_FILE)) {
+            Ok(Some(raw)) => {
+                serde_json::from_str::<SongMeta>(&raw).is_ok_and(|v| matches(&v.artist, &v.title))
+            }
+            Ok(None) => fs::read_to_string(dir.join(LYRIC_FILE)).is_ok_and(|raw| {
+                let v = parse_lrc(&raw);
+                matches(
+                    v.artist.as_deref().unwrap_or_default(),
+                    v.title
+                        .as_deref()
+                        .unwrap_or(&entry.file_name().to_string_lossy()),
+                )
+            }),
+            Err(_) => false,
+        };
+        if same {
+            recovery.map_err(|e| e.to_string())?;
+        }
+        if same && found.replace(dir).is_some() {
+            return Err("Multiple songs share this title and artist".into());
+        }
+    }
+    Ok(found)
 }
 
 /// Find an existing song folder inside `lyrics_dir` matching `(artist, title)`.
 /// Checks `index.json` first (O(1) single-file read), then falls back to scanning folders.
 pub fn find_local_song_folder(lyrics_dir: &Path, artist: &str, title: &str) -> Option<PathBuf> {
+    ensure_numbered_folders_once(lyrics_dir);
     let target_title = normalize_match_key(title);
     let target_artist = normalize_match_key(artist);
     if target_title.is_empty() {
@@ -500,6 +542,15 @@ pub fn find_local_song_folder(lyrics_dir: &Path, artist: &str, title: &str) -> O
     // Fast path: consult `index.json`
     if let Ok(idx_text) = fs::read_to_string(lyrics_dir.join(INDEX_FILE)) {
         if let Ok(index) = serde_json::from_str::<BTreeMap<String, LibraryIndexEntry>>(&idx_text) {
+            for (id, entry) in &index {
+                if is_pure_numeric_folder(id)
+                    && entry.artist.trim() == artist.trim()
+                    && entry.title.trim() == title.trim()
+                    && lyrics_dir.join(id).join(LYRIC_FILE).is_file()
+                {
+                    return Some(lyrics_dir.join(id));
+                }
+            }
             for (folder_id, entry) in index {
                 let mt = normalize_match_key(&entry.title);
                 let ma = normalize_match_key(&entry.artist);
@@ -509,6 +560,9 @@ pub fn find_local_song_folder(lyrics_dir: &Path, artist: &str, title: &str) -> O
                         || ma.contains(&target_artist)
                         || target_artist.contains(&ma))
                 {
+                    if !is_pure_numeric_folder(&folder_id) {
+                        continue;
+                    }
                     let candidate = lyrics_dir.join(&folder_id);
                     if candidate.join(LYRIC_FILE).exists() {
                         return Some(candidate);
@@ -553,6 +607,22 @@ fn ensure_numbered_folders_once(lyrics_dir: &Path) {
     static DONE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     let mut roots = DONE.lock().unwrap_or_else(|e| e.into_inner());
     if lyrics_dir.is_dir() && !roots.iter().any(|root| root == lyrics_dir) {
+        {
+            let _guard = transaction::WRITER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Ok(entries) = fs::read_dir(lyrics_dir) {
+                for entry in entries
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                {
+                    if let Err(e) = transaction::recover(&entry.path()) {
+                        eprintln!("Recovery failed: {e}");
+                        continue;
+                    }
+                }
+            }
+        }
         ensure_numbered_folders(lyrics_dir);
         roots.push(lyrics_dir.to_owned());
     }
@@ -617,7 +687,10 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
     if path.ends_with(LYRIC_FILE) {
         let parsed = parse_lrc(content);
         if matches!(parsed.lyric_type, Some(LyricType::Plain))
-            && matches!(parse_lrc(original).lyric_type, Some(LyricType::Line | LyricType::Verbatim))
+            && matches!(
+                parse_lrc(original).lyric_type,
+                Some(LyricType::Line | LyricType::Verbatim)
+            )
         {
             return Err("Cannot replace timed lyrics with untimed text".into());
         }
@@ -635,7 +708,12 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
             }
         }
     }
-    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = transaction::WRITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = path.parent() {
+        transaction::recover(parent).map_err(|e| e.to_string())?;
+    }
     if read_optional(path)?.unwrap_or_default() != original {
         return Err("File changed on disk. Copy your draft and reload before saving.".into());
     }
@@ -652,6 +730,14 @@ pub fn read_optional(path: &Path) -> Result<Option<String>, String> {
 
 /// Load the song and validate companion files against the original lyrics.
 pub fn load_song_from_folder(folder: &Path) -> Result<LoadedSong, String> {
+    let _guard = transaction::WRITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    transaction::recover(folder).map_err(|e| e.to_string())?;
+    load_song_locked(folder)
+}
+
+fn load_song_locked(folder: &Path) -> Result<LoadedSong, String> {
     let lyric_path = folder.join(LYRIC_FILE);
     let raw_lyric = fs::read_to_string(&lyric_path)
         .map_err(|e| format!("读取 {} 失败: {e}", lyric_path.display()))?;
@@ -690,17 +776,24 @@ pub fn load_song_from_folder(folder: &Path) -> Result<LoadedSong, String> {
     let ruby_path = folder.join(RUBY_FILE);
     let roma_path = folder.join(ROMA_FILE);
 
-    if let Some(trans_text) = read_optional(&trans_path)? {
+    let mut read_warnings = Vec::new();
+    let mut companion = |path: &Path| {
+        read_optional(path).unwrap_or_else(|err| {
+            read_warnings.push(err);
+            None
+        })
+    };
+    if let Some(trans_text) = companion(&trans_path) {
         let pairs = parse_companion_lrc(&trans_text);
         merge_companion_lines(&mut lines, &pairs, true);
     }
 
-    if let Some(roma_text) = read_optional(&roma_path)? {
+    if let Some(roma_text) = companion(&roma_path) {
         let pairs = parse_companion_lrc(&roma_text);
         merge_companion_lines(&mut lines, &pairs, false);
     }
 
-    if let Some(ruby_text) = read_optional(&ruby_path)? {
+    if let Some(ruby_text) = companion(&ruby_path) {
         apply_ruby_lrc_strict(&mut lines, &ruby_text);
     }
 
@@ -709,6 +802,7 @@ pub fn load_song_from_folder(folder: &Path) -> Result<LoadedSong, String> {
         .any(|l| matches!(l.ruby_status, RubyValidationStatus::Mismatch { .. }));
 
     Ok(LoadedSong {
+        read_warnings,
         meta,
         folder_path: folder.to_string_lossy().to_string(),
         lines,
@@ -729,28 +823,55 @@ pub fn save_song_bundle(
     meta: &mut SongMeta,
     lines: &[LyricLine],
 ) -> Result<PathBuf, String> {
+    save_bundle(lyrics_dir, meta, lines, SaveMode::Manual)
+}
+
+pub enum SaveMode<'a> {
+    Manual,
+    Import { trans: bool, roma: bool },
+    Auto(&'a dyn Fn() -> bool),
+}
+
+pub fn save_bundle(
+    lyrics_dir: &Path,
+    meta: &mut SongMeta,
+    lines: &[LyricLine],
+    mode: SaveMode<'_>,
+) -> Result<PathBuf, String> {
+    let (replace_trans, replace_roma) = match &mode {
+        SaveMode::Import { trans, roma } => (*trans, *roma),
+        _ => (false, false),
+    };
     fs::create_dir_all(lyrics_dir).map_err(|e| e.to_string())?;
     ensure_numbered_folders_once(lyrics_dir);
-    if lines.is_empty() { return Err("No lyric lines".into()); }
-    let guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if lines.is_empty() {
+        return Err("No lyric lines".into());
+    }
+    let guard = transaction::WRITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let SaveMode::Auto(current) = mode {
+        if !current() {
+            return Err("Track changed".into());
+        }
+    }
 
     // Reuse existing numbered folder if this song is already in the local library!
-    let (folder_name, song_num) = if let Some(existing) =
-        find_local_song_folder(lyrics_dir, &meta.artist, &meta.title)
-    {
-        let fname = existing
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let num = parse_folder_number(&fname);
-        (fname, num)
-    } else if is_pure_numeric_folder(&meta.folder_name) {
-        let num = parse_folder_number(&meta.folder_name);
-        (meta.folder_name.clone(), num)
-    } else {
-        let num = next_song_number(lyrics_dir);
-        (format_numbered_folder(num), Some(num))
-    };
+    let (folder_name, song_num) =
+        if let Some(existing) = exact_folder(lyrics_dir, &meta.artist, &meta.title)? {
+            if matches!(mode, SaveMode::Auto(_)) {
+                return Ok(existing);
+            }
+            let fname = existing
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let num = parse_folder_number(&fname);
+            (fname, num)
+        } else {
+            let num = next_song_number(lyrics_dir)?;
+            (format_numbered_folder(num), Some(num))
+        };
 
     let previous = lyrics_dir.join(&folder_name).join(META_FILE);
     if let Some(json) = read_optional(&previous)? {
@@ -774,10 +895,16 @@ pub fn save_song_bundle(
 
     // 3. Write trans.lrc (clean line-level LRC for AI translation)
     let trans_path = folder.join(TRANS_FILE);
-    let has_any_trans = lines
-        .iter()
-        .any(|l| l.translation.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false));
-    if has_any_trans && !trans_path.try_exists().map_err(|e| e.to_string())? {
+    let has_any_trans = lines.iter().any(|l| {
+        l.translation
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    });
+    if replace_trans && !has_any_trans {
+        return Err("No matching translations".into());
+    }
+    if has_any_trans && (replace_trans || !trans_path.try_exists().map_err(|e| e.to_string())?) {
         let trans_content = serialize_companion_lrc(
             "LrcStudio 歌词翻译文件 (纯净逐行时间戳，可直接交由 AI 翻译或润色，不影响原逐字时间轴)",
             lines,
@@ -796,10 +923,16 @@ pub fn save_song_bundle(
 
     // 5. Write roma.lrc (transliteration / romaji)
     let roma_path = folder.join(ROMA_FILE);
-    let has_any_roma = lines
-        .iter()
-        .any(|l| l.romaji.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false));
-    if has_any_roma && !roma_path.try_exists().map_err(|e| e.to_string())? {
+    let has_any_roma = lines.iter().any(|l| {
+        l.romaji
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    });
+    if replace_roma && !has_any_roma {
+        return Err("No matching romaji".into());
+    }
+    if has_any_roma && (replace_roma || !roma_path.try_exists().map_err(|e| e.to_string())?) {
         let roma_content = serialize_companion_lrc(
             "LrcStudio 音译 / 罗马音文件 (可直接修改，保存后自动热重载)",
             lines,
@@ -808,7 +941,15 @@ pub fn save_song_bundle(
         writes.push((roma_path, roma_content));
     }
 
-    let files: Vec<_> = writes.iter().map(|(path, text)| (path.clone(), text.as_bytes())).collect();
+    let files: Vec<_> = writes
+        .iter()
+        .map(|(path, text)| (path.clone(), text.as_bytes()))
+        .collect();
+    if let SaveMode::Auto(current) = mode {
+        if !current() {
+            return Err("Track changed".into());
+        }
+    }
     transaction::commit(&files).map_err(|e| e.to_string())?;
     drop(guard);
     write_library_index(lyrics_dir);
@@ -831,23 +972,16 @@ pub fn save_roma_file(folder: &Path, lines: &[LyricLine]) -> Result<(), String> 
     atomic_write(folder.join(ROMA_FILE), content).map_err(|e| format!("写入 roma.lrc 失败: {e}"))
 }
 
-/// Write only `trans.lrc` for a song folder.
-pub fn save_trans_file(folder: &Path, lines: &[LyricLine]) -> Result<(), String> {
-    let content = serialize_companion_lrc(
-        "LrcStudio 歌词翻译文件 (纯净逐行时间戳，可直接交由 AI 翻译或润色，不影响原逐字时间轴)",
-        lines,
-        |l| l.translation.as_deref(),
-    );
-    atomic_write(folder.join(TRANS_FILE), content).map_err(|e| format!("写入 trans.lrc 失败: {e}"))
-}
-
 /// Update `no_lyrics` flag in `meta.json` atomically.
 pub fn update_song_no_lyrics(folder: &Path, no_lyrics: bool) -> Result<(), String> {
     let meta_path = folder.join(META_FILE);
-    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = transaction::WRITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    transaction::recover(folder).map_err(|e| e.to_string())?;
     let mut meta: SongMeta = match fs::read_to_string(&meta_path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| format!("meta.json: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_song_from_folder(folder)?.meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_song_locked(folder)?.meta,
         Err(e) => return Err(e.to_string()),
     };
     meta.no_lyrics = no_lyrics;
@@ -867,11 +1001,11 @@ pub fn create_no_lyrics_song(
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(lyrics_dir).map_err(|e| e.to_string())?;
     ensure_numbered_folders_once(lyrics_dir);
-    let guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = transaction::WRITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
-    let (folder_name, song_num) = if let Some(existing) =
-        find_local_song_folder(lyrics_dir, artist, title)
-    {
+    let (folder_name, song_num) = if let Some(existing) = exact_folder(lyrics_dir, artist, title)? {
         let existing_name = existing
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -879,7 +1013,7 @@ pub fn create_no_lyrics_song(
         let num = parse_folder_number(&existing_name);
         (existing_name, num)
     } else {
-        let num = next_song_number(lyrics_dir);
+        let num = next_song_number(lyrics_dir)?;
         (format_numbered_folder(num), Some(num))
     };
 
@@ -888,8 +1022,9 @@ pub fn create_no_lyrics_song(
 
     let meta_path = folder.join(META_FILE);
     let mut meta = match read_optional(&meta_path)? {
-        Some(json) => serde_json::from_str::<SongMeta>(&json)
-            .map_err(|e| format!("meta.json: {e}"))?,
+        Some(json) => {
+            serde_json::from_str::<SongMeta>(&json).map_err(|e| format!("meta.json: {e}"))?
+        }
         None => SongMeta {
             title: title.trim().to_string(),
             artist: artist.trim().to_string(),
@@ -963,10 +1098,13 @@ pub fn export_ai_translation_template(
 
 pub fn update_song_offset(folder: &Path, offset_ms: i64) -> Result<(), String> {
     let meta_path = folder.join(META_FILE);
-    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = transaction::WRITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    transaction::recover(folder).map_err(|e| e.to_string())?;
     let mut meta: SongMeta = match fs::read_to_string(&meta_path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| format!("meta.json: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_song_from_folder(folder)?.meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_song_locked(folder)?.meta,
         Err(e) => return Err(e.to_string()),
     };
     meta.offset_ms = offset_ms;
@@ -1023,17 +1161,19 @@ mod tests {
 
     #[test]
     fn test_numeric_folder_migration_and_index_lookup() {
-        let base = std::env::temp_dir().join(format!(
-            "lrcstudio_test_index_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("lrcstudio_test_index_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
         // 1. Interim numbered folder `001 - YOASOBI - 夜に駆ける`
         let f1 = base.join("001 - YOASOBI - 夜に駆ける");
         fs::create_dir_all(&f1).unwrap();
-        fs::write(f1.join(LYRIC_FILE), "[00:01.00]沈むように溶けてゆくように\n").unwrap();
+        fs::write(
+            f1.join(LYRIC_FILE),
+            "[00:01.00]沈むように溶けてゆくように\n",
+        )
+        .unwrap();
 
         // 2. Legacy unnumbered folder `Ado - 唱`
         let f2 = base.join("Ado - 唱");

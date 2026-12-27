@@ -396,10 +396,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <strong style={{ color: "var(--text)", fontWeight: 600 }}>
             LrcStudio{appVersion ? ` v${appVersion}` : ""}
           </strong>
-          {" · "}
-          {t.footnoteShortcutPrefix}
-          <code>Ctrl + Shift + L</code>
-          {t.footnoteShortcutSuffix}
         </span>
         <span>
           {t.footnoteSmtcPrefix}

@@ -152,41 +152,7 @@ fn parse_ruby_companion_lrc(input: &str) -> Vec<(u64, String)> {
 ///   `Mismatch { expected, actual }` so NO character is ever mis-annotated.
 pub fn apply_ruby_lrc_strict(lines: &mut [LyricLine], ruby_lrc_content: &str) {
     let pairs = parse_ruby_companion_lrc(ruby_lrc_content);
-    let mut used = vec![false; pairs.len()];
-    let mut matched_pair: Vec<Option<usize>> = vec![None; lines.len()];
-
-    // Pass 1: exact timestamp matches on non-empty lines first
-    for (li, line) in lines.iter().enumerate() {
-        if line.text.trim().is_empty() {
-            continue;
-        }
-        if let Some((pi, _)) = pairs
-            .iter()
-            .enumerate()
-            .find(|(idx, (ts, _))| !used[*idx] && *ts == line.start_ms)
-        {
-            used[pi] = true;
-            matched_pair[li] = Some(pi);
-        }
-    }
-
-    // Pass 2: fuzzy <= 150ms matches for remaining unmatched non-empty lines
-    for (li, line) in lines.iter().enumerate() {
-        if line.text.trim().is_empty() || matched_pair[li].is_some() {
-            continue;
-        }
-        if let Some((pi, _)) = pairs
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| !used[*idx])
-            .map(|(idx, (ts, _))| (idx, line.start_ms.abs_diff(*ts)))
-            .filter(|(_, d)| *d <= 150)
-            .min_by_key(|(_, d)| *d)
-        {
-            used[pi] = true;
-            matched_pair[li] = Some(pi);
-        }
-    }
+    let matched_pair = super::match_rows(lines, &pairs, |_| false);
 
     for (li, line) in lines.iter_mut().enumerate() {
         let Some(pi) = matched_pair[li] else {

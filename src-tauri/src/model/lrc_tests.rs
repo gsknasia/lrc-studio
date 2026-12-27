@@ -111,7 +111,10 @@ fn test_netease_json_credits_and_zero_timestamp_rejected() {
     let json_only = r#"{"t":-1,"c":[{"tx":"作詞: "},{"tx":"アメリカ民謡研究会"}]}
 {"t":-1,"c":[{"tx":"作曲: "},{"tx":"アメリカ民謡研究会"}]}"#;
     let parsed1 = parse_lrc(json_only);
-    assert!(parsed1.lines.is_empty(), "NetEase JSON credit lines must be stripped");
+    assert!(
+        parsed1.lines.is_empty(),
+        "NetEase JSON credit lines must be stripped"
+    );
 
     // Case 2: NetEase JSON credit + unsynced 00:00 plain lines
     let unsynced = r#"{"c":[{"tx":"编曲: "},{"tx":"Veylak","li":"http://p1.music.126.net/a.jpg"}]}
@@ -122,7 +125,10 @@ NEWハウス エレクトロハウス
     assert_eq!(parsed2.lines.len(), 3);
     assert_eq!(parsed2.lines[0].text, "マイハウス is 段ボール");
     assert_eq!(
-        classify_lyric_quality(&parsed2.lines, parsed2.lyric_type.unwrap_or(LyricType::Plain)),
+        classify_lyric_quality(
+            &parsed2.lines,
+            parsed2.lyric_type.unwrap_or(LyricType::Plain)
+        ),
         LyricQualityIssue::UnsyncedZeroTimestamps
     );
     assert!(!has_valid_timeline(&parsed2.lines));
@@ -131,8 +137,31 @@ NEWハウス エレクトロハウス
     let credits_only = "[00:00.00]作词 : アメリカ民謡研究会\n[00:02.00]作曲 : アメリカ民謡研究会\n[00:06.00]编曲 : Veylak\n";
     let parsed3 = parse_lrc(credits_only);
     assert_eq!(
-        classify_lyric_quality(&parsed3.lines, parsed3.lyric_type.unwrap_or(LyricType::Line)),
+        classify_lyric_quality(
+            &parsed3.lines,
+            parsed3.lyric_type.unwrap_or(LyricType::Line)
+        ),
         LyricQualityIssue::CreditsOnly
     );
     assert!(!has_valid_timeline(&parsed3.lines));
+}
+
+#[test]
+fn merge_reserves_exact_rows_and_handles_duplicate_timestamps() {
+    let mut lines = parse_lrc("[00:00.900]near\n[00:01.000]exact").lines;
+    let pairs = vec![(1000, "first".to_string()), (1000, "second".to_string())];
+    assert_eq!(merge_companion_lines(&mut lines, &pairs, true), 2);
+    assert_eq!(lines[1].translation.as_deref(), Some("first"));
+    assert_eq!(lines[0].translation.as_deref(), Some("second"));
+}
+
+#[test]
+fn large_duplicate_timeline_preserves_input_order() {
+    let line = parse_lrc("[00:01.000]one").lines.remove(0);
+    let mut lines = vec![line; 20000];
+    let pairs = (0..lines.len())
+        .map(|i| (1000, i.to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(merge_companion_lines(&mut lines, &pairs, false), 20000);
+    assert_eq!(lines.last().unwrap().romaji.as_deref(), Some("19999"));
 }

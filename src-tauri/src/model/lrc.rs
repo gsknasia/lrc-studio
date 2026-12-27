@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use regex::Regex;
 
@@ -554,58 +554,75 @@ pub fn parse_companion_lrc(input: &str) -> Vec<(u64, String)> {
     pairs
 }
 
-/// Merge companion line-level translations or romaji onto `LyricLine`s by nearest timestamp
-/// (within 150ms tolerance, preferring exact match).
-pub fn merge_companion_lines(lines: &mut [LyricLine], pairs: &[(u64, String)], is_translation: bool) {
-    // First pass: exact ms matches
-    let mut used = vec![false; pairs.len()];
-    let mut exact_map: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (idx, (ts, _)) in pairs.iter().enumerate() {
-        exact_map.entry(*ts).or_default().push(idx);
+// Reserve exact matches before looking at neighboring timestamps. Equal distances
+// prefer the earlier input row, including duplicate timestamps.
+fn match_rows(
+    lines: &[LyricLine],
+    pairs: &[(u64, String)],
+    skip_fuzzy: impl Fn(&LyricLine) -> bool,
+) -> Vec<Option<usize>> {
+    let mut by_time: BTreeMap<u64, VecDeque<usize>> = BTreeMap::new();
+    for (i, (ts, _)) in pairs.iter().enumerate() {
+        by_time.entry(*ts).or_default().push_back(i);
     }
-
-    for line in lines.iter_mut() {
-        if let Some(idxs) = exact_map.get_mut(&line.start_ms) {
-            if let Some(p_idx) = idxs.iter().copied().find(|&i| !used[i]) {
-                used[p_idx] = true;
-                if is_translation {
-                    line.translation = Some(pairs[p_idx].1.clone());
-                } else {
-                    line.romaji = Some(pairs[p_idx].1.clone());
+    let mut result = vec![None; lines.len()];
+    for exact in [true, false] {
+        for (row, line) in lines.iter().enumerate() {
+            if result[row].is_some() || line.text.trim().is_empty() || (!exact && skip_fuzzy(line))
+            {
+                continue;
+            }
+            let t = line.start_ms;
+            let timestamp = if exact {
+                Some(t)
+            } else {
+                by_time
+                    .range(..=t)
+                    .next_back()
+                    .into_iter()
+                    .chain(by_time.range(t..).next())
+                    .min_by_key(|(ts, queue)| (t.abs_diff(**ts), queue[0]))
+                    .map(|(&ts, _)| ts)
+                    .filter(|ts| t.abs_diff(*ts) <= 150)
+            };
+            if let Some(ts) = timestamp {
+                if let Some(queue) = by_time.get_mut(&ts) {
+                    result[row] = queue.pop_front();
+                    if queue.is_empty() {
+                        by_time.remove(&ts);
+                    }
                 }
             }
         }
     }
+    result
+}
 
-    // Second pass: fuzzy within 150ms for lines still missing
-    for line in lines.iter_mut() {
-        let already = if is_translation {
+pub fn merge_companion_lines(
+    lines: &mut [LyricLine],
+    pairs: &[(u64, String)],
+    is_translation: bool,
+) -> usize {
+    let matches = match_rows(lines, pairs, |line| {
+        if is_translation {
             line.translation.is_some()
         } else {
             line.romaji.is_some()
-        };
-        if already {
-            continue;
         }
-        let mut best: Option<(usize, u64)> = None;
-        for (idx, (ts, _)) in pairs.iter().enumerate() {
-            if used[idx] {
-                continue;
-            }
-            let diff = line.start_ms.abs_diff(*ts);
-            if diff <= 150 && best.map_or(true, |(_, d)| diff < d) {
-                best = Some((idx, diff));
-            }
-        }
-        if let Some((idx, _)) = best {
-            used[idx] = true;
-            if is_translation {
-                line.translation = Some(pairs[idx].1.clone());
+    });
+    let mut count = 0;
+    for (line, index) in lines.iter_mut().zip(matches) {
+        if let Some(i) = index {
+            let field = if is_translation {
+                &mut line.translation
             } else {
-                line.romaji = Some(pairs[idx].1.clone());
-            }
+                &mut line.romaji
+            };
+            *field = Some(pairs[i].1.clone());
+            count += 1;
         }
     }
+    count
 }
 
 #[path = "lrc_ruby.rs"]
