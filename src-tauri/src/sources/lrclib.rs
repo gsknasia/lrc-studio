@@ -81,6 +81,8 @@ pub async fn search(
             has_verbatim_hint: false,
             score,
             cover_url: None,
+            title_aliases: Vec::new(),
+            artist_aliases: Vec::new(),
         });
     }
 

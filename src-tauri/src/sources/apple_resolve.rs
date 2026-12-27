@@ -3,7 +3,10 @@ use std::time::Duration;
 use reqwest::Client;
 use serde_json::Value;
 
-use super::{clean_title_for_search, extract_artist_tokens, normalize_key, title_similarity};
+use super::{
+    artist_match_ratio, clean_title_for_search, extract_artist_tokens, normalize_key,
+    title_similarity,
+};
 
 /// Canonical original-region track metadata resolved via Apple's public iTunes Search/Lookup API.
 /// Used when Apple Music (outside the track's origin region, e.g. US/CN storefront) emits an
@@ -236,6 +239,9 @@ pub async fn resolve_original_metadata(
             !is_unwanted_cover_or_alt(title, &t.title)
                 && duration_compatible(duration_ms, t.duration_ms)
                 && title_similarity(title, &t.title) >= 0.55
+                && artist_match_ratio(artist, title, &t.artist, &t.title, &[])
+                    .map(|r| r > 0.0)
+                    .unwrap_or(true)
         })
         .min_by_key(|t| {
             if duration_ms > 0 && t.duration_ms > 0 {
@@ -277,13 +283,17 @@ pub async fn resolve_original_metadata(
     let best_jp = jp_list
         .into_iter()
         .filter(|t| {
+            let artist_ok = artist_match_ratio(artist, title, &t.artist, &t.title, &[])
+                .map(|r| r > 0.0)
+                .unwrap_or(true);
+            let tight_dur = duration_ms > 0
+                && t.duration_ms > 0
+                && duration_ms.abs_diff(t.duration_ms) <= 2000;
+            let title_ok = title_similarity(title, &t.title) >= 0.55;
             !is_unwanted_cover_or_alt(title, &t.title)
                 && is_meaningful_resolution(title, artist, t)
-                && if duration_ms > 0 && t.duration_ms > 0 {
-                    duration_ms.abs_diff(t.duration_ms) <= 2500
-                } else {
-                    title_similarity(title, &t.title) >= 0.45
-                }
+                && ((artist_ok && duration_compatible(duration_ms, t.duration_ms))
+                    || (tight_dur && title_ok))
         })
         .min_by_key(|t| {
             if duration_ms > 0 && t.duration_ms > 0 {

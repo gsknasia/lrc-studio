@@ -298,6 +298,142 @@ pub fn score_candidate_with_aliases(
     best
 }
 
+fn ascii_words(s: &str) -> Vec<String> {
+    s.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_word_subsequence(shorter: &[String], longer: &[String]) -> bool {
+    if shorter.is_empty() || shorter.len() > longer.len() {
+        return false;
+    }
+    longer.windows(shorter.len()).any(|win| win == shorter)
+}
+
+/// Strictly compare two individual artist tokens.
+/// Prevents false ASCII substring hits such as `"AIKA"` matching `"Maika"`, `"Eve"` matching
+/// `"Steve"`, or `"Ado"` matching `"Shadow"`, while still supporting punctuation differences,
+/// reversed multi-word names (`"Kenshi Yonezu"` <-> `"Yonezu Kenshi"`), and CJK/word-bounded names.
+pub fn artist_token_matches(expected: &str, cand: &str) -> bool {
+    let ek = normalize_key(expected);
+    let ck = normalize_key(cand);
+    if ek.is_empty() || ck.is_empty() {
+        return false;
+    }
+    if ek == ck {
+        return true;
+    }
+
+    let both_ascii = ek.is_ascii() && ck.is_ascii();
+    if both_ascii {
+        let ew = ascii_words(expected);
+        let cw = ascii_words(cand);
+        if ew.is_empty() || cw.is_empty() {
+            return false;
+        }
+        // Reversed name order (e.g. "Kenshi Yonezu" <-> "Yonezu Kenshi")
+        if ew.len() >= 2 && ew.len() == cw.len() {
+            let mut se = ew.clone();
+            let mut sc = cw.clone();
+            se.sort();
+            sc.sort();
+            if se == sc {
+                return true;
+            }
+        }
+        // Whole-word subsequence only (never mid-word like "aika" inside "maika")
+        let (shorter, longer) = if ew.len() <= cw.len() {
+            (&ew, &cw)
+        } else {
+            (&cw, &ew)
+        };
+        let min_chars = ek.len().min(ck.len());
+        let max_chars = ek.len().max(ck.len());
+        return min_chars >= 4
+            && (min_chars as f64) / (max_chars as f64) >= 0.55
+            && is_word_subsequence(shorter, longer);
+    }
+
+    // At least one side contains CJK/Kana/Hangul: allow containment only when the shorter side
+    // is >= 2 chars and covers at least half the longer side.
+    let min_chars = ek.chars().count().min(ck.chars().count());
+    let max_chars = ek.chars().count().max(ck.chars().count());
+    min_chars >= 2
+        && (min_chars as f64) / (max_chars as f64) >= 0.50
+        && (ck.contains(&ek) || ek.contains(&ck))
+}
+
+/// Compute artist match coverage in `[0.0, 1.0]`.
+/// Returns `None` ONLY when the expected artist is empty or a generic placeholder
+/// (`Various Artists`, `群星`, etc.). Returns `Some(0.0)` when an artist was expected
+/// but no candidate artist token matched.
+pub fn artist_match_ratio(
+    expected_artist: &str,
+    expected_title: &str,
+    cand_artist: &str,
+    cand_title: &str,
+    cand_artist_aliases: &[String],
+) -> Option<f64> {
+    let exp_tokens = extract_artist_tokens(expected_artist, expected_title);
+    if exp_tokens.is_empty() {
+        return None;
+    }
+
+    let combined_cand = if cand_artist_aliases.is_empty() {
+        cand_artist.to_string()
+    } else {
+        format!("{} / {}", cand_artist, cand_artist_aliases.join(" / "))
+    };
+    let cand_tokens = extract_artist_tokens(&combined_cand, cand_title);
+    if cand_tokens.is_empty() {
+        return Some(0.0);
+    }
+
+    let ea_full = normalize_key(expected_artist);
+    let ca_full = normalize_key(cand_artist);
+    if !ea_full.is_empty() && ea_full == ca_full {
+        return Some(1.0);
+    }
+
+    let hits = exp_tokens
+        .iter()
+        .filter(|et| cand_tokens.iter().any(|ct| artist_token_matches(et, ct)))
+        .count();
+
+    Some((hits as f64) / (exp_tokens.len().max(1) as f64))
+}
+
+/// Check whether two album names refer to the same release.
+/// Returns `Some(true)` on match, `Some(false)` on clear mismatch, or `None` if either is empty
+/// or equals the track title (single release ambiguity).
+pub fn album_match_status(
+    expected_album: &str,
+    cand_album: &str,
+    expected_title: &str,
+) -> Option<bool> {
+    let eal = normalize_key(&clean_title_for_search(expected_album));
+    let cal = normalize_key(&clean_title_for_search(cand_album));
+    let et_core = normalize_key(&clean_title_for_search(expected_title));
+    if eal.is_empty() || cal.is_empty() {
+        return None;
+    }
+    if eal == cal {
+        return Some(true);
+    }
+    if (eal.chars().count() >= 3 && cal.contains(&eal))
+        || (cal.chars().count() >= 3 && eal.contains(&cal))
+    {
+        return Some(true);
+    }
+    if eal == et_core || cal == et_core {
+        return None;
+    }
+    Some(false)
+}
+
 pub fn score_candidate(
     expected_title: &str,
     expected_artist: &str,
@@ -324,59 +460,32 @@ pub fn score_candidate(
     }
 
     // 2. Artist token overlap (HIGHEST priority after title)
-    let exp_tokens = extract_artist_tokens(expected_artist, expected_title);
-    let cand_tokens = extract_artist_tokens(cand_artist, cand_title);
-    let ea_full = normalize_key(expected_artist);
-    let ca_full = normalize_key(cand_artist);
-
     let mut artist_matched = false;
-    if !exp_tokens.is_empty() && !cand_tokens.is_empty() {
-        if !ea_full.is_empty() && ea_full == ca_full {
+    if let Some(coverage) =
+        artist_match_ratio(expected_artist, expected_title, cand_artist, cand_title, &[])
+    {
+        if coverage >= 0.999 {
             score += 42.0;
             artist_matched = true;
+        } else if coverage > 0.0 {
+            score += (26.0 + 14.0 * coverage).min(40.0);
+            artist_matched = true;
         } else {
-            let mut hits = 0usize;
-            for et in &exp_tokens {
-                let nek = normalize_key(et);
-                if nek.is_empty() {
-                    continue;
-                }
-                let matched_one = cand_tokens.iter().any(|ct| {
-                    let nck = normalize_key(ct);
-                    !nck.is_empty()
-                        && (nek == nck
-                            || (nek.chars().count() >= 3
-                                && (nck.contains(&nek) || nek.contains(&nck))))
-                });
-                if matched_one {
-                    hits += 1;
-                }
-            }
-            if hits > 0 {
-                let coverage = (hits as f64) / (exp_tokens.len().max(1) as f64);
-                score += (26.0 + 14.0 * coverage).min(40.0);
-                artist_matched = true;
-            } else {
-                score -= 30.0;
-            }
+            score -= 55.0;
         }
     }
 
     // 3. Album verification (secondary disambiguator AFTER artist)
-    let eal = normalize_key(&clean_title_for_search(expected_album));
-    let cal = normalize_key(&clean_title_for_search(cand_album));
-    let et_core = normalize_key(&clean_title_for_search(expected_title));
-
-    if !eal.is_empty() && !cal.is_empty() {
-        if eal == cal {
-            score += 20.0;
-        } else if (eal.chars().count() >= 3 && cal.contains(&eal))
-            || (cal.chars().count() >= 3 && eal.contains(&cal))
-        {
-            score += 12.0;
-        } else if eal != et_core && cal != et_core {
-            score -= if artist_matched { 6.0 } else { 16.0 };
+    match album_match_status(expected_album, cand_album, expected_title) {
+        Some(true) => {
+            let eal = normalize_key(&clean_title_for_search(expected_album));
+            let cal = normalize_key(&clean_title_for_search(cand_album));
+            score += if eal == cal { 20.0 } else { 12.0 };
         }
+        Some(false) => {
+            score -= if artist_matched { 6.0 } else { 20.0 };
+        }
+        None => {}
     }
 
     // 4. Penalize unwanted remix/live/instrumental/ver mismatches if not in expected title

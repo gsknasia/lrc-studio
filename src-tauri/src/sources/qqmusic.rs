@@ -270,6 +270,8 @@ async fn search_via_smartbox(
             has_verbatim_hint: true,
             score,
             cover_url: None,
+            title_aliases: Vec::new(),
+            artist_aliases: Vec::new(),
         });
     }
     Ok(results)
@@ -397,6 +399,8 @@ async fn search_via_musicu(
             has_verbatim_hint: true,
             score,
             cover_url,
+            title_aliases: Vec::new(),
+            artist_aliases: Vec::new(),
         });
     }
     Ok(results)

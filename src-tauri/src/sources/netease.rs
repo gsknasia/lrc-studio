@@ -124,6 +124,8 @@ pub async fn search(
             has_verbatim_hint: true,
             score,
             cover_url,
+            title_aliases,
+            artist_aliases,
         });
     }
 

@@ -228,8 +228,99 @@ pub fn build_smart_queries(title: &str, artist: &str, album: &str) -> Vec<String
         .collect()
 }
 
-const MIN_AUTO_MATCH_SCORE: f64 = 42.0;
-const MIN_AUTO_TITLE_SIM: f64 = 0.50;
+const MIN_AUTO_MATCH_SCORE: f64 = 58.0;
+const MIN_AUTO_TITLE_SIM: f64 = 0.60;
+const MAX_AUTO_DURATION_DIFF_MS: u64 = 15_000;
+const MAX_AUTO_DURATION_DIFF_ALBUM_MISMATCH_MS: u64 = 8_000;
+
+fn candidate_best_title_sim(accepted_titles: &[String], cand: &SearchCandidate) -> f64 {
+    let mut best = 0.0f64;
+    for exp in accepted_titles {
+        best = best.max(title_similarity(exp, &cand.title));
+        for alias in &cand.title_aliases {
+            if !alias.trim().is_empty() {
+                best = best.max(title_similarity(exp, alias));
+            }
+        }
+    }
+    best
+}
+
+fn candidate_best_artist_match(
+    accepted_pairs: &[(String, String)],
+    cand: &SearchCandidate,
+) -> Option<f64> {
+    let mut saw_expected = false;
+    let mut best = 0.0f64;
+    for (exp_artist, exp_title) in accepted_pairs {
+        if let Some(ratio) = artist_match_ratio(
+            exp_artist,
+            exp_title,
+            &cand.artist,
+            &cand.title,
+            &cand.artist_aliases,
+        ) {
+            saw_expected = true;
+            if ratio > best {
+                best = ratio;
+            }
+        }
+    }
+    saw_expected.then_some(best)
+}
+
+/// Strict anti-mismatch gate for automatic lyric fetching:
+/// - Rejects low score or low title similarity
+/// - HARD-REJECTS candidates with mismatched artist whenever the track has a non-generic artist
+/// - HARD-REJECTS candidates whose duration differs significantly (>15s, or >8s when albums differ)
+/// - When the playing track has only a generic/empty artist ("Various Artists" / "群星"), requires
+///   high title similarity plus album or tight duration agreement
+pub(crate) fn passes_auto_match_gate(
+    cand: &SearchCandidate,
+    accepted_titles: &[String],
+    accepted_pairs: &[(String, String)],
+    expected_album: &str,
+    expected_duration_ms: u64,
+) -> bool {
+    if cand.source != "qqmusic" && cand.source != "netease" {
+        return false;
+    }
+    if cand.score < MIN_AUTO_MATCH_SCORE {
+        return false;
+    }
+
+    let t_sim = candidate_best_title_sim(accepted_titles, cand);
+    if t_sim < MIN_AUTO_TITLE_SIM {
+        return false;
+    }
+
+    let primary_title = accepted_titles.first().map(String::as_str).unwrap_or("");
+    let album_status = album_match_status(expected_album, &cand.album, primary_title);
+
+    if expected_duration_ms > 0 && cand.duration_ms > 0 {
+        let diff = expected_duration_ms.abs_diff(cand.duration_ms);
+        let max_diff = if album_status == Some(false) {
+            MAX_AUTO_DURATION_DIFF_ALBUM_MISMATCH_MS
+        } else {
+            MAX_AUTO_DURATION_DIFF_MS
+        };
+        if diff > max_diff {
+            return false;
+        }
+    }
+
+    match candidate_best_artist_match(accepted_pairs, cand) {
+        Some(ratio) => ratio > 0.0,
+        None => {
+            // Expected artist is empty or a generic placeholder ("Various Artists", "群星"):
+            // require strong title match + score + (album match or tight duration match).
+            let dur_tight = expected_duration_ms > 0
+                && cand.duration_ms > 0
+                && expected_duration_ms.abs_diff(cand.duration_ms) <= 3500;
+            cand.score >= 70.0 && t_sim >= 0.80 && (album_status == Some(true) || dur_tight)
+        }
+    }
+}
 
 /// Automatic fast waterfall fetch targeting QQ Music & NetEase Cloud Music,
 /// with automatic Apple Music / iTunes cross-region canonical title resolution when
@@ -293,6 +384,7 @@ pub async fn auto_fetch_best_with_options(
 
     let mut all_candidates: Vec<SearchCandidate> = Vec::new();
     let mut accepted_titles: Vec<String> = vec![title.to_string()];
+    let mut accepted_pairs: Vec<(String, String)> = vec![(artist.to_string(), title.to_string())];
 
     // Pass 1: lean query (`core_title + primary_artist`) — hits 95%+ of songs in a single fast request!
     let b1 = search_qq_and_netease(client, &queries[0], title, artist, album, duration_ms).await;
@@ -327,9 +419,8 @@ pub async fn auto_fetch_best_with_options(
     // (or active player is Apple Music). Zero latency impact on regular QQ/NetEase tracks!
     let is_apple = apple_resolve::is_apple_music_app(source_app_id);
     let has_strong_verified = all_candidates.iter().any(|c| {
-        (c.source == "qqmusic" || c.source == "netease")
-            && c.score >= if is_apple { 78.0 } else { 58.0 }
-            && title_similarity(title, &c.title) >= MIN_AUTO_TITLE_SIM
+        passes_auto_match_gate(c, &accepted_titles, &accepted_pairs, album, duration_ms)
+            && c.score >= if is_apple { 78.0 } else { 68.0 }
     });
 
     if !has_strong_verified
@@ -353,6 +444,9 @@ pub async fn auto_fetch_best_with_options(
             accepted_titles.push(resolved.title.clone());
             if resolved.cjk_core_title != resolved.title {
                 accepted_titles.push(resolved.cjk_core_title.clone());
+            }
+            if !resolved.artist.trim().is_empty() {
+                accepted_pairs.push((resolved.artist.clone(), resolved.title.clone()));
             }
 
             let resolved_dur = if duration_ms > 0 {
@@ -393,24 +487,28 @@ pub async fn auto_fetch_best_with_options(
             }
             // Re-score all candidates against canonical metadata too, keeping the higher score
             for c in &mut all_candidates {
-                let s_core = score_candidate(
+                let s_core = score_candidate_with_aliases(
                     &resolved.cjk_core_title,
                     &resolved.artist,
                     &resolved.album,
                     resolved_dur,
                     &c.title,
+                    &c.title_aliases,
                     &c.artist,
+                    &c.artist_aliases,
                     &c.album,
                     c.duration_ms,
                     c.has_verbatim_hint,
                 );
-                let s_full = score_candidate(
+                let s_full = score_candidate_with_aliases(
                     &resolved.title,
                     &resolved.artist,
                     &resolved.album,
                     resolved_dur,
                     &c.title,
+                    &c.title_aliases,
                     &c.artist,
+                    &c.artist_aliases,
                     &c.album,
                     c.duration_ms,
                     c.has_verbatim_hint,
@@ -421,23 +519,20 @@ pub async fn auto_fetch_best_with_options(
         }
     }
 
-    let best_title_sim = |cand_title: &str| -> f64 {
-        accepted_titles
-            .iter()
-            .map(|t| title_similarity(t, cand_title))
-            .fold(0.0f64, f64::max)
-    };
-
     log.push_str(&format!("Candidates ({} total, top 8):\n", all_candidates.len()));
     for (idx, c) in all_candidates.iter().take(8).enumerate() {
-        let t_sim = best_title_sim(&c.title);
+        let t_sim = candidate_best_title_sim(&accepted_titles, c);
+        let a_sim = candidate_best_artist_match(&accepted_pairs, c)
+            .map(|r| format!("{:.2}", r))
+            .unwrap_or_else(|| "any".to_string());
         log.push_str(&format!(
-            "  #{}: [{}] id={} score={:.1} t_sim={:.2} | {:?} - {:?} | al={:?} | dur={}ms\n",
+            "  #{}: [{}] id={} score={:.1} t_sim={:.2} a_sim={} | {:?} - {:?} | al={:?} | dur={}ms\n",
             idx + 1,
             c.source,
             c.source_id,
             c.score,
             t_sim,
+            a_sim,
             c.title,
             c.artist,
             c.album,
@@ -445,20 +540,16 @@ pub async fn auto_fetch_best_with_options(
         ));
     }
 
-    // Strict anti-mismatch filter: NEVER auto-select garbage / unrelated tracks!
+    // Strict anti-mismatch filter: NEVER auto-select different-artist or wrong-duration tracks!
     let verified: Vec<&SearchCandidate> = all_candidates
         .iter()
-        .filter(|c| {
-            (c.source == "qqmusic" || c.source == "netease")
-                && c.score >= MIN_AUTO_MATCH_SCORE
-                && best_title_sim(&c.title) >= MIN_AUTO_TITLE_SIM
-        })
+        .filter(|c| passes_auto_match_gate(c, &accepted_titles, &accepted_pairs, album, duration_ms))
         .collect();
 
     if verified.is_empty() {
         log.push_str(&format!(
-            "Result: REJECTED (no QQ/NetEase candidate passed score >= {} & title_sim >= {})\n",
-            MIN_AUTO_MATCH_SCORE, MIN_AUTO_TITLE_SIM
+            "Result: REJECTED (no QQ/NetEase candidate passed strict gate: score >= {}, title_sim >= {}, artist match, duration diff <= {}ms)\n",
+            MIN_AUTO_MATCH_SCORE, MIN_AUTO_TITLE_SIM, MAX_AUTO_DURATION_DIFF_MS
         ));
         return AutoFetchOutcome {
             result: Err("QQ音乐与网易云均未找到高置信度匹配歌词（已暂停歌词展示），可手动搜词或导入".to_string()),
@@ -780,7 +871,7 @@ mod tests {
         assert_eq!(qs2[0], "夜に駆ける THE BOOK");
         assert!(!qs2.iter().any(|q| q.contains("群星")));
 
-        // Real singer must NOT receive -30 penalty when SMTC artist is "Various Artists" or "群星"
+        // Real singer must NOT receive -55 penalty when SMTC artist is "Various Artists" or "群星"
         let sc = score_candidate(
             "夜に駆ける",
             "Various Artists",
@@ -793,5 +884,171 @@ mod tests {
             true,
         );
         assert!(sc >= 95.0, "Various Artists should not penalize real singer: {sc}");
+    }
+
+    #[test]
+    fn test_strict_auto_match_rejects_wrong_artist_substring_and_duration() {
+        let make_cand = |title: &str,
+                         artist: &str,
+                         artist_aliases: Vec<&str>,
+                         album: &str,
+                         dur: u64,
+                         exp_t: &str,
+                         exp_a: &str,
+                         exp_al: &str,
+                         exp_dur: u64| {
+            let aliases: Vec<String> = artist_aliases.into_iter().map(str::to_string).collect();
+            let score = score_candidate_with_aliases(
+                exp_t,
+                exp_a,
+                exp_al,
+                exp_dur,
+                title,
+                &[],
+                artist,
+                &aliases,
+                album,
+                dur,
+                true,
+            );
+            SearchCandidate {
+                source: "netease".to_string(),
+                source_id: "1".to_string(),
+                title: title.to_string(),
+                artist: artist.to_string(),
+                album: album.to_string(),
+                duration_ms: dur,
+                has_verbatim_hint: true,
+                score,
+                cover_url: None,
+                title_aliases: Vec::new(),
+                artist_aliases: aliases,
+            }
+        };
+
+        let titles = vec!["Blush".to_string()];
+        let pairs = vec![("AIKA".to_string(), "Blush".to_string())];
+
+        // 1. Different artist on same-title track MUST be rejected even with identical duration & single album
+        let wrong_artist = make_cand(
+            "Blush",
+            "woo!ah!",
+            vec![],
+            "Blush",
+            277_000,
+            "Blush",
+            "AIKA",
+            "",
+            277_000,
+        );
+        assert!(!passes_auto_match_gate(&wrong_artist, &titles, &pairs, "", 277_000));
+
+        // 2. Short ASCII substring trap ("AIKA" vs "Maika", "Eve" vs "Steve") MUST NOT match
+        assert!(!artist_token_matches("AIKA", "Maika"));
+        assert!(!artist_token_matches("Eve", "Steve"));
+        assert!(!artist_token_matches("Ado", "Shadow"));
+        assert!(artist_token_matches("Kenshi Yonezu", "Yonezu Kenshi"));
+        let substr_trap = make_cand(
+            "Blush",
+            "Maika",
+            vec![],
+            "Blush",
+            277_000,
+            "Blush",
+            "AIKA",
+            "",
+            277_000,
+        );
+        assert!(!passes_auto_match_gate(&substr_trap, &titles, &pairs, "", 277_000));
+
+        // 3. Same artist & title, but wildly different duration (04:37 vs 02:10) MUST be rejected
+        let wrong_dur = make_cand(
+            "Blush",
+            "AIKA",
+            vec![],
+            "Other EP",
+            130_000,
+            "Blush",
+            "AIKA",
+            "",
+            277_000,
+        );
+        assert!(!passes_auto_match_gate(&wrong_dur, &titles, &pairs, "", 277_000));
+
+        // 4. Right artist + right title + compatible duration (even different album) MUST pass
+        let right = make_cand(
+            "Blush",
+            "AIKA",
+            vec![],
+            "Blush - Single",
+            276_000,
+            "Blush",
+            "AIKA",
+            "Some Album",
+            277_000,
+        );
+        assert!(passes_auto_match_gate(
+            &right,
+            &titles,
+            &pairs,
+            "Some Album",
+            277_000
+        ));
+
+        // 5. Cross-language NetEase artist alias ("Kenshi Yonezu" <-> "米津玄師") MUST pass
+        let alias_titles = vec!["KICK BACK".to_string()];
+        let alias_pairs = vec![("Kenshi Yonezu".to_string(), "KICK BACK".to_string())];
+        let alias_cand = make_cand(
+            "KICK BACK",
+            "米津玄師",
+            vec!["Kenshi Yonezu"],
+            "KICK BACK",
+            193_000,
+            "KICK BACK",
+            "Kenshi Yonezu",
+            "KICK BACK",
+            193_000,
+        );
+        assert!(passes_auto_match_gate(
+            &alias_cand,
+            &alias_titles,
+            &alias_pairs,
+            "KICK BACK",
+            193_000
+        ));
+
+        // 6. Generic placeholder artist ("Various Artists") requires album or tight duration
+        let va_titles = vec!["夜に駆ける".to_string()];
+        let va_pairs = vec![("Various Artists".to_string(), "夜に駆ける".to_string())];
+        let va_good = make_cand(
+            "夜に駆ける",
+            "YOASOBI",
+            vec![],
+            "THE BOOK",
+            261_000,
+            "夜に駆ける",
+            "Various Artists",
+            "THE BOOK",
+            261_000,
+        );
+        assert!(passes_auto_match_gate(
+            &va_good,
+            &va_titles,
+            &va_pairs,
+            "THE BOOK",
+            261_000
+        ));
+        let va_bad = make_cand(
+            "夜に駆ける",
+            "Random",
+            vec![],
+            "Other",
+            248_000,
+            "夜に駆ける",
+            "Various Artists",
+            "",
+            261_000,
+        );
+        assert!(!passes_auto_match_gate(&va_bad, &va_titles, &va_pairs, "", 261_000));
     }
 }
