@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Monitor, Moon, Sun } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
@@ -100,6 +101,29 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   }
                 >
                   {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-info">
+              <span className="setting-row-title">{t.themeTitle}</span>
+            </div>
+            <div className="segmented theme-picker" role="group" aria-label={t.themeTitle}>
+              {([
+                ["light", t.themeLight, Sun],
+                ["dark", t.themeDark, Moon],
+                ["system", t.themeSystem, Monitor],
+              ] as const).map(([value, label, Icon]) => (
+                <button
+                  key={value}
+                  type="button"
+                  className={settings.ui_theme === value ? "seg-btn active" : "seg-btn"}
+                  aria-pressed={settings.ui_theme === value}
+                  onClick={() => onSaveSettings({ ...settings, ui_theme: value })}
+                >
+                  <Icon size={14} aria-hidden />{label}
                 </button>
               ))}
             </div>
@@ -275,6 +299,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </button>
               ))}
             </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-info">
+              <span className="setting-row-title">{t.forceSeekTitle}</span>
+              <span className="setting-row-desc">{t.forceSeekDesc}</span>
+            </div>
+            <ToggleSwitch
+              label={t.forceSeekTitle}
+              checked={settings.force_smtc_seek}
+              onChange={(force_smtc_seek) => onSaveSettings({ ...settings, force_smtc_seek })}
+            />
           </div>
 
           <div className="setting-row">

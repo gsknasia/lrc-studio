@@ -38,7 +38,7 @@ impl PlayerMonitor {
 
 impl super::ClockAnchor {
     pub(super) fn seek_id(&self) -> Option<u32> {
-        (self.connected && self.can_seek && self.has_timeline && self.duration_ms > 0
+        (self.connected && (self.can_seek || self.force_seek) && self.has_timeline && self.duration_ms > 0
             && !self.awaiting_zero_reset).then_some(self.seek_generation)
     }
 
@@ -89,6 +89,15 @@ mod tests {
             connected: true, has_timeline: true, duration_ms: 180_000,
             seek_generation: 7, ..Default::default()
         };
+        assert_eq!(clock.seek_id(), None);
+        clock.force_seek = true;
+        assert_eq!(clock.seek_ticks(7, 100), Some(1_000_000));
+        assert_eq!(clock.seek_ticks(6, 100), None);
+        assert_eq!(clock.seek_ticks(7, 180001), None);
+        clock.has_timeline = false;
+        assert_eq!(clock.seek_id(), None);
+        clock.has_timeline = true;
+        clock.force_seek = false;
         assert_eq!(clock.seek_id(), None);
         clock.can_seek = true;
         assert_eq!(clock.seek_ticks(7, 0), Some(0));

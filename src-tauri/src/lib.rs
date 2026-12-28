@@ -31,7 +31,10 @@ pub fn run() {
     let settings = load_settings(&data_root);
     let _ = std::fs::create_dir_all(&settings.lyrics_dir);
 
-    let player = Arc::new(PlayerMonitor::new(settings.preferred_player.clone()));
+    let player = Arc::new(PlayerMonitor::new(
+        settings.preferred_player.clone(),
+        settings.force_smtc_seek,
+    ));
     let http = sources::build_http_client();
 
     let app_state = AppState {

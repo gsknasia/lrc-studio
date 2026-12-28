@@ -2,7 +2,7 @@
   position: fixed;
   right: 20px;
   bottom: 20px;
-  background: #0f172a;
+  background: light-dark(var(--panel), #0f172a);
   border: 1px solid rgba(56, 249, 215, 0.45);
   color: var(--text);
   padding: 10px 14px;

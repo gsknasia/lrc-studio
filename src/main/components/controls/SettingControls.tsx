@@ -101,9 +101,11 @@ export function FontSizeControl({
 }
 
 export function ToggleSwitch({
+  label,
   checked,
   onChange,
 }: {
+  label?: string;
   checked: boolean;
   onChange: (v: boolean) => void;
 }) {
@@ -111,6 +113,7 @@ export function ToggleSwitch({
     <label className="switch">
       <input
         type="checkbox"
+        aria-label={label}
         checked={checked}
         onChange={(e) => onChange(e.target.checked)}
       />

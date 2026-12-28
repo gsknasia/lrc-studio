@@ -1,3 +1,4 @@
+import { ActionButton } from "./controls/ActionButton";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -154,22 +155,15 @@ export const LyricsTab: React.FC<LyricsTabProps> = ({
           {t.lyricSubbarHint}
         </span>
         <div className="pill-group">
-          <button
-            className={`btn ${song.meta.no_lyrics ? "active" : ""}`}
+          <ActionButton
+            icon={Ban}
+            label={song.meta.no_lyrics ? t.unmarkNoLyricsBtn : t.markNoLyricsBtn}
+            aria-pressed={song.meta.no_lyrics}
             onClick={() => onToggleNoLyrics(!song.meta.no_lyrics)}
-          >
-            <Ban size={12} />{" "}
-            {song.meta.no_lyrics ? t.unmarkNoLyricsBtn : t.markNoLyricsBtn}
-          </button>
-          <button className="btn" onClick={() => onRegenerateRuby(false)}>
-            <Sparkles size={12} /> {t.refreshRubyBtn}
-          </button>
-          <button className="btn" onClick={onRegenerateRomaji}>
-            <RefreshCw size={12} /> {t.syncRomajiBtn}
-          </button>
-          <button className="btn primary" onClick={onExportTransTemplate}>
-            <FileCode2 size={12} /> {t.aiTemplateBtn}
-          </button>
+          />
+          <ActionButton icon={Sparkles} label={t.refreshRubyBtn} onClick={() => onRegenerateRuby(false)} />
+          <ActionButton icon={RefreshCw} label={t.syncRomajiBtn} onClick={onRegenerateRomaji} />
+          <ActionButton icon={FileCode2} label={t.aiTemplateBtn} className="primary" onClick={onExportTransTemplate} />
         </div>
       </div>
 

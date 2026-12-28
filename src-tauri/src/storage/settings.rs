@@ -56,6 +56,8 @@ pub fn default_data_root() -> PathBuf {
 pub fn load_settings(data_root: &Path) -> AppSettings {
     let lyrics_dir = data_root.join("lyrics");
     let defaults = AppSettings {
+        ui_theme: Default::default(),
+        force_smtc_seek: false,
         lyrics_dir: lyrics_dir.to_string_lossy().to_string(),
         preferred_player: "auto".to_string(),
         preferred_lyric_source: "netease".to_string(),

@@ -17,6 +17,10 @@ export function useAppSettings({
   viewModeRef, tab, showToast,
 }: Options) {
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  React.useLayoutEffect(() => {
+    document.documentElement.dataset.theme = settings?.ui_theme ?? "dark";
+  }, [settings?.ui_theme]);
+
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const { locale, t } = useMemo(
     () => getMessages(settings?.language),

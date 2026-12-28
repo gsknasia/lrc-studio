@@ -297,8 +297,21 @@ pub fn detect_player_key(app_id: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiTheme {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub ui_theme: UiTheme,
+    #[serde(default)]
+    pub force_smtc_seek: bool,
     pub lyrics_dir: String,
     pub preferred_player: String,
     #[serde(default = "default_preferred_lyric_source")]

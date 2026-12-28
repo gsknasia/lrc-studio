@@ -117,7 +117,7 @@ pub fn update_settings(
     drop(live);
     state
         .player
-        .set_preferred_filter(new_settings.preferred_player.clone());
+        .set_preferences(new_settings.preferred_player.clone(), new_settings.force_smtc_seek);
     apply_main_window_zoom(&app, &new_settings);
     apply_main_window_title(&app, &new_settings);
     apply_overlay_window_state(&app, &new_settings);

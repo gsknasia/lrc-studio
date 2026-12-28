@@ -437,3 +437,25 @@ fn search_replaces_only_selected_nonempty_companions() {
     assert!(read(LYRIC_FILE).contains("other"));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn theme_and_force_seek_are_opt_in_for_existing_settings() {
+    use crate::model::UiTheme;
+    let root = fixture("seek-theme");
+    let mut old = serde_json::to_value(load_settings(&root)).unwrap();
+    old.as_object_mut().unwrap().remove("ui_theme");
+    old.as_object_mut().unwrap().remove("force_smtc_seek");
+    fs::write(root.join("settings.json"), old.to_string()).unwrap();
+    let mut settings = load_settings(&root);
+    assert!(!settings.force_smtc_seek);
+    assert_eq!(settings.ui_theme, UiTheme::Dark);
+    settings.force_smtc_seek = true;
+    for theme in [UiTheme::Light, UiTheme::System] {
+        settings.ui_theme = theme;
+        save_settings(&root, &settings).unwrap();
+        let loaded = load_settings(&root);
+        assert!(loaded.force_smtc_seek);
+        assert_eq!(loaded.ui_theme, settings.ui_theme);
+    }
+    fs::remove_dir_all(root).unwrap();
+}

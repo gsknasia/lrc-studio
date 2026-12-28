@@ -237,6 +237,12 @@ export interface Messages {
   languageTitle: string;
   languageDesc: string;
   languageAuto: string;
+  themeTitle: string;
+  themeLight: string;
+  themeDark: string;
+  themeSystem: string;
+  forceSeekTitle: string;
+  forceSeekDesc: string;
   uiScaleTitle: string;
   uiScaleDesc: string;
   uiFontTitle: string;

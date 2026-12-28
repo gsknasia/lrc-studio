@@ -24,6 +24,7 @@ struct ClockAnchor {
     has_timeline: bool,
     seek_generation: u32,
     can_seek: bool,
+    force_seek: bool,
     anchor_instant: Instant,
     last_smtc_position_ms: u64,
     last_smtc_updated_ticks: i64,
@@ -56,6 +57,7 @@ impl Default for ClockAnchor {
             has_timeline: false,
             seek_generation: 0,
             can_seek: false,
+            force_seek: false,
             anchor_instant: Instant::now(),
             last_smtc_position_ms: 0,
             last_smtc_updated_ticks: 0,
@@ -92,9 +94,10 @@ pub struct PlayerMonitor {
 }
 
 impl PlayerMonitor {
-    pub fn new(preferred_filter: String) -> Self {
+    pub fn new(preferred_filter: String, force_seek: bool) -> Self {
         let mut init = ClockAnchor::default();
         init.preferred_filter = preferred_filter;
+        init.force_seek = force_seek;
         let anchor = Arc::new(Mutex::new(init));
         let worker_anchor = Arc::clone(&anchor);
 
@@ -109,8 +112,12 @@ impl PlayerMonitor {
         Self { anchor }
     }
 
-    pub fn set_preferred_filter(&self, filter: String) {
+    pub fn set_preferences(&self, filter: String, force_seek: bool) {
         if let Ok(mut guard) = self.anchor.lock() {
+            if guard.force_seek != force_seek || guard.preferred_filter != filter {
+                guard.seek_generation = guard.seek_generation.wrapping_add(1);
+            }
+            guard.force_seek = force_seek;
             guard.preferred_filter = filter;
         }
     }

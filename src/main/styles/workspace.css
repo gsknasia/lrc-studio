@@ -15,7 +15,7 @@
   gap: 10px;
   padding: 10px 12px 10px 16px;
   border-bottom: 1px solid var(--border);
-  background: rgba(15, 22, 36, 0.78);
+  background: light-dark(var(--panel), rgba(15, 22, 36, 0.78));
   backdrop-filter: blur(10px);
   user-select: none;
 }
@@ -37,7 +37,7 @@
   padding: 5px 8px;
   border-radius: 999px;
   border: 1px solid rgba(148, 163, 184, 0.24);
-  background: rgba(13, 20, 34, 0.92);
+  background: light-dark(var(--panel), rgba(13, 20, 34, 0.92));
   backdrop-filter: blur(18px);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   opacity: 0;
@@ -60,7 +60,7 @@
   height: 29px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: rgba(22, 31, 50, 0.75);
+  background: light-dark(var(--panel-2), rgba(22, 31, 50, 0.75));
   color: var(--text);
   display: inline-flex;
   align-items: center;
@@ -75,7 +75,7 @@
 }
 
 .topbar-icon-btn:hover {
-  background: rgba(255, 255, 255, 0.12);
+  background: light-dark(#e1eaf3, rgba(255, 255, 255, 0.12));
   border-color: rgba(148, 163, 184, 0.36);
 }
 
@@ -119,13 +119,13 @@
 }
 
 .win-ctrl-btn:hover {
-  background: rgba(255, 255, 255, 0.1);
+  background: light-dark(#e1eaf3, rgba(255, 255, 255, 0.1));
   color: var(--text);
 }
 
 .win-ctrl-btn.close:hover {
   background: rgba(248, 113, 113, 0.22);
-  color: #fecaca;
+  color: light-dark(var(--danger), #fecaca);
 }
 
 .topbar-left {
@@ -171,7 +171,7 @@
 }
 
 .pill-group .btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.08);
+  background: light-dark(#e1eaf3, rgba(255, 255, 255, 0.08));
 }
 
 .pill-group .btn.primary {
@@ -187,7 +187,7 @@
   margin-bottom: 14px;
   padding: 8px 12px;
   border-radius: 10px;
-  background: rgba(17, 24, 39, 0.55);
+  background: light-dark(var(--panel), rgba(17, 24, 39, 0.55));
   border: 1px solid var(--border);
 }
 
@@ -207,7 +207,7 @@
 }
 
 .btn:hover:not(:disabled) {
-  background: #1e293b;
+  background: light-dark(#e1eaf3, #1e293b);
   border-color: rgba(148, 163, 184, 0.35);
 }
 
@@ -237,3 +237,49 @@
   padding: 18px 22px;
 }
 
+
+/* Use the panel's available width after WebView zoom and sidebar layout. */
+.lyric-subbar,
+.search-bar,
+.candidate-item {
+  container: actions / inline-size;
+}
+
+.lyric-subbar .pill-group,
+.adaptive-action {
+  flex: none;
+}
+
+.lyric-subbar > span,
+.candidate-item > :first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.btn.adaptive-action {
+  white-space: nowrap;
+  justify-content: center;
+  min-height: 30px;
+}
+
+.pill-group .adaptive-action[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
+}
+
+@container actions (max-width: 620px) {
+  .adaptive-action > span {
+    display: none;
+  }
+
+  .btn.adaptive-action {
+    padding-inline: 0;
+    width: 34px;
+  }
+}
+
+@container actions (max-width: 320px) {
+  .lyric-subbar > span {
+    display: none;
+  }
+}

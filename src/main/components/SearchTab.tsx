@@ -1,5 +1,6 @@
+import { ActionButton } from "./controls/ActionButton";
 import React from "react";
-import { AlertTriangle, Eye, Search } from "lucide-react";
+import { AlertTriangle, Check, Eye, EyeOff, LoaderCircle, Save, Search } from "lucide-react";
 
 import { fmt, type Messages } from "../../shared/i18n";
 import { formatTimeClock } from "../../shared/lyricRender";
@@ -53,9 +54,13 @@ export const SearchTab: React.FC<SearchTabProps> = ({
           onChange={(e) => onSearchQueryChange(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && onSearch()}
         />
-        <button className="btn primary" disabled={searching} onClick={onSearch}>
-          <Search size={14} /> {searching ? t.searching : t.search}
-        </button>
+        <ActionButton
+          icon={searching ? LoaderCircle : Search}
+          label={searching ? t.searching : t.search}
+          className="primary"
+          disabled={searching}
+          onClick={onSearch}
+        />
       </div>
 
       {candidates.length > 0 && (
@@ -69,6 +74,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                 checked={overrides[key]}
                 onChange={(e) => setOverrides({ ...overrides, [key]: e.target.checked })}
               />
+              <span className="override-check" aria-hidden><Check size={12} strokeWidth={3} /></span>
               {t[key]}
             </label>
           ))}
@@ -142,27 +148,21 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className={`btn ${isPreviewOpen ? "primary" : ""}`}
+                  <ActionButton
+                    icon={isPreviewLoading ? LoaderCircle : isPreviewOpen ? EyeOff : Eye}
+                    label={isPreviewLoading ? t.previewLoading : isPreviewOpen ? t.hidePreviewBtn : t.previewBtn}
+                    className={isPreviewOpen ? "primary" : ""}
+                    aria-expanded={isPreviewOpen}
                     disabled={isPreviewLoading}
                     onClick={() => onTogglePreview(c)}
-                  >
-                    <Eye size={13} />{" "}
-                    {isPreviewLoading
-                      ? t.previewLoading
-                      : isPreviewOpen
-                        ? t.hidePreviewBtn
-                        : t.previewBtn}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn primary"
+                  />
+                  <ActionButton
+                    icon={applyingId === key ? LoaderCircle : Save}
+                    label={applyingId === key ? t.fetchingBtn : t.applyAndSaveBtn}
+                    className="primary"
                     disabled={applyingId !== null || searching}
                     onClick={() => onApplyCandidate(c, overrides)}
-                  >
-                    {applyingId === key ? t.fetchingBtn : t.applyAndSaveBtn}
-                  </button>
+                  />
                 </div>
               </div>
 

@@ -145,6 +145,8 @@ export interface PlayerGlobalOffsets {
 }
 
 export interface AppSettings {
+  ui_theme: "dark" | "light" | "system";
+  force_smtc_seek: boolean;
   lyrics_dir: string;
   preferred_player: string;
   preferred_lyric_source: "netease" | "qqmusic" | string;
