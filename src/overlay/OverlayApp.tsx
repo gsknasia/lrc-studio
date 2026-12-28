@@ -93,12 +93,15 @@ export default function OverlayApp() {
   useEffect(() => {
     let mounted = true;
     let rafId = 0;
+    let lineTimer: number | undefined;
     let lastDrawNow = 0;
     let lastEmittedPos = -1;
     let lastEmittedLineIdx = -2;
     let lastSeenSongVer = -1;
 
     const stopLoop = () => {
+      window.clearTimeout(lineTimer);
+      lineTimer = undefined;
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -140,6 +143,13 @@ export default function OverlayApp() {
           lastEmittedPos = nextDisplay;
           setDisplayPosMs(nextDisplay);
         }
+        // Ticks still wake us after a seek, pause or calibration change.
+        const next = curSong?.lines[idxNow + 1];
+        if (c.isPlaying && next) {
+          const wait = next.start_ms - (pos + c.effectiveOffsetMs);
+          lineTimer = window.setTimeout(ensureLoop, Math.min(60_000, Math.max(1, wait)));
+        }
+        return;
       } else if (nextDisplay !== lastEmittedPos) {
         lastEmittedPos = nextDisplay;
         setDisplayPosMs(nextDisplay);
@@ -153,6 +163,8 @@ export default function OverlayApp() {
 
     const ensureLoop = () => {
       if (!mounted) return;
+      window.clearTimeout(lineTimer);
+      lineTimer = undefined;
       if (document.hidden || !overlayVisibleRef.current) {
         stopLoop();
         return;

@@ -74,7 +74,11 @@ export function stepSpring(
   return [nextVal, nextVel];
 }
 
+const lastSweep = new WeakMap<HTMLElement, number>();
+
 export function applySweepVars(el: HTMLElement, pct: number) {
+  if (lastSweep.get(el) === pct) return;
+  lastSweep.set(el, pct);
   if (pct <= 0.01) {
     el.style.setProperty("--ps", "0%");
     el.style.setProperty("--pe", "0%");

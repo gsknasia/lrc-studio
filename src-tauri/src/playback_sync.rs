@@ -61,6 +61,7 @@ pub fn start(tick_handle: tauri::AppHandle) {
                 .get_webview_window("overlay")
                 .and_then(|w| w.is_visible().ok())
                 .unwrap_or(false);
+            let main_resumed = main_visible && !last_main_visible;
             let visibility_resumed =
                 (main_visible && !last_main_visible) || (overlay_visible && !last_overlay_visible);
             last_main_visible = main_visible;
@@ -123,15 +124,16 @@ pub fn start(tick_handle: tauri::AppHandle) {
             }
 
             let meta_sig = format!(
-                "{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}",
+                snap.album,
                 snap.connected,
                 snap.app_id,
                 snap.title,
                 snap.artist,
                 snap.smtc_sessions.join(","),
-                snap.thumbnail_len
+                snap.cover_revision
             );
-            if main_visible && (meta_sig != last_meta_sig || visibility_resumed) {
+            if main_visible && (meta_sig != last_meta_sig || main_resumed) {
                 last_meta_sig = meta_sig;
                 let full_snap = state.player.snapshot();
                 // Only Main Window uses cover art & SMTC session list — never send base64 art to Overlay!

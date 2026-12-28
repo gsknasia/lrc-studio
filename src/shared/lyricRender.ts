@@ -26,16 +26,15 @@ export type RenderSegment =
  * Find the currently active lyric line index for a given playback position (ms).
  */
 export function findActiveLineIndex(lines: LyricLine[], posMs: number): number {
-  if (lines.length === 0) return -1;
-  let active = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].start_ms <= posMs) {
-      active = i;
-    } else {
-      break;
-    }
+  // Upper bound keeps the last line when multiple lines share a timestamp.
+  let lo = 0;
+  let hi = lines.length;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (lines[mid].start_ms <= posMs) lo = mid + 1;
+    else hi = mid;
   }
-  return active;
+  return lo - 1;
 }
 
 /**

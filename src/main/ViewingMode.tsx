@@ -335,6 +335,20 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     let rafId = 0;
     let lastDrawNow = 0;
     let lastTimeTextSec = -1;
+    let lastBackdrop = -Infinity;
+    let lastProgress = -1;
+    const updateSweep = (index: number, status: number, position: number) => {
+      const items = sweepElsRef.current[index];
+      if (!items?.length) return;
+      if (status !== 0 && sweepStatusRef.current[index] === status) return;
+      sweepStatusRef.current[index] = status;
+      for (const sw of items) {
+        const progress = status === 0 && sw.v
+          ? computeSweepProgress(sw.s, sw.e, position)
+          : status < 0 ? 0 : 1;
+        applySweepVars(sw.el, progress * 100);
+      }
+    };
     let lastRealActive = -2;
     let lastHover = -2;
     let lastBlurFlag = blurEnabledRef.current;
@@ -394,7 +408,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       const posMs = Math.max(0, rawPos + c.effectiveOffsetMs);
 
       // Update ambient blurred cover drift & progress bar even in no-lyrics / empty mode
-      if (c.isPlaying && bgCanvasRef.current) {
+      if (c.isPlaying && bgCanvasRef.current && now - lastBackdrop >= 1000 / 30 - 0.5) {
+        lastBackdrop = now;
         const phase = (now * 0.00022) % (Math.PI * 2);
         const dx = Math.sin(phase) * 4.5;
         const dy = Math.cos(phase * 0.8) * 3.8;
@@ -404,7 +419,11 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
 
       const dur = c.durationMs;
       const pct = dur > 0 ? Math.min(100, (rawPos / dur) * 100) : 0;
-      if (dProgFillRef.current) dProgFillRef.current.style.width = `${pct.toFixed(2)}%`;
+      const progress = Math.round(pct * 100);
+      if (dProgFillRef.current && lastProgress !== progress) {
+        lastProgress = progress;
+        dProgFillRef.current.style.width = progress / 100 + "%";
+      }
 
       const secNow = Math.floor(rawPos / 1000);
       if (secNow !== lastTimeTextSec) {
@@ -443,8 +462,11 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           hovered !== lastHover ||
           useBlur !== lastBlurFlag;
 
-        // If paused, no active peek timer, and all visible springs settled -> stop rAF completely!
-        if (!c.isPlaying && !hasActivePeek && idleSettled && !stateChanged) {
+        // Settled rows need no spring integration or style writes. Still refresh
+        // the active sweep on a paused seek within the same line.
+        if (idleSettled && !stateChanged && !hasActivePeek) {
+          if (realActive >= 0) updateSweep(realActive, 0, posMs);
+          if (c.isPlaying) rafId = requestAnimationFrame(tick);
           return;
         }
 
@@ -558,8 +580,6 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
         idleSettled = allVisibleSettled;
 
         const visMask = visibleMaskRef.current;
-        const sweepElsAll = sweepElsRef.current;
-        const sweepStatus = sweepStatusRef.current;
 
         for (let i = 0; i < count; i++) {
           const el = lineRefs.current[i];
@@ -591,27 +611,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           el.style.opacity = sp.opacity.toFixed(3);
           el.style.filter = sp.blur > 0.08 ? `blur(${sp.blur.toFixed(2)}px)` : "none";
 
-          const lineSweeps = sweepElsAll[i];
-          if (lineSweeps && lineSweeps.length > 0) {
-            const desiredStatus = isRealActive
-              ? 0
-              : realActive >= 0 && i < realActive
-                ? 1
-                : -1;
-            if (isRealActive || sweepStatus[i] !== desiredStatus) {
-              sweepStatus[i] = desiredStatus;
-              for (let k = 0; k < lineSweeps.length; k++) {
-                const sw = lineSweeps[k];
-                let prog = 0;
-                if (isRealActive) {
-                  prog = sw.v ? computeSweepProgress(sw.s, sw.e, posMs) : 1;
-                } else if (desiredStatus === 1) {
-                  prog = 1;
-                }
-                applySweepVars(sw.el, prog * 100);
-              }
-            }
-          }
+          updateSweep(i, isRealActive ? 0 : i < realActive ? 1 : -1, posMs);
         }
 
         if (c.isPlaying || hasActivePeek || !idleSettled) {

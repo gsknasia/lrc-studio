@@ -8,25 +8,29 @@ const DOWNSCALE_DATA_URL_THRESHOLD = 90_000;
  * covers (which can reach 1500x1500–3000x3000 / 10–36MB RGBA decoded) into a compact
  * <=512px revocable `blob:` URL (~30KB, ~1MB RGBA), revoking previous blobs on change/unmount.
  */
-export function useCoverArt(rawCoverSrc: string): {
+export function useCoverArt(primary: string, fallback = ""): {
   coverSrc: string;
   coverFailed: boolean;
   onCoverError: () => void;
 } {
-  const [resolvedSrc, setResolvedSrc] = useState(rawCoverSrc);
-  const [coverFailed, setCoverFailed] = useState(false);
+  const [failed, setFailed] = useState<string[]>([]);
+  const rawCoverSrc = primary && !failed.includes(primary) ? primary : fallback;
+  const [resolved, setResolved] = useState<{ source: string; url: string } | null>(null);
+  const needsResize = rawCoverSrc.startsWith("data:") &&
+    rawCoverSrc.length >= DOWNSCALE_DATA_URL_THRESHOLD;
+  const resolvedSrc = needsResize
+    ? (resolved?.source === rawCoverSrc ? resolved.url : "")
+    : rawCoverSrc;
 
   useEffect(() => {
-    setCoverFailed(false);
+    setFailed(previous => previous.length ? [] : previous);
+  }, [primary, fallback]);
 
-    if (
-      !rawCoverSrc ||
-      !rawCoverSrc.startsWith("data:") ||
-      rawCoverSrc.length < DOWNSCALE_DATA_URL_THRESHOLD
-    ) {
-      setResolvedSrc(rawCoverSrc);
-      return;
-    }
+  useEffect(() => {
+    // Never show a revoked blob from the previous track during a new decode.
+    setResolved(null);
+    if (!needsResize || failed.includes(rawCoverSrc)) return;
+    const setResolvedSrc = (url: string) => setResolved({ source: rawCoverSrc, url });
 
     let cancelled = false;
     let createdBlobUrl: string | null = null;
@@ -53,6 +57,9 @@ export function useCoverArt(rawCoverSrc: string): {
         return;
       }
       ctx.drawImage(img, 0, 0, tw, th);
+      img.onload = null;
+      img.onerror = null;
+      img.removeAttribute("src");
       canvas.toBlob(
         (blob) => {
           canvas.width = 0;
@@ -70,9 +77,7 @@ export function useCoverArt(rawCoverSrc: string): {
     };
 
     img.onerror = () => {
-      if (!cancelled) {
-        setResolvedSrc(rawCoverSrc);
-      }
+      if (!cancelled) setFailed(previous => [...previous, rawCoverSrc]);
     };
 
     img.src = rawCoverSrc;
@@ -81,16 +86,16 @@ export function useCoverArt(rawCoverSrc: string): {
       cancelled = true;
       img.onload = null;
       img.onerror = null;
-      img.src = "";
+      img.removeAttribute("src");
       if (createdBlobUrl) {
         URL.revokeObjectURL(createdBlobUrl);
       }
     };
-  }, [rawCoverSrc]);
+  }, [rawCoverSrc, needsResize, failed]);
 
   return {
     coverSrc: resolvedSrc,
-    coverFailed,
-    onCoverError: () => setCoverFailed(true),
+    coverFailed: failed.includes(rawCoverSrc),
+    onCoverError: () => setFailed(previous => [...previous, rawCoverSrc]),
   };
 }

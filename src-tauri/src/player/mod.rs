@@ -1,3 +1,5 @@
+mod cover;
+use cover::{Cover, Refresh};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +28,8 @@ struct ClockAnchor {
     awaiting_zero_reset: bool,
     track_changed_at: Instant,
     prev_track_tail_pos_ms: u64,
-    thumbnail_data_url: Option<Arc<str>>,
+    cover: Option<Arc<Cover>>,
+    cover_revision: u64,
     smtc_sessions: Vec<String>,
     preferred_filter: String,
 }
@@ -49,7 +52,8 @@ impl Default for ClockAnchor {
             awaiting_zero_reset: false,
             track_changed_at: Instant::now(),
             prev_track_tail_pos_ms: 0,
-            thumbnail_data_url: None,
+            cover: None,
+            cover_revision: 0,
             smtc_sessions: Vec::new(),
             preferred_filter: "auto".to_string(),
         }
@@ -68,7 +72,7 @@ pub struct LightPlayerSnapshot {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub has_timeline: bool,
-    pub thumbnail_len: usize,
+    pub cover_revision: u64,
     pub smtc_sessions: Vec<String>,
 }
 
@@ -121,7 +125,7 @@ impl PlayerMonitor {
             position_ms: pos,
             duration_ms: guard.duration_ms,
             has_timeline: guard.has_timeline,
-            thumbnail_len: guard.thumbnail_data_url.as_ref().map(|s| s.len()).unwrap_or(0),
+            cover_revision: guard.cover_revision,
             smtc_sessions: guard.smtc_sessions.clone(),
         }
     }
@@ -137,7 +141,8 @@ impl PlayerMonitor {
                 pos = guard.duration_ms;
             }
         }
-        PlayerSnapshot {
+        let cover = guard.cover.clone();
+        let mut snapshot = PlayerSnapshot {
             connected: guard.connected,
             app_id: guard.app_id.clone(),
             title: guard.title.clone(),
@@ -147,10 +152,13 @@ impl PlayerMonitor {
             position_ms: pos,
             duration_ms: guard.duration_ms,
             has_timeline: guard.has_timeline,
-            thumbnail_data_url: guard.thumbnail_data_url.as_deref().map(str::to_string),
+            thumbnail_data_url: None,
             smtc_sessions: guard.smtc_sessions.clone(),
             active_session_filter: guard.preferred_filter.clone(),
-        }
+        };
+        drop(guard);
+        snapshot.thumbnail_data_url = cover.map(|image| image.data_url());
+        snapshot
     }
 
     /// Manual fallback seek (useful if a player version fails to report SMTC timeline).
@@ -174,15 +182,13 @@ fn now_windows_ticks() -> i64 {
 
 #[cfg(windows)]
 fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
-    use base64::engine::general_purpose::STANDARD;
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
     };
 
-    let mut last_track_key = String::new();
-    let mut cached_thumb: Option<Arc<str>> = None;
+    let mut refresh = Refresh::new(Instant::now());
 
     loop {
         let manager_res = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
@@ -248,22 +254,16 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     })
                     .unwrap_or_default();
 
-                let track_key = format!("{}|{}|{}", app_id, title, artist);
-                let mut thumb_changed = false;
-                if track_key != last_track_key {
-                    last_track_key = track_key.clone();
-                    cached_thumb = None;
-                    thumb_changed = true;
-                }
-                // Retry reading SMTC thumbnail if it arrived slightly after Title/Artist
-                if cached_thumb.is_none() {
-                    if let Some(tref) = thumb_ref {
-                        if let Some(data_url) = read_smtc_thumbnail(&tref, &STANDARD) {
-                            cached_thumb = Some(Arc::<str>::from(data_url));
-                            thumb_changed = true;
-                        }
-                    }
-                }
+                let (new_cover_key, missing) = {
+                    let g = anchor.lock().unwrap_or_else(|e| e.into_inner());
+                    (!g.connected || g.app_id != app_id || g.title != title ||
+                        g.artist != artist || g.album != album, g.cover.is_none())
+                };
+                let now = Instant::now();
+                if new_cover_key { refresh = Refresh::new(now); }
+                let cover = if !title.is_empty() && refresh.due(now, missing || new_cover_key) {
+                    thumb_ref.as_ref().and_then(read_smtc_thumbnail)
+                } else { None };
 
                 let (smtc_pos_ms, end_ms, updated_ticks, has_timeline) = session
                     .GetTimelineProperties()
@@ -301,9 +301,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     g.album = album;
                     g.duration_ms = end_ms;
                     g.has_timeline = has_timeline;
-                    if thumb_changed || track_changed {
-                        g.thumbnail_data_url = cached_thumb.clone();
-                    }
+                    g.update_cover(new_cover_key, cover);
                     g.smtc_sessions = session_ids;
 
                     if track_changed {
@@ -407,6 +405,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     g.is_playing = is_playing;
                 }
             } else if let Ok(mut g) = anchor.lock() {
+                g.update_cover(true, None);
                 g.connected = false;
                 g.is_playing = false;
                 g.awaiting_zero_reset = false;
@@ -443,32 +442,25 @@ fn extrapolate_from_ticks(
 #[cfg(windows)]
 fn read_smtc_thumbnail(
     tref: &windows::Storage::Streams::IRandomAccessStreamReference,
-    b64: &base64::engine::GeneralPurpose,
-) -> Option<String> {
-    use base64::Engine as _;
+) -> Option<Cover> {
     use windows::Storage::Streams::DataReader;
 
     let stream = tref.OpenReadAsync().ok()?.get().ok()?;
-    let _ = stream.Seek(0);
+    stream.Seek(0).ok()?;
     let total_size = stream.Size().ok()? as usize;
     if total_size == 0 || total_size > 6 * 1024 * 1024 {
         return None;
     }
 
     let reader = DataReader::CreateDataReader(&stream).ok()?;
-    let mut buf = Vec::with_capacity(total_size);
-    while buf.len() < total_size {
-        let remaining = (total_size - buf.len()).min(65536) as u32;
+    let mut buf = vec![0u8; total_size];
+    let mut offset = 0;
+    while offset < total_size {
+        let remaining = (total_size - offset).min(65536) as u32;
         let loaded = reader.LoadAsync(remaining).ok()?.get().ok()? as usize;
-        if loaded == 0 {
-            break;
-        }
-        let mut chunk = vec![0u8; loaded];
-        reader.ReadBytes(&mut chunk).ok()?;
-        buf.extend_from_slice(&chunk);
-    }
-    if buf.is_empty() {
-        return None;
+        if loaded == 0 || loaded > remaining as usize { return None; }
+        reader.ReadBytes(&mut buf[offset..offset + loaded]).ok()?;
+        offset += loaded;
     }
 
     // Always sniff magic bytes FIRST! Windows SMTC for QQ Music returns a comma-separated
@@ -501,7 +493,7 @@ fn read_smtc_thumbnail(
         }
     };
 
-    Some(format!("data:{};base64,{}", mime, b64.encode(&buf)))
+    Some(Cover { mime, bytes: buf })
 }
 
 #[cfg(windows)]
@@ -634,4 +626,14 @@ fn choose_session(
         return manager.GetCurrentSession().ok();
     }
     None
+}
+
+impl ClockAnchor {
+    fn update_cover(&mut self, changed_track: bool, incoming: Option<Cover>) {
+        if incoming.is_none() && !changed_track { return; }
+        if self.cover.as_deref() != incoming.as_ref() {
+            self.cover = incoming.map(Arc::new);
+            self.cover_revision = self.cover_revision.wrapping_add(1);
+        }
+    }
 }

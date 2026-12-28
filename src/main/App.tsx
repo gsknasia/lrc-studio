@@ -1,3 +1,4 @@
+import { matchesPlayingTrack } from "./utils/playerHelpers";
 import { playbackPosition } from "../shared/player";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -146,9 +147,12 @@ export default function App() {
     t, player, setEditingSong, selectionId, setTab, showToast,
   });
 
-  const rawCoverSrc =
-    player?.thumbnail_data_url || playingSong?.meta.cover_url || "";
-  const { coverSrc, coverFailed, onCoverError } = useCoverArt(rawCoverSrc);
+  const libraryCover = playingSong && (!player?.connected || matchesPlayingTrack(player, playingSong.meta))
+    ? playingSong.meta.cover_url ?? ""
+    : "";
+  const { coverSrc, coverFailed, onCoverError } = useCoverArt(
+    player?.thumbnail_data_url ?? "", libraryCover,
+  );
 
   const handleJumpToPlayingInLibrary = async () => {
     if (isDetachedEditing || manualPlayingOverride) {

@@ -171,7 +171,10 @@ export function usePlayerSync({
           position_ms: p.position_ms,
           duration_ms: p.duration_ms,
           has_timeline: p.has_timeline,
-          thumbnail_data_url: prev?.thumbnail_data_url ?? null,
+          thumbnail_data_url:
+            prev?.app_id === p.app_id && prev.title === p.title &&
+            prev.artist === p.artist && prev.album === p.album
+              ? prev.thumbnail_data_url : null,
           smtc_sessions: prev?.smtc_sessions ?? [],
           active_session_filter: prev?.active_session_filter ?? "qqmusic",
         };
