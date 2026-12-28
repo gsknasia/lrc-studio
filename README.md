@@ -73,6 +73,7 @@ data/lyrics/
 - **Configurable Source Priority, Preview & 3-File `.qrc` Import**:
   - Defaults to **NetEase Cloud Music** (`YRC` verbatim / `LRC` + translations), switchable to **QQ Music** (pure-Rust `QRC` decryptor with orphan `(ms,dur)` sanitization);
   - Manual search adds **LRCLIB** fallback and **expandable inline previews** with quality badges;
+  - SMTC artwork keeps its original resolution. Below 600 px on the short edge or without artwork, QQ Music and NetEase use their own catalog, and Apple Music uses the preferred lyric source. Only matching albums qualify for a higher-resolution cover.
   - Manual search preserves existing files by default. Select translation, romaji or furigana to overwrite each file only when new content is available.
   - Direct import supports `.lrc`, Enhanced LRC, plaintext `.qrc`, and **multi-selecting all 3 encrypted QQ Music `.qrc` files** (`_qm.qrc` original + `_qmRoma.qrc` romaji + `_qmts.qrc` translation) at once (`QMC1 + 11B + 3DES + Zlib`), with timestamp-coverage validation (`0%` rejected, `<80%` asks confirmation) and atomic bundle commit.
 - **Desktop Polish**: Single-instance guard (re-launching activates the existing window), optional **Launch on Windows Startup** & **Start Minimized to Tray** (zero window flash—only the Desktop Overlay appears), 4-language UI (**English / 简体中文 / 繁體中文 / 日本語**), `85%–180%` Edit Mode zoom, and version indicator in Settings.

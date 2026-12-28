@@ -26,6 +26,41 @@ use crate::storage::{
 };
 
 #[tauri::command]
+pub async fn resolve_album_cover(
+    state: State<'_, AppState>,
+    source: String,
+    title: String,
+    artist: String,
+    album: String,
+    app_id: String,
+) -> Result<Option<String>, String> {
+    let generation = state.track_generation.load(Ordering::SeqCst);
+    let snap = state.player.snapshot_light();
+    if !snap.connected || snap.app_id != app_id || snap.title != title
+        || snap.artist != artist || snap.album != album || album.trim().is_empty()
+        || title.trim().is_empty() || artist.trim().is_empty()
+    {
+        return Ok(None);
+    }
+    let query = format!("{title} {artist}");
+    let results = match source.as_str() {
+        "qqmusic" => sources::qqmusic::search(
+            &state.http, &query, &title, &artist, &album, snap.duration_ms,
+        ).await,
+        "netease" => sources::netease::search(
+            &state.http, &query, &title, &artist, &album, snap.duration_ms,
+        ).await,
+        _ => return Ok(None),
+    }?;
+    if state.track_generation.load(Ordering::SeqCst) != generation {
+        return Ok(None);
+    }
+    Ok(crate::matching::decision::album_cover(
+        &results, &source, &title, &artist, &album, snap.duration_ms,
+    ))
+}
+
+#[tauri::command]
 pub async fn search_lyrics_online(
     state: State<'_, AppState>,
     query: String,

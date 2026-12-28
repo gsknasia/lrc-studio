@@ -217,7 +217,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {coverSrc && !coverFailed ? (
               <img
                 src={coverSrc}
-                alt=""
+                alt={t.albumCover}
                 referrerPolicy="no-referrer"
                 onError={onCoverError}
               />

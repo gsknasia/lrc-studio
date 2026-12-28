@@ -47,3 +47,32 @@ pub(crate) fn select_recording<'a>(
     }
     Some(group)
 }
+
+// A title/artist match alone cannot distinguish an album from a single or compilation.
+pub(crate) fn album_cover(
+    results: &[SearchCandidate],
+    source: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: u64,
+) -> Option<String> {
+    use super::{artist::lead_agreement, gate::passes_auto_match_gate};
+    if album.trim().is_empty() || title.trim().is_empty() || artist.trim().is_empty() {
+        return None;
+    }
+    let titles = [title.to_owned()];
+    let pairs = [(artist.to_owned(), title.to_owned())];
+    let mut matches: Vec<_> = results.iter().filter(|item| {
+        item.source == source
+            && item.album.trim().to_lowercase() == album.trim().to_lowercase()
+            && lead_agreement(artist, &item.artist, &item.artist_aliases) == Some(true)
+            && passes_auto_match_gate(item, &titles, &pairs, album, duration_ms)
+    }).collect();
+    matches.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let group = select_recording(&matches)?;
+    let mut urls = group.iter().filter_map(|item| item.cover_url.as_deref())
+        .filter(|url| !url.is_empty());
+    let first = urls.next()?;
+    urls.all(|url| url == first).then(|| first.to_owned())
+}

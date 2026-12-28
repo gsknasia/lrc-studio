@@ -107,3 +107,25 @@ fn same_recording_groups_sources_but_refuses_close_rivals() {
     rival.duration_ms += 9000;
     assert!(select_recording(&[&a, &rival]).is_none());
 }
+
+#[test]
+fn cover_requires_same_release_artist_and_source() {
+    let mut item = result("Echo", "Alice", 99.);
+    item.album = "Echo".into();
+    item.cover_url = Some("art".into());
+    let lookup = |items: &[SearchCandidate], album| {
+        super::decision::album_cover(items, "netease", "Echo", "Alice", album, 180000)
+    };
+    assert_eq!(lookup(&[item.clone()], "Echo").as_deref(), Some("art"));
+    for album in ["", "Echo (Deluxe)", "Best Hits"] {
+        assert!(lookup(&[item.clone()], album).is_none());
+    }
+    let mut other = item.clone();
+    other.cover_url = Some("different".into());
+    assert!(lookup(&[item.clone(), other], "Echo").is_none());
+    item.source = "qqmusic".into();
+    assert!(lookup(&[item.clone()], "Echo").is_none());
+    item.source = "netease".into();
+    item.artist = "Malice".into();
+    assert!(lookup(&[item], "Echo").is_none());
+}

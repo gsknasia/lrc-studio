@@ -74,6 +74,7 @@ export const ZH_HANT: Messages = {
   replaceTrans: "翻譯",
   replaceRoma: "羅馬字",
   replaceRuby: "注音",
+  albumCover: "專輯封面",
   searchPlaceholder: "輸入歌名 + 歌手，例如：夜に駆ける YOASOBI",
   sourceQQ: "QQ 音樂",
   sourceNetEase: "網易雲",

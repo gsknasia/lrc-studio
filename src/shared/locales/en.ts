@@ -74,6 +74,7 @@ export const EN: Messages = {
   replaceTrans: "Translation",
   replaceRoma: "Romaji",
   replaceRuby: "Furigana",
+  albumCover: "Album cover",
   searchPlaceholder: "Enter title + artist, e.g. 夜に駆ける YOASOBI",
   sourceQQ: "QQ Music",
   sourceNetEase: "NetEase",

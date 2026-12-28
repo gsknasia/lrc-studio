@@ -110,6 +110,7 @@ export interface Messages {
   replaceTrans: string;
   replaceRoma: string;
   replaceRuby: string;
+  albumCover: string;
   searchPlaceholder: string;
   sourceQQ: string;
   sourceNetEase: string;

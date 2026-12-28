@@ -1,101 +1,72 @@
-import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useMemo, useState } from "react";
+import type { PlayerSnapshot } from "../../shared/types";
+import { selectCover } from "./coverSelection";
 
-const MAX_COVER_EDGE = 512;
-const DOWNSCALE_DATA_URL_THRESHOLD = 90_000;
-
-/**
- * Resolve cover image URL and automatically downscale oversized SMTC base64 `data:`
- * covers (which can reach 1500x1500–3000x3000 / 10–36MB RGBA decoded) into a compact
- * <=512px revocable `blob:` URL (~30KB, ~1MB RGBA), revoking previous blobs on change/unmount.
- */
-export function useCoverArt(primary: string, fallback = ""): {
-  coverSrc: string;
-  coverFailed: boolean;
-  onCoverError: () => void;
-} {
-  const [failed, setFailed] = useState<string[]>([]);
-  const rawCoverSrc = primary && !failed.includes(primary) ? primary : fallback;
-  const [resolved, setResolved] = useState<{ source: string; url: string } | null>(null);
-  const needsResize = rawCoverSrc.startsWith("data:") &&
-    rawCoverSrc.length >= DOWNSCALE_DATA_URL_THRESHOLD;
-  const resolvedSrc = needsResize
-    ? (resolved?.source === rawCoverSrc ? resolved.url : "")
-    : rawCoverSrc;
+export function useCoverArt(player: PlayerSnapshot | null, source: string, local: string) {
+  const primary = player?.thumbnail_data_url ?? "";
+  const { title, artist, album, app_id: appId, connected } = player ?? {};
+  // Ignore playback position updates. Never reuse a different track's online result.
+  const request = useMemo(() => ({
+    primary, local, source, title, artist, album, appId, connected,
+  }), [primary, local, source, title, artist, album, appId, connected]);
+  const [result, setResult] = useState<{ request: typeof request; url: string } | null>(null);
+  const current = result?.request === request ? result : null;
 
   useEffect(() => {
-    setFailed(previous => previous.length ? [] : previous);
-  }, [primary, fallback]);
-
-  useEffect(() => {
-    // Never show a revoked blob from the previous track during a new decode.
-    setResolved(null);
-    if (!needsResize || failed.includes(rawCoverSrc)) return;
-    const setResolvedSrc = (url: string) => setResolved({ source: rawCoverSrc, url });
-
     let cancelled = false;
-    let createdBlobUrl: string | null = null;
-    const img = new Image();
-
-    img.onload = () => {
-      if (cancelled) return;
-      const w = img.naturalWidth || 0;
-      const h = img.naturalHeight || 0;
-      if (w <= MAX_COVER_EDGE && h <= MAX_COVER_EDGE) {
-        setResolvedSrc(rawCoverSrc);
-        return;
+    let pending: HTMLImageElement | undefined;
+    const publish = (url: string) => {
+      if (!cancelled) setResult({ request, url });
+    };
+    const lookup = async () => {
+      if (!connected) return local;
+      if (!source || !album?.trim() || !title?.trim() || !artist?.trim()) return "";
+      // Let the full SMTC snapshot arrive after a lightweight track change.
+      if (!primary) await new Promise(resolve => setTimeout(resolve, 350));
+      if (cancelled) return "";
+      // Saved lyric metadata may be rebound to another release by manual search.
+      try {
+        return await invoke<string | null>("resolve_album_cover", {
+          source, title, artist, album, appId,
+        }) ?? "";
+      } catch {
+        return "";
       }
-
-      const scale = MAX_COVER_EDGE / Math.max(w, h);
-      const tw = Math.max(1, Math.round(w * scale));
-      const th = Math.max(1, Math.round(h * scale));
-      const canvas = document.createElement("canvas");
-      canvas.width = tw;
-      canvas.height = th;
-      const ctx = canvas.getContext("2d", { alpha: false });
-      if (!ctx) {
-        setResolvedSrc(rawCoverSrc);
-        return;
+    };
+    const measure = async (url: string) => {
+      if (cancelled) return 0;
+      const image = new Image();
+      pending = image;
+      image.referrerPolicy = "no-referrer";
+      image.src = url;
+      try {
+        await image.decode();
+      } catch {
+        return 0;
+      } finally {
+        pending = undefined;
       }
-      ctx.drawImage(img, 0, 0, tw, th);
-      img.onload = null;
-      img.onerror = null;
-      img.removeAttribute("src");
-      canvas.toBlob(
-        (blob) => {
-          canvas.width = 0;
-          canvas.height = 0;
-          if (cancelled || !blob) {
-            if (!cancelled) setResolvedSrc(rawCoverSrc);
-            return;
-          }
-          createdBlobUrl = URL.createObjectURL(blob);
-          setResolvedSrc(createdBlobUrl);
-        },
-        "image/jpeg",
-        0.86,
-      );
+      if (cancelled) return 0;
+      if (url === primary) publish(primary);
+      return Math.min(image.naturalWidth, image.naturalHeight);
     };
 
-    img.onerror = () => {
-      if (!cancelled) setFailed(previous => [...previous, rawCoverSrc]);
-    };
-
-    img.src = rawCoverSrc;
-
+    void selectCover(primary, lookup, measure, () => !cancelled).then(publish);
     return () => {
       cancelled = true;
-      img.onload = null;
-      img.onerror = null;
-      img.removeAttribute("src");
-      if (createdBlobUrl) {
-        URL.revokeObjectURL(createdBlobUrl);
-      }
+      pending?.removeAttribute("src");
     };
-  }, [rawCoverSrc, needsResize, failed]);
+  }, [request, primary, local, source, title, artist, album, appId, connected]);
 
   return {
-    coverSrc: resolvedSrc,
-    coverFailed: failed.includes(rawCoverSrc),
-    onCoverError: () => setFailed(previous => [...previous, rawCoverSrc]),
+    coverSrc: current?.url ?? "",
+    coverFailed: current?.url === "",
+    onCoverError: () => {
+      if (!current) return;
+      setResult(previous => previous === current
+        ? { request, url: current.url === primary ? "" : primary }
+        : previous);
+    },
   };
 }

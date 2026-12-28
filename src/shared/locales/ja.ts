@@ -74,6 +74,7 @@ export const JA: Messages = {
   replaceTrans: "翻訳",
   replaceRoma: "ローマ字",
   replaceRuby: "ふりがな",
+  albumCover: "アルバムジャケット",
   searchPlaceholder: "曲名 + アーティスト名を入力（例：夜に駆ける YOASOBI）",
   sourceQQ: "QQ Music",
   sourceNetEase: "NetEase",
