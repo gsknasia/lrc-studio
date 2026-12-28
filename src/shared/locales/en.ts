@@ -9,6 +9,7 @@ export const EN: Messages = {
 
   waitingPlayback: "Waiting for playback...",
   openPlayerHint: "Start playing a song in your music player",
+  transportSeek: "Playback position",
   transportPrevious: "Previous track",
   transportPlay: "Play",
   transportPause: "Pause",

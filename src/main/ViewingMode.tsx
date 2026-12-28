@@ -26,6 +26,9 @@ import {
   type SweepUnit,
 } from "./viewing/springEngine";
 import { useAmbientBackdrop } from "./viewing/useAmbientBackdrop";
+import { matchesPlayingTrack } from "./utils/playerHelpers";
+import { useSeek } from "./viewing/useSeek";
+import { lyricPosition } from "./viewing/seek";
 import { PlaybackControls } from "./viewing/PlaybackControls";
 import { ViewingControls } from "./viewing/ViewingControls";
 
@@ -146,6 +149,10 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const bgReady = useAmbientBackdrop(bgCanvasRef, coverSrc, coverFailed);
 
   // Direct DOM refs for progress bar & clock so animation loop causes ZERO React re-renders!
+  const seek = useSeek(player, clockRef, localWakeRef, () => showToast(t.transportFailed));
+  const { preview, slider } = seek;
+  const canSeekLine = seek.enabled && activeSong && activeSong.meta.lyric_type !== "plain"
+    && matchesPlayingTrack(player, activeSong.meta);
   const dProgFillRef = useRef<HTMLDivElement | null>(null);
   const dCurTimeRef = useRef<HTMLSpanElement | null>(null);
   const dRemTimeRef = useRef<HTMLSpanElement | null>(null);
@@ -438,18 +445,21 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       }
 
       const dur = c.durationMs;
-      const pct = dur > 0 ? Math.min(100, (rawPos / dur) * 100) : 0;
+      const progressPos = preview.current ?? rawPos;
+      const pct = dur > 0 ? Math.min(100, (progressPos / dur) * 100) : 0;
       const progress = Math.round(pct * 100);
       if (dProgFillRef.current && lastProgress !== progress) {
         lastProgress = progress;
         dProgFillRef.current.style.width = progress / 100 + "%";
       }
 
-      const secNow = Math.floor(rawPos / 1000);
+      const secNow = Math.floor(progressPos / 1000);
       if (secNow !== lastTimeTextSec) {
         lastTimeTextSec = secNow;
-        const curStr = formatTimeClock(rawPos);
-        const remStr = dur > 0 ? `-${formatTimeClock(Math.max(0, dur - rawPos))}` : "--:--";
+        const curStr = formatTimeClock(progressPos);
+        slider.current?.setAttribute("aria-valuenow", String(Math.round(Math.min(dur, progressPos))));
+        slider.current?.setAttribute("aria-valuetext", curStr);
+        const remStr = dur > 0 ? `-${formatTimeClock(Math.max(0, dur - progressPos))}` : "--:--";
         if (dCurTimeRef.current) dCurTimeRef.current.textContent = curStr;
         if (dRemTimeRef.current) dRemTimeRef.current.textContent = remStr;
       }
@@ -675,7 +685,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       }
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [lines, fading, clockRef, wakeRef]);
+  }, [lines, fading, clockRef, wakeRef, preview, slider, player?.duration_ms]);
 
   const titleText =
     song?.meta.title || (player?.connected && player.title ? player.title : t.waitingPlayback);
@@ -788,18 +798,23 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
               {artistText}
             </div>
             <div className="vm-progress-wrap">
-              <div className="vm-prog-track">
-                <div ref={dProgFillRef} className="vm-prog-fill" />
+              <div
+                ref={slider}
+                className="vm-seek"
+                role={seek.enabled ? "slider" : "progressbar"}
+                tabIndex={seek.enabled ? 0 : undefined}
+                aria-label={t.transportSeek}
+                aria-valuemin={0}
+                aria-valuemax={player?.duration_ms || 0}
+                {...seek.handlers}
+              >
+                <div className="vm-prog-track">
+                  <div ref={dProgFillRef} className="vm-prog-fill" />
+                </div>
               </div>
               <div className="vm-prog-times">
                 <span ref={dCurTimeRef}>00:00</span>
-                <span className="vm-play-pill">
-                  {player?.connected
-                    ? player.is_playing
-                      ? t.statusPlaying
-                      : t.statusPaused
-                    : t.statusNoSmtc}
-                </span>
+                {!player?.connected && <span className="vm-play-pill">{t.statusNoSmtc}</span>}
                 <span ref={dRemTimeRef}>--:--</span>
               </div>
             </div>
@@ -838,6 +853,13 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
                   }
                 }}
                 onClick={() => {
+                  if (canSeekLine && player) {
+                    peekIdxRef.current = null;
+                    void seek.commit(lyricPosition(
+                      line.start_ms, clockRef.current.effectiveOffsetMs, player.duration_ms,
+                    ));
+                    return;
+                  }
                   peekIdxRef.current = { idx, until: performance.now() + 2600 };
                   switchAtRef.current = performance.now();
                   localWakeRef.current?.();

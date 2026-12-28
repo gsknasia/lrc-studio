@@ -22,6 +22,8 @@ struct ClockAnchor {
     base_position_ms: u64,
     duration_ms: u64,
     has_timeline: bool,
+    seek_generation: u32,
+    can_seek: bool,
     anchor_instant: Instant,
     last_smtc_position_ms: u64,
     last_smtc_updated_ticks: i64,
@@ -52,6 +54,8 @@ impl Default for ClockAnchor {
             base_position_ms: 0,
             duration_ms: 0,
             has_timeline: false,
+            seek_generation: 0,
+            can_seek: false,
             anchor_instant: Instant::now(),
             last_smtc_position_ms: 0,
             last_smtc_updated_ticks: 0,
@@ -78,6 +82,7 @@ pub struct LightPlayerSnapshot {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub has_timeline: bool,
+    pub seek_id: Option<u32>,
     pub cover_revision: u64,
     pub smtc_sessions: Vec<String>,
 }
@@ -131,6 +136,7 @@ impl PlayerMonitor {
             position_ms: pos,
             duration_ms: guard.duration_ms,
             has_timeline: guard.has_timeline,
+            seek_id: guard.seek_id(),
             cover_revision: guard.cover_revision,
             smtc_sessions: guard.smtc_sessions.clone(),
         }
@@ -158,6 +164,7 @@ impl PlayerMonitor {
             position_ms: pos,
             duration_ms: guard.duration_ms,
             has_timeline: guard.has_timeline,
+            seek_id: guard.seek_id(),
             thumbnail_data_url: None,
             smtc_sessions: guard.smtc_sessions.clone(),
             active_session_filter: guard.preferred_filter.clone(),
@@ -240,8 +247,12 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     .map(|h| h.to_string_lossy())
                     .unwrap_or_default();
 
-                let is_playing = session
-                    .GetPlaybackInfo()
+                let info = session.GetPlaybackInfo();
+                let can_seek = info.as_ref().ok()
+                    .and_then(|p| p.Controls().ok())
+                    .and_then(|controls| controls.IsPlaybackPositionEnabled().ok())
+                    .unwrap_or(false);
+                let is_playing = info
                     .and_then(|info| info.PlaybackStatus())
                     .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
                     .unwrap_or(false);
@@ -272,6 +283,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     thumb_ref.as_ref().and_then(read_smtc_thumbnail)
                 } else { None };
 
+                let sampled_at = Instant::now();
                 let (smtc_pos_ms, end_ms, updated_ticks, has_timeline) = session
                     .GetTimelineProperties()
                     .map(|tl| {
@@ -289,6 +301,10 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                 let now_ticks = now_windows_ticks();
 
                 if let Ok(mut g) = anchor.lock() {
+                    // A seek may have completed while GetTimelineProperties was in flight.
+                    if g.anchor_instant > sampled_at {
+                        continue;
+                    }
                     let prev_local_pos = if g.connected && g.is_playing && !g.awaiting_zero_reset {
                         g.base_position_ms
                             .saturating_add(g.anchor_instant.elapsed().as_millis() as u64)
@@ -301,6 +317,10 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     let smtc_timeline_updated = smtc_pos_ms != g.last_smtc_position_ms
                         || updated_ticks != g.last_smtc_updated_ticks;
 
+                    if !g.connected || track_changed || g.album != album || g.can_seek != can_seek {
+                        g.seek_generation = g.seek_generation.wrapping_add(1);
+                    }
+                    g.can_seek = can_seek;
                     g.session = Some(session);
                     g.connected = true;
                     g.app_id = app_id;

@@ -157,7 +157,8 @@ export function usePlayerSync({
           prev.album === p.album &&
           prev.is_playing === p.is_playing &&
           prev.duration_ms === p.duration_ms &&
-          prev.has_timeline === p.has_timeline
+          prev.has_timeline === p.has_timeline &&
+          prev.seek_id === p.seek_id
         ) {
           return prev;
         }
@@ -171,6 +172,7 @@ export function usePlayerSync({
           position_ms: p.position_ms,
           duration_ms: p.duration_ms,
           has_timeline: p.has_timeline,
+          seek_id: p.seek_id,
           thumbnail_data_url:
             prev?.app_id === p.app_id && prev.title === p.title &&
             prev.artist === p.artist && prev.album === p.album

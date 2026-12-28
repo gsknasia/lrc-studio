@@ -73,6 +73,7 @@ pub fn run() {
             commands::get_overlay_initial_state,
             commands::get_player_snapshot,
             commands::control_playback,
+            commands::seek_playback,
             commands::update_settings,
             commands::toggle_overlay_lock,
             commands::toggle_overlay_visible,

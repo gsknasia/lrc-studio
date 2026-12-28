@@ -119,6 +119,8 @@ pub struct PlayerSnapshot {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub has_timeline: bool,
+    #[serde(default)]
+    pub seek_id: Option<u32>,
     pub thumbnail_data_url: Option<String>,
     pub smtc_sessions: Vec<String>,
     pub active_session_filter: String,

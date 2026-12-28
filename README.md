@@ -73,7 +73,7 @@ data/lyrics/
 - **Configurable Source Priority, Preview & 3-File `.qrc` Import**:
   - Defaults to **NetEase Cloud Music** (`YRC` verbatim / `LRC` + translations), switchable to **QQ Music** (pure-Rust `QRC` decryptor with orphan `(ms,dur)` sanitization);
   - Manual search adds **LRCLIB** fallback and **expandable inline previews** with quality badges;
-  - Viewing Mode smoothly transitions between lyrics and centered artwork. Previous, play/pause and next control the selected SMTC player when supported.
+  - Viewing Mode smoothly transitions between lyrics and centered artwork. Previous, play/pause and next control the selected SMTC player when supported. If the player supports seeking, click the progress bar or a synced lyric to jump, or drag to preview the time and release to seek.
   - SMTC artwork keeps its original resolution. Below 600 px on the short edge or without artwork, QQ Music and NetEase use their own catalog, and Apple Music uses the preferred lyric source. Only matching albums qualify for a higher-resolution cover.
   - Manual search preserves existing files by default. Select translation, romaji or furigana to overwrite each file only when new content is available.
   - Direct import supports `.lrc`, Enhanced LRC, plaintext `.qrc`, and **multi-selecting all 3 encrypted QQ Music `.qrc` files** (`_qm.qrc` original + `_qmRoma.qrc` romaji + `_qmts.qrc` translation) at once (`QMC1 + 11B + 3DES + Zlib`), with timestamp-coverage validation (`0%` rejected, `<80%` asks confirmation) and atomic bundle commit.

@@ -161,6 +161,7 @@ pub struct PlayerTickPayload {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub has_timeline: bool,
+    pub seek_id: Option<u32>,
     pub active_player_key: String,
     pub player_global_offset_ms: i64,
     pub effective_offset_ms: i64,
@@ -189,6 +190,18 @@ pub async fn control_playback(
 ) -> Result<bool, String> {
     let monitor = Arc::clone(&state.player);
     tauri::async_runtime::spawn_blocking(move || monitor.control(&app_id, action))
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn seek_playback(
+    state: tauri::State<'_, AppState>,
+    seek_id: u32,
+    position_ms: u64,
+) -> Result<bool, String> {
+    let monitor = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || monitor.seek(seek_id, position_ms))
         .await
         .map_err(|err| err.to_string())
 }

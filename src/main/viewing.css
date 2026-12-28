@@ -392,6 +392,38 @@
   margin-top: 6px;
 }
 
+.vm-seek {
+  padding: 8px 0;
+  margin: -8px 0;
+  border-radius: 6px;
+}
+
+.vm-seek[role="slider"] {
+  cursor: pointer;
+  touch-action: none;
+}
+
+.vm-seek[role="slider"] .vm-prog-fill {
+  position: relative;
+}
+
+.vm-seek[role="slider"]:is(:hover, :active, :focus-visible) .vm-prog-track {
+  overflow: visible;
+}
+
+.vm-seek[role="slider"]:is(:hover, :active, :focus-visible) .vm-prog-fill::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  transform: translate(50%, -50%);
+  background: white;
+  border-radius: 50%;
+  box-shadow: 0 1px 6px rgb(0 0 0 / 25%);
+}
+
 .vm-prog-track {
   width: 100%;
   height: 5px;

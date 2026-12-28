@@ -9,6 +9,7 @@ export const JA: Messages = {
 
   waitingPlayback: "再生を待機中...",
   openPlayerHint: "音楽プレイヤーで曲を再生してください",
+  transportSeek: "再生位置",
   transportPrevious: "前の曲",
   transportPlay: "再生",
   transportPause: "一時停止",

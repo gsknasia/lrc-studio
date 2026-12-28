@@ -68,7 +68,7 @@ pub fn start(tick_handle: tauri::AppHandle) {
             last_overlay_visible = overlay_visible;
 
             let state_sig = format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
                 snap.connected,
                 snap.is_playing,
                 snap.app_id,
@@ -76,7 +76,8 @@ pub fn start(tick_handle: tauri::AppHandle) {
                 snap.artist,
                 snap.duration_ms,
                 snap.has_timeline,
-                eff_off
+                eff_off,
+                snap.seek_id
             );
             let elapsed_ms = last_emit_at.elapsed().as_millis() as u64;
             let expected_pos = if last_emit_playing {
@@ -112,6 +113,7 @@ pub fn start(tick_handle: tauri::AppHandle) {
                     position_ms: snap.position_ms,
                     duration_ms: snap.duration_ms,
                     has_timeline: snap.has_timeline,
+                    seek_id: snap.seek_id,
                     player_global_offset_ms: global_off,
                     effective_offset_ms: eff_off,
                 };

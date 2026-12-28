@@ -102,6 +102,7 @@ export interface PlayerSnapshot {
   position_ms: number;
   duration_ms: number;
   has_timeline: boolean;
+  seek_id: number | null;
   thumbnail_data_url: string | null;
   smtc_sessions: string[];
   active_session_filter: string;
@@ -194,6 +195,7 @@ export interface PlayerTickPayload {
   position_ms: number;
   duration_ms: number;
   has_timeline: boolean;
+  seek_id: number | null;
   player_global_offset_ms: number;
   effective_offset_ms: number;
 }

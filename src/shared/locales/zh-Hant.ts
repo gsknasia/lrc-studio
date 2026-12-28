@@ -9,6 +9,7 @@ export const ZH_HANT: Messages = {
 
   waitingPlayback: "等待播放音樂...",
   openPlayerHint: "請開啟音樂播放器播放歌曲",
+  transportSeek: "播放進度",
   transportPrevious: "上一首",
   transportPlay: "播放",
   transportPause: "暫停",
