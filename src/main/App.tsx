@@ -277,6 +277,7 @@ export default function App() {
     return (
       <>
         <ViewingMode
+          showToast={showToast}
           song={playingSong}
           player={player}
           settings={settings}

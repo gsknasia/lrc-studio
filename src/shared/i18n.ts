@@ -44,6 +44,11 @@ export interface Messages {
   // Sidebar: Now Playing & Nav & Library
   waitingPlayback: string;
   openPlayerHint: string;
+  transportPrevious: string;
+  transportPlay: string;
+  transportPause: string;
+  transportNext: string;
+  transportFailed: string;
   statusPlaying: string;
   statusPaused: string;
   statusNoSmtc: string;

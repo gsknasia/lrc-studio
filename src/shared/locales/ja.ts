@@ -9,6 +9,11 @@ export const JA: Messages = {
 
   waitingPlayback: "再生を待機中...",
   openPlayerHint: "音楽プレイヤーで曲を再生してください",
+  transportPrevious: "前の曲",
+  transportPlay: "再生",
+  transportPause: "一時停止",
+  transportNext: "次の曲",
+  transportFailed: "プレーヤーが操作を受け付けませんでした。",
   statusPlaying: "● 再生中",
   statusPaused: "❚❚ 一時停止",
   statusNoSmtc: "SMTC 未検出",

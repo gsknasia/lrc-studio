@@ -9,6 +9,11 @@ export const ZH_HANT: Messages = {
 
   waitingPlayback: "等待播放音樂...",
   openPlayerHint: "請開啟音樂播放器播放歌曲",
+  transportPrevious: "上一首",
+  transportPlay: "播放",
+  transportPause: "暫停",
+  transportNext: "下一首",
+  transportFailed: "目前的播放器無法執行此操作。",
   statusPlaying: "● 播放中",
   statusPaused: "❚❚ 已暫停",
   statusNoSmtc: "未偵測到 SMTC",

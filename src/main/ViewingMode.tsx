@@ -1,5 +1,5 @@
 import { playbackPosition } from "../shared/player";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Music2 } from "lucide-react";
 
 import "./viewing.css";
@@ -26,6 +26,7 @@ import {
   type SweepUnit,
 } from "./viewing/springEngine";
 import { useAmbientBackdrop } from "./viewing/useAmbientBackdrop";
+import { PlaybackControls } from "./viewing/PlaybackControls";
 import { ViewingControls } from "./viewing/ViewingControls";
 
 export type { LiveClockRef };
@@ -41,6 +42,7 @@ interface ViewingModeProps {
   wakeRef?: React.MutableRefObject<(() => void) | null>;
   t: Messages;
   exiting?: boolean;
+  showToast: (message: string) => void;
   onExitViewing: () => void;
   onToggleOverlayVisible: () => void;
 }
@@ -64,6 +66,8 @@ function writeBoolPref(key: string, val: boolean) {
   }
 }
 
+const EMPTY_LINES: LoadedSong["lines"] = [];
+
 export const ViewingMode: React.FC<ViewingModeProps> = ({
   song,
   player,
@@ -75,12 +79,26 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   wakeRef,
   t,
   exiting = false,
+  showToast,
   onExitViewing,
   onToggleOverlayVisible,
 }) => {
   const overlay = settings.overlay;
-  const isNoLyrics = Boolean(song?.meta.no_lyrics);
-  const lines = isNoLyrics ? [] : (song?.lines ?? []);
+  const activeSong = song && !song.meta.no_lyrics && song.lines.length ? song : null;
+  const [outgoing, setOutgoing] = useState(activeSong);
+  // Keep the last positioned rows mounted, frozen, only for the exit transition.
+  useEffect(() => {
+    if (activeSong) {
+      setOutgoing(activeSong);
+      return;
+    }
+    const timer = window.setTimeout(() => setOutgoing(null), 200);
+    return () => window.clearTimeout(timer);
+  }, [activeSong]);
+  const displayed = activeSong ?? outgoing;
+  const lines = displayed?.lines ?? EMPTY_LINES;
+  const isNoLyrics = !activeSong && Boolean(song?.meta.no_lyrics || player?.connected);
+  const fading = !activeSong && !!outgoing;
 
   const shellRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -252,8 +270,10 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     });
   }, [lines, viewingShowRuby]);
 
-  // Reset springs cleanly whenever song or line count changes
-  useEffect(() => {
+  // Suppress the first paint until the active row, positions and sweeps agree.
+  useLayoutEffect(() => {
+    if (viewportRef.current) delete viewportRef.current.dataset.ready;
+    hoveredIdxRef.current = -1;
     const n = renderedLines.length;
     lineRefs.current = lineRefs.current.slice(0, n);
     springsRef.current = renderedLines.map((_, idx) => ({
@@ -275,10 +295,10 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     visibleMaskRef.current = new Uint8Array(n);
     sweepStatusRef.current = new Int8Array(n).fill(-2);
     localWakeRef.current?.();
-  }, [song?.folder_path, renderedLines.length]);
+  }, [displayed?.folder_path, renderedLines.length]);
 
   // Pre-cache sweep child elements ONCE per renderedLines mount
-  useEffect(() => {
+  useLayoutEffect(() => {
     const n = renderedLines.length;
     const all: Array<Array<{ el: HTMLElement; s: number; e: number; v: boolean }>> =
       new Array(n);
@@ -331,7 +351,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   ]);
 
   // Event-driven, FPS-capped spring & karaoke sweep loop (stops rAF completely when paused & settled or hidden!)
-  useEffect(() => {
+  useLayoutEffect(() => {
     let rafId = 0;
     let lastDrawNow = 0;
     let lastTimeTextSec = -1;
@@ -436,7 +456,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
 
       const vp = viewportRef.current;
       const count = lines.length;
-      if (vp && count > 0) {
+      if (vp && count > 0 && !fading) {
         const realActive = findActiveLineIndex(lines, posMs);
         let focusIdx = realActive;
         let hasActivePeek = false;
@@ -588,7 +608,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
 
           const inWindow = i >= visStart && i <= visEnd;
           if (!inWindow) {
-            if (visMask[i] !== 0 || isFirstFrame) {
+            if (visMask[i] !== 0 || isFirstFrame || layoutWasDirty) {
               visMask[i] = 0;
               el.classList.remove("is-visible", "is-active");
               el.style.visibility = "hidden";
@@ -598,7 +618,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
             continue;
           }
 
-          if (visMask[i] !== 1) {
+          if (visMask[i] !== 1 || layoutWasDirty) {
             visMask[i] = 1;
             el.style.visibility = "visible";
             el.classList.add("is-visible");
@@ -614,6 +634,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
           updateSweep(i, isRealActive ? 0 : i < realActive ? 1 : -1, posMs);
         }
 
+        if (isFirstFrame) vp.dataset.ready = "true";
         if (c.isPlaying || hasActivePeek || !idleSettled) {
           rafId = requestAnimationFrame(tick);
         }
@@ -654,7 +675,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       }
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [lines, clockRef, wakeRef]);
+  }, [lines, fading, clockRef, wakeRef]);
 
   const titleText =
     song?.meta.title || (player?.connected && player.title ? player.title : t.waitingPlayback);
@@ -782,14 +803,19 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
                 <span ref={dRemTimeRef}>--:--</span>
               </div>
             </div>
+            <PlaybackControls player={player} t={t} showToast={showToast} />
           </div>
         </div>
 
         {/* Apple Music 120fps Spring-Physics Lyric Stream (hidden when marked as no-lyrics) */}
-        {!isNoLyrics && (
-          <div ref={viewportRef} className="vm-lyric-viewport">
+        <div
+          ref={viewportRef}
+          className="vm-lyric-viewport"
+          aria-hidden={isNoLyrics || fading}
+          data-empty={!lines.length || undefined}
+        >
           {renderedLines.length === 0 ? (
-            <div className="vm-empty">
+            !isNoLyrics && <div className="vm-empty">
               <Music2 size={42} opacity={0.45} />
               <div>{t.emptyLyricsTitle}</div>
             </div>
@@ -896,8 +922,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
               </div>
             ))
           )}
-          </div>
-        )}
+        </div>
       </div>
     </div>
   );

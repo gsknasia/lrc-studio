@@ -180,3 +180,15 @@ pub fn broadcast_song_only(app: &AppHandle, state: &AppState, song: Option<Loade
     *state.current_song.lock().unwrap_or_else(|e| e.into_inner()) = song.clone();
     let _ = app.emit("song-loaded", &song);
 }
+
+#[tauri::command]
+pub async fn control_playback(
+    state: tauri::State<'_, AppState>,
+    app_id: String,
+    action: crate::player::TransportAction,
+) -> Result<bool, String> {
+    let monitor = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || monitor.control(&app_id, action))
+        .await
+        .map_err(|err| err.to_string())
+}

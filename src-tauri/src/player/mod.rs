@@ -1,3 +1,5 @@
+mod transport;
+pub use transport::TransportAction;
 mod cover;
 use cover::{Cover, Refresh};
 use std::sync::{Arc, Mutex};
@@ -9,6 +11,8 @@ use crate::model::PlayerSnapshot;
 /// between coarse Windows SMTC timeline updates.
 #[derive(Debug, Clone)]
 struct ClockAnchor {
+    #[cfg(windows)]
+    session: Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession>,
     connected: bool,
     app_id: String,
     title: String,
@@ -37,6 +41,8 @@ struct ClockAnchor {
 impl Default for ClockAnchor {
     fn default() -> Self {
         Self {
+            #[cfg(windows)]
+            session: None,
             connected: false,
             app_id: String::new(),
             title: String::new(),
@@ -198,6 +204,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
             Ok(m) => m,
             Err(_) => {
                 if let Ok(mut g) = anchor.lock() {
+                    g.session = None;
                     g.connected = false;
                 }
                 std::thread::sleep(Duration::from_millis(1000));
@@ -294,6 +301,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     let smtc_timeline_updated = smtc_pos_ms != g.last_smtc_position_ms
                         || updated_ticks != g.last_smtc_updated_ticks;
 
+                    g.session = Some(session);
                     g.connected = true;
                     g.app_id = app_id;
                     g.title = title;
@@ -406,6 +414,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                 }
             } else if let Ok(mut g) = anchor.lock() {
                 g.update_cover(true, None);
+                g.session = None;
                 g.connected = false;
                 g.is_playing = false;
                 g.awaiting_zero_reset = false;
