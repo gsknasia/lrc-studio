@@ -399,3 +399,41 @@ fn local_index_cannot_override_metadata_or_choose_between_duplicates() {
     assert_eq!(fs::read(root.join(INDEX_FILE)).unwrap(), stale);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn search_replaces_only_selected_nonempty_companions() {
+    let root = fixture("search-options");
+    let folder = create_no_lyrics_song(&root, "Echo", "Alpha", "", 0).unwrap();
+    let mut meta = load_song_from_folder(&folder).unwrap().meta;
+    let mut lines = parse_lrc("[00:01.000]歌").lines;
+    let mode = |trans, roma, ruby| SaveMode::Search {
+        trans, roma, ruby, current: &|| true,
+    };
+    for (value, options) in [
+        ("old", mode(false, false, false)),
+        ("new", mode(true, false, true)),
+    ] {
+        lines[0].translation = Some(value.into());
+        lines[0].romaji = Some(value.into());
+        lines[0].rubies = vec![crate::model::RubySpan {
+            char_start: 0,
+            char_end: 1,
+            base: "歌".into(),
+            reading: value.into(),
+        }];
+        save_bundle(&root, &mut meta, &lines, options).unwrap();
+    }
+    let read = |file: &str| fs::read_to_string(folder.join(file)).unwrap();
+    assert!(read(TRANS_FILE).contains("new"));
+    assert!(read(ROMA_FILE).contains("old"));
+    assert!(read(RUBY_FILE).contains("new"));
+    save_bundle(&root, &mut meta, &lines, mode(false, true, false)).unwrap();
+    let files = [TRANS_FILE, ROMA_FILE, RUBY_FILE];
+    let saved = files.map(read);
+    assert!(saved[1].contains("new"));
+    let empty = parse_lrc("[00:01.000]other").lines;
+    save_bundle(&root, &mut meta, &empty, mode(true, true, true)).unwrap();
+    assert_eq!(files.map(read), saved);
+    assert!(read(LYRIC_FILE).contains("other"));
+    fs::remove_dir_all(root).unwrap();
+}

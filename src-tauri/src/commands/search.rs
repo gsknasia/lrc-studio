@@ -22,7 +22,7 @@ use crate::sources::qqmusic::{
 use crate::sources::qrc_decrypt::{decrypt_qrc_bytes, decrypt_qrc_hex};
 use crate::storage::{
     append_search_log, load_local_recording, load_custom_readings, load_song_from_folder,
-    sanitize_folder_name, save_bundle, save_song_bundle, SaveMode,
+    sanitize_folder_name, save_bundle, SaveMode,
 };
 
 #[tauri::command]
@@ -110,7 +110,13 @@ pub async fn apply_search_candidate(
     state: State<'_, AppState>,
     candidate: SearchCandidate,
     bind_to_current_track: bool,
+    replace_trans: Option<bool>,
+    replace_roma: Option<bool>,
+    replace_ruby: Option<bool>,
 ) -> Result<LoadedSong, String> {
+    let generation = state.track_generation.load(Ordering::SeqCst);
+    let current = || state.track_generation.load(Ordering::SeqCst) == generation;
+    let snap = state.player.snapshot_light();
     let mut fetched = sources::fetch_candidate(&state.http, &candidate).await?;
     if classify_lyric_quality(&fetched.lines, fetched.lyric_type.clone())
         == LyricQualityIssue::Empty
@@ -123,7 +129,9 @@ pub async fn apply_search_candidate(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
-    let snap = state.player.snapshot_light();
+    if !current() {
+        return Err("Track changed".into());
+    }
 
     let (target_title, target_artist, target_album, target_dur) =
         if bind_to_current_track && !snap.title.is_empty() {
@@ -184,11 +192,26 @@ pub async fn apply_search_candidate(
         no_lyrics: false,
     };
 
-    // Preserve locally edited companions on source changes.
+    if !current() {
+        return Err("Track changed".into());
+    }
     mark_internal_write(&state);
-    let folder = save_song_bundle(&lyrics_dir, &mut meta, &fetched.lines)?;
+    let folder = save_bundle(
+        &lyrics_dir,
+        &mut meta,
+        &fetched.lines,
+        SaveMode::Search {
+            trans: replace_trans.unwrap_or_default(),
+            roma: replace_roma.unwrap_or_default(),
+            ruby: replace_ruby.unwrap_or_default(),
+            current: &current,
+        },
+    )?;
     mark_internal_write(&state);
     let loaded = load_song_from_folder(&folder)?;
+    if !current() {
+        return Err("Track changed".into());
+    }
     broadcast_library_and_song(&app, &state, Some(loaded.clone()));
     Ok(loaded)
 }

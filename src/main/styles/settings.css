@@ -47,6 +47,24 @@
   margin-bottom: 14px;
 }
 
+.search-overrides,
+.search-overrides label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.search-overrides {
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 10px 0;
+  font-size: 13px;
+}
+
+.search-overrides span {
+  color: var(--muted);
+}
+
 .candidate-list {
   display: flex;
   flex-direction: column;

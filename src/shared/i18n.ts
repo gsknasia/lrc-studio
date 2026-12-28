@@ -106,6 +106,10 @@ export interface Messages {
 
   // Tab 2: Multi-source Search
   searchCardTitle: string;
+  searchOverwrite: string;
+  replaceTrans: string;
+  replaceRoma: string;
+  replaceRuby: string;
   searchPlaceholder: string;
   sourceQQ: string;
   sourceNetEase: string;

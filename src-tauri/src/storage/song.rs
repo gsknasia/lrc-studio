@@ -191,6 +191,7 @@ pub fn save_song_bundle(
 
 pub enum SaveMode<'a> {
     Manual,
+    Search { trans: bool, roma: bool, ruby: bool, current: &'a dyn Fn() -> bool },
     Import { trans: bool, roma: bool },
     Auto(&'a dyn Fn() -> bool),
 }
@@ -201,9 +202,10 @@ pub fn save_bundle(
     lines: &[LyricLine],
     mode: SaveMode<'_>,
 ) -> Result<PathBuf, String> {
-    let (replace_trans, replace_roma) = match &mode {
-        SaveMode::Import { trans, roma } => (*trans, *roma),
-        _ => (false, false),
+    let (replace_trans, replace_roma, replace_ruby) = match &mode {
+        SaveMode::Search { trans, roma, ruby, .. } => (*trans, *roma, *ruby),
+        SaveMode::Import { trans, roma } => (*trans, *roma, false),
+        _ => (false, false, false),
     };
     fs::create_dir_all(lyrics_dir).map_err(|e| e.to_string())?;
     ensure_numbered_folders_once(lyrics_dir);
@@ -213,7 +215,7 @@ pub fn save_bundle(
     let guard = transaction::WRITER
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let SaveMode::Auto(current) = mode {
+    if let SaveMode::Auto(current) | SaveMode::Search { current, .. } = mode {
         if !current() {
             return Err("Track changed".into());
         }
@@ -277,7 +279,7 @@ pub fn save_bundle(
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
     });
-    if replace_trans && !has_any_trans {
+    if matches!(mode, SaveMode::Import { .. }) && replace_trans && !has_any_trans {
         return Err("No matching translations".into());
     }
     if has_any_trans && (replace_trans || !trans_path.try_exists().map_err(|e| e.to_string())?) {
@@ -292,7 +294,7 @@ pub fn save_bundle(
     // 4. Write ruby.lrc (inline `{漢字|かんじ}` format)
     let ruby_path = folder.join(RUBY_FILE);
     let has_any_ruby = lines.iter().any(|l| !l.rubies.is_empty());
-    if has_any_ruby && !ruby_path.try_exists().map_err(|e| e.to_string())? {
+    if has_any_ruby && (replace_ruby || !ruby_path.try_exists().map_err(|e| e.to_string())?) {
         let ruby_content = serialize_ruby_lrc(lines);
         writes.push((ruby_path, ruby_content));
     }
@@ -305,7 +307,7 @@ pub fn save_bundle(
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
     });
-    if replace_roma && !has_any_roma {
+    if matches!(mode, SaveMode::Import { .. }) && replace_roma && !has_any_roma {
         return Err("No matching romaji".into());
     }
     if has_any_roma && (replace_roma || !roma_path.try_exists().map_err(|e| e.to_string())?) {
@@ -321,7 +323,7 @@ pub fn save_bundle(
         .iter()
         .map(|(path, text)| (path.clone(), text.as_bytes()))
         .collect();
-    if let SaveMode::Auto(current) = mode {
+    if let SaveMode::Auto(current) | SaveMode::Search { current, .. } = mode {
         if !current() {
             return Err("Track changed".into());
         }

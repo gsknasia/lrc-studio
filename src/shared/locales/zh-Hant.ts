@@ -70,6 +70,10 @@ export const ZH_HANT: Messages = {
   fixLineRubyBtn: "重新產生此行注音",
 
   searchCardTitle: "多源線上歌詞搜尋（網易雲 YRC / QQ 音樂 QRC / LRCLIB）",
+  searchOverwrite: "有新內容時覆寫本機檔案",
+  replaceTrans: "翻譯",
+  replaceRoma: "羅馬字",
+  replaceRuby: "注音",
   searchPlaceholder: "輸入歌名 + 歌手，例如：夜に駆ける YOASOBI",
   sourceQQ: "QQ 音樂",
   sourceNetEase: "網易雲",

@@ -70,6 +70,10 @@ export const EN: Messages = {
   fixLineRubyBtn: "Fix This Line",
 
   searchCardTitle: "Multi-Source Lyric Search (NetEase YRC / QQ Music QRC / LRCLIB)",
+  searchOverwrite: "Overwrite existing files when new content is available",
+  replaceTrans: "Translation",
+  replaceRoma: "Romaji",
+  replaceRuby: "Furigana",
   searchPlaceholder: "Enter title + artist, e.g. 夜に駆ける YOASOBI",
   sourceQQ: "QQ Music",
   sourceNetEase: "NetEase",

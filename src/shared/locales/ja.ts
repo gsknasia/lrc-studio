@@ -70,6 +70,10 @@ export const JA: Messages = {
   fixLineRubyBtn: "この行のルビを再生成",
 
   searchCardTitle: "オンライン歌詞検索（NetEase YRC / QQ Music QRC / LRCLIB）",
+  searchOverwrite: "新しい内容がある場合に上書き",
+  replaceTrans: "翻訳",
+  replaceRoma: "ローマ字",
+  replaceRuby: "ふりがな",
   searchPlaceholder: "曲名 + アーティスト名を入力（例：夜に駆ける YOASOBI）",
   sourceQQ: "QQ Music",
   sourceNetEase: "NetEase",

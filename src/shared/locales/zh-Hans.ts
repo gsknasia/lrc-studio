@@ -70,6 +70,10 @@ export const ZH_HANS: Messages = {
   fixLineRubyBtn: "重新生成此行注音",
 
   searchCardTitle: "多源在线歌词搜索（网易云 YRC / QQ 音乐 QRC / LRCLIB）",
+  searchOverwrite: "有新内容时覆盖本地文件",
+  replaceTrans: "翻译",
+  replaceRoma: "罗马音",
+  replaceRuby: "注音",
   searchPlaceholder: "输入歌名 + 歌手，如：夜に駆ける YOASOBI",
   sourceQQ: "QQ 音乐",
   sourceNetEase: "网易云",

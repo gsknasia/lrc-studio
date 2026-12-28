@@ -1,3 +1,4 @@
+import type { SearchOverrides } from "../components/SearchTab";
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -102,12 +103,13 @@ export function useLyricsSearch({
     }
   };
 
-  const handleApplyCandidate = async (cand: SearchCandidate) => {
+  const handleApplyCandidate = async (cand: SearchCandidate, overrides: SearchOverrides) => {
     const request = ++selectionId.current;
     setApplyingId(`${cand.source}:${cand.source_id}`);
     try {
       await invoke("apply_search_candidate", {
         candidate: cand,
+        ...overrides,
         bindToCurrentTrack: Boolean(player?.connected && player?.title),
       });
       if (request !== selectionId.current) return;

@@ -5,6 +5,9 @@ import { fmt, type Messages } from "../../shared/i18n";
 import { formatTimeClock } from "../../shared/lyricRender";
 import type { LyricPreviewPayload, SearchCandidate } from "../../shared/types";
 
+const defaults = { replaceTrans: false, replaceRoma: false, replaceRuby: false };
+export type SearchOverrides = typeof defaults;
+
 interface SearchTabProps {
   searchQuery: string;
   onSearchQueryChange: (q: string) => void;
@@ -16,7 +19,7 @@ interface SearchTabProps {
   previewLoadingKey: string | null;
   previewCache: Record<string, LyricPreviewPayload>;
   onTogglePreview: (c: SearchCandidate) => void;
-  onApplyCandidate: (c: SearchCandidate) => void;
+  onApplyCandidate: (c: SearchCandidate, overrides: SearchOverrides) => void;
   t: Messages;
 }
 
@@ -34,6 +37,9 @@ export const SearchTab: React.FC<SearchTabProps> = ({
   onApplyCandidate,
   t,
 }) => {
+  const [overrides, setOverrides] = React.useState(defaults);
+  React.useEffect(() => setOverrides(defaults), [candidates]);
+
   return (
     <div className="card tab-panel-anim">
       <div className="card-title">
@@ -52,6 +58,22 @@ export const SearchTab: React.FC<SearchTabProps> = ({
         </button>
       </div>
 
+      {candidates.length > 0 && (
+        <div className="search-overrides" role="group" aria-label={t.searchOverwrite}>
+          <span>{t.searchOverwrite}</span>
+          {(["replaceTrans", "replaceRoma", "replaceRuby"] as const).map((key) => (
+            <label key={key}>
+              <input
+                type="checkbox"
+                disabled={applyingId !== null || searching}
+                checked={overrides[key]}
+                onChange={(e) => setOverrides({ ...overrides, [key]: e.target.checked })}
+              />
+              {t[key]}
+            </label>
+          ))}
+        </div>
+      )}
       <div className="candidate-list">
         {candidates.map((c) => {
           const key = `${c.source}:${c.source_id}`;
@@ -136,8 +158,8 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                   <button
                     type="button"
                     className="btn primary"
-                    disabled={applyingId === key}
-                    onClick={() => onApplyCandidate(c)}
+                    disabled={applyingId !== null || searching}
+                    onClick={() => onApplyCandidate(c, overrides)}
                   >
                     {applyingId === key ? t.fetchingBtn : t.applyAndSaveBtn}
                   </button>
