@@ -452,18 +452,19 @@ mod tests {
             return;
         };
         let bytes = std::fs::read(&path).expect("failed to read sample qrc");
-        let xml = decrypt_qrc_bytes(&bytes).expect("failed to decrypt real local qrc");
-        let content = crate::sources::qqmusic::extract_qrc_lyric_content(&xml);
+        let sample = crate::commands::decrypt_local_qrc(bytes).expect("failed to import QRC");
+        let content = sample.content;
+        if !crate::sources::qqmusic::looks_like_qrc(&content) {
+            let rows = crate::model::lrc::parse_companion_lrc(&content);
+            assert!(!rows.is_empty());
+            println!("companion lines={} last_ms={}", rows.len(), rows.last().unwrap().0);
+            return;
+        }
         let lines = crate::sources::qqmusic::parse_qrc_content(&content);
         assert!(!lines.is_empty(), "decrypted qrc yielded 0 lines");
-        println!(
-            "DECRYPTED_OK lines={} verbatim={} first_line={:?}",
-            lines.len(),
-            lines.iter().any(|l| !l.words.is_empty()),
-            lines.first().map(|l| &l.text)
-        );
-        for l in lines.iter().take(5) {
-            println!("  [{}ms] {} (words={})", l.start_ms, l.text, l.words.len());
-        }
+        println!("lines={} first_ms={} last_ms={} quoted_lines={:?}",
+            lines.len(), lines[0].start_ms,
+            lines.last().unwrap().start_ms,
+            lines.iter().filter(|l| l.text.contains('"')).map(|l| l.start_ms).collect::<Vec<_>>());
     }
 }
