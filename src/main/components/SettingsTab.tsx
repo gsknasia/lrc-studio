@@ -1,17 +1,19 @@
 import React, { useEffect, useState } from "react";
-import { Monitor, Moon, Sun } from "lucide-react";
+import { Monitor, Moon, RotateCw, Sun } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 
 import { fmt, type Messages } from "../../shared/i18n";
-import type { AppSettings, PlayerSnapshot } from "../../shared/types";
+import type { AppSettings, GpuAdapterInfo, PlayerSnapshot } from "../../shared/types";
 import {
   FontPicker,
   FontSizeControl,
   ToggleSwitch,
 } from "./controls/SettingControls";
 import { OverlayAppearanceSections } from "./settings/OverlayAppearanceSections";
+
+let startupGpuPreference: string | null = null;
 
 interface SettingsTabProps {
   settings: AppSettings;
@@ -52,10 +54,28 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     }
   };
   const [appVersion, setAppVersion] = useState<string>("");
+  const [gpuAdapters, setGpuAdapters] = useState<GpuAdapterInfo[]>([]);
+  if (startupGpuPreference === null) {
+    startupGpuPreference = settings.gpu_preference || "primary";
+  }
+  const preference = settings.gpu_preference || "primary";
+  // Older versions could save the ordinal of an extra DXGI entry.
+  const model = preference.replace(/:\d+$/, ":0");
+  const selectedGpu = gpuAdapters.some((gpu) => gpu.id === preference)
+    ? preference
+    : gpuAdapters.find((gpu) => gpu.id === model)?.id
+      ?? (preference === "system" ? "system" : "primary");
+  const gpuNeedsRestart =
+    (settings.gpu_preference || "primary") !== startupGpuPreference;
   useEffect(() => {
+    let active = true;
     getVersion()
-      .then((v) => setAppVersion(v))
+      .then((v) => { if (active) setAppVersion(v); })
       .catch(() => {});
+    invoke<GpuAdapterInfo[]>("list_gpu_adapters")
+      .then((list) => { if (active) setGpuAdapters(list); })
+      .catch(() => {});
+    return () => { active = false; };
   }, []);
 
   return (
@@ -266,6 +286,59 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   {opt.label}
                 </button>
               ))}
+            </div>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-info">
+              <span className="setting-row-title">{t.gpuTitle}</span>
+              <span className="setting-row-desc">{t.gpuDesc}</span>
+              {gpuNeedsRestart && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    marginTop: 6,
+                    fontSize: 12,
+                    color: "var(--accent)",
+                  }}
+                >
+                  <span>{t.gpuRestartHint}</span>
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    onClick={() => invoke("restart_app", { gpuPreference: settings.gpu_preference })
+                      .catch((err) => onShowToast(fmt(t.toastSaveSettingsFailed, { err: String(err) })))}
+                  >
+                    <RotateCw size={12} /> {t.gpuRestartNowBtn}
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="setting-row-ctrl">
+              <select
+                className="input"
+                aria-label={t.gpuTitle}
+                value={selectedGpu}
+                onChange={(e) =>
+                  onSaveSettings({ ...settings, gpu_preference: e.target.value })
+                }
+                style={{ maxWidth: "min(100%, 320px)", textOverflow: "ellipsis" }}
+              >
+                <option value="primary">{t.gpuPrimary}</option>
+                {gpuAdapters.map((gpu, index) => {
+                  const sameName = gpuAdapters.filter((item) => item.name === gpu.name);
+                  const suffix = sameName.length > 1 ? ` · GPU ${index + 1}` : "";
+                  const memory = gpu.vram_mb > 0 ? ` (${gpu.vram_mb} MB)` : "";
+                  return (
+                    <option key={gpu.id} value={gpu.id}>
+                      {gpu.name}{suffix}{memory}
+                    </option>
+                  );
+                })}
+                <option value="system">{t.gpuSystem}</option>
+              </select>
             </div>
           </div>
 

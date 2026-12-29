@@ -144,6 +144,13 @@ export interface PlayerGlobalOffsets {
   other: number;
 }
 
+export interface GpuAdapterInfo {
+  id: string;
+  name: string;
+  vram_mb: number;
+  is_primary: boolean;
+}
+
 export interface AppSettings {
   ui_theme: "dark" | "light" | "system";
   force_smtc_seek: boolean;
@@ -163,6 +170,7 @@ export interface AppSettings {
   start_minimized_to_tray?: boolean;
   close_action: "tray" | "exit" | string;
   animation_fps_limit?: number;
+  gpu_preference?: string;
   overlay: OverlaySettings;
 }
 

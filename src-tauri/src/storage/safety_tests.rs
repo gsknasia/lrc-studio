@@ -207,13 +207,32 @@ fn interrupted_bundle_recovers_before_read_and_preserves_external_changes() {
     fs::write(dir.join("lyric.lrc.bak"), "[00:01.000]old").unwrap();
     fs::write(&main, "[00:01.000]external").unwrap();
     fs::write(&marker,r#"[{"name":"lyric.lrc","existed":true,"replacement":"[00:01.000]new"},{"name":"trans.lrc","existed":false,"replacement":"new"}]"#).unwrap();
+    fs::write(dir.join(TRANS_FILE), "new").unwrap();
     assert!(load_song_from_folder(&dir).is_err());
+    assert!(marker.exists());
+    assert_eq!(fs::read_to_string(dir.join(TRANS_FILE)).unwrap(), "new");
     assert_eq!(fs::read_to_string(&main).unwrap(), "[00:01.000]external");
     fs::write(&main, "[00:01.000]new").unwrap();
-    fs::write(dir.join(TRANS_FILE), "new").unwrap();
     let song = load_song_from_folder(&dir).unwrap();
     assert_eq!(song.lines[0].text, "old");
     assert!(!marker.exists() && !dir.join(TRANS_FILE).exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn duplicate_bundle_paths_are_rejected_before_backup_or_recovery() {
+    let dir = fixture("duplicates");
+    let path = dir.join(LYRIC_FILE);
+    fs::write(&path, "original").unwrap();
+    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(transaction::commit(&[(path.clone(), b"a"), (path.clone(), b"b")]).is_err());
+    assert!(!dir.join("lyric.lrc.bak").exists());
+    let entry = r#"{"name":"lyric.lrc","existed":false,"replacement":"original"}"#;
+    let marker = dir.join(".lrcstudio-pending.json");
+    fs::write(&marker, format!("[{entry},{entry}]")).unwrap();
+    assert!(transaction::recover(&dir).is_err());
+    assert!(marker.exists());
+    assert_eq!(fs::read_to_string(path).unwrap(), "original");
     fs::remove_dir_all(dir).unwrap();
 }
 

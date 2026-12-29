@@ -11,6 +11,25 @@ use super::{score_candidate_with_aliases, FetchedLyrics};
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
+fn thumbnail_url(raw: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") { return None; }
+    url.set_scheme("https").ok()?;
+    let keep: Vec<_> = url.query_pairs().filter(|(key, _)| key != "param")
+        .map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    url.query_pairs_mut().clear().extend_pairs(keep).append_pair("param", "300y300");
+    Some(url.into())
+}
+
+#[test]
+fn thumbnail_url_preserves_release_parameters() {
+    assert_eq!(
+        thumbnail_url("http://p2.music.126.net/song.jpg?key=a&param=162y162").as_deref(),
+        Some("https://p2.music.126.net/song.jpg?key=a&param=300y300")
+    );
+    assert!(thumbnail_url("").is_none());
+}
+
 pub async fn search(
     client: &Client,
     query: &str,
@@ -113,8 +132,7 @@ pub async fn search(
         let cover_url = s
             .pointer("/al/picUrl")
             .and_then(|v| v.as_str())
-            .filter(|u| !u.is_empty())
-            .map(|u| format!("{}?param=300y300", u.replace("http://", "https://")));
+            .and_then(thumbnail_url);
 
         out.push(SearchCandidate {
             source: "netease".to_string(),

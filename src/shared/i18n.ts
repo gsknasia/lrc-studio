@@ -67,6 +67,11 @@ export interface Messages {
   viewingMainSizeTitle: string;
   viewingTransSizeTitle: string;
   viewingBlurBtn: string;
+  viewingMotionTitle: string;
+  viewingMotionCalm: string;
+  viewingMotionLively: string;
+  viewingMotionReactive: string;
+  viewingToggleLyricsTitle: string;
   smtcHintPrefix: string;
   smtcHintBold: string;
   smtcHintSuffix: string;
@@ -116,6 +121,11 @@ export interface Messages {
   replaceTrans: string;
   replaceRoma: string;
   replaceRuby: string;
+  coverSearching: string;
+  coverNotFound: string;
+  coverMismatch: string;
+  coverUnreadable: string;
+  coverNotLarger: string;
   albumCover: string;
   searchPlaceholder: string;
   sourceQQ: string;
@@ -260,6 +270,12 @@ export interface Messages {
   fpsLimitTitle: string;
   fpsLimitDesc: string;
   fpsLimitNative: string;
+  gpuTitle: string;
+  gpuDesc: string;
+  gpuPrimary: string;
+  gpuSystem: string;
+  gpuRestartHint: string;
+  gpuRestartNowBtn: string;
   smtcTargetTitle: string;
   smtcTargetDesc: string;
   smtcAuto: string;

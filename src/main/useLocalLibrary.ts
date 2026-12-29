@@ -37,5 +37,5 @@ export function useLocalLibrary() {
     };
   }, [update]);
 
-  return [songs, update] as const;
+  return [songs, update, revision] as const;
 }

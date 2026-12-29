@@ -29,13 +29,14 @@
   container-type: size;
   container-name: vmstage;
   position: relative;
-  width: 100vw;
-  height: 100vh;
+  width: 100%;
+  height: 100%;
+  isolation: isolate;
   overflow: hidden;
   background: #0b101d;
   color: #ffffff;
   user-select: none;
-  animation: vmEnter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: vmEnter 260ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .vm-shell.vm-exiting {
@@ -53,19 +54,19 @@
 
 .vm-bg-canvas {
   position: absolute;
-  inset: -12%;
-  width: 124%;
-  height: 124%;
+  inset: -8%;
+  width: 116%;
+  height: 116%;
   object-fit: cover;
-  /* Pre-blurred on a tiny 128x128 offscreen canvas — ZERO per-frame GPU blur,
-     and slow drift is driven by the FPS-capped rAF loop (pauses at 0fps when paused)! */
-  transform: translate3d(0, 0, 0) scale(1.22);
-  will-change: transform;
+  /* Pre-blurred on a lightweight offscreen canvas — ZERO per-frame GPU blur,
+     and fluid motion is driven by the FPS-capped rAF loop (pauses at 0fps when paused)! */
+  transform: translate3d(0, 0, 0) scale(1.08);
+  transition: opacity 720ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .vm-bg-fallback {
   position: absolute;
-  inset: -12%;
+  inset: -8%;
   background:
     radial-gradient(circle at 22% 30%, rgba(56, 249, 215, 0.26), transparent 48%),
     radial-gradient(circle at 78% 72%, rgba(96, 165, 250, 0.32), transparent 52%),
@@ -75,7 +76,7 @@
 .vm-bg-scrim {
   position: absolute;
   inset: 0;
-  background: radial-gradient(circle at 24% 48%, rgba(6, 10, 18, 0.16), rgba(6, 10, 18, 0.62) 86%);
+  background: radial-gradient(circle at 30% 48%, rgba(10, 14, 24, 0.04), rgba(6, 10, 18, 0.32) 88%);
 }
 
 .vm-drag-strip {
@@ -87,35 +88,37 @@
   z-index: 10;
 }
 
-.vm-corner-bar {
+.vm-corner-zone {
   position: absolute;
-  top: 12px;
-  right: 16px;
+  top: 0;
+  right: 0;
   z-index: 12;
+  padding: 12px 16px 32px 56px;
+}
+
+.vm-corner-bar {
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 4px 6px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.36);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(16px);
-  opacity: 0.56;
-  transition: opacity 180ms ease, background-color 180ms ease, border-color 180ms ease;
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  text-shadow: 0 1px 4px rgb(0 0 0 / 40%);
 }
 
 .vm-bar-sep {
   width: 1px;
   height: 16px;
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.14);
   margin: 0 2px;
 }
 
-.vm-corner-bar:hover,
-.vm-corner-bar.open {
+.vm-corner-zone:hover .vm-corner-bar,
+.vm-corner-bar.open,
+.vm-corner-bar:focus-within {
   opacity: 1;
-  background: rgba(15, 23, 42, 0.52);
-  border-color: rgba(255, 255, 255, 0.18);
+  transform: translateY(0);
 }
 
 .vm-corner-drawer {
@@ -141,40 +144,44 @@
   transform: translateX(0);
 }
 
+.vm-corner-bar button {
+  border: none;
+  background: transparent;
+  color: rgb(255 255 255 / 64%);
+  text-shadow: inherit;
+  transition: color 150ms ease, transform 120ms ease;
+}
+
 .vm-icon-btn {
   width: 30px;
   height: 30px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(255, 255, 255, 0.88);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 120ms ease;
 }
 
-.vm-icon-btn:hover {
-  background: rgba(255, 255, 255, 0.2);
-  color: #ffffff;
+.vm-corner-bar button.active {
+  color: rgb(167 243 208 / 88%);
+}
+
+.vm-corner-bar button:is(:hover, :focus-visible) {
+  color: white;
+}
+
+.vm-corner-bar button:focus-visible {
+  outline: 1px solid currentColor;
+  outline-offset: -2px;
 }
 
 .vm-icon-btn:active {
   transform: scale(0.93);
 }
 
-.vm-icon-btn.active {
-  background: rgba(56, 249, 215, 0.22);
-  border-color: rgba(56, 249, 215, 0.55);
-  color: #a7f3d0;
-}
-
-.vm-icon-btn.close:hover {
-  background: rgba(248, 113, 113, 0.28);
-  border-color: rgba(248, 113, 113, 0.5);
-  color: #fecaca;
+.vm-corner-bar .close:is(:hover, :focus-visible) {
+  color: #ff9292;
 }
 
 .vm-icon-btn.sm {
@@ -188,30 +195,9 @@
   gap: 5px;
   padding: 5px 11px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(255, 255, 255, 0.88);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
-}
-
-.vm-glass-btn:hover {
-  background: rgba(255, 255, 255, 0.18);
-  color: #ffffff;
-}
-
-.vm-glass-btn.active {
-  background: rgba(56, 249, 215, 0.22);
-  border-color: rgba(56, 249, 215, 0.55);
-  color: #a7f3d0;
-}
-
-.vm-glass-btn.primary {
-  background: rgba(255, 255, 255, 0.18);
-  border-color: rgba(255, 255, 255, 0.3);
-  color: #ffffff;
 }
 
 .vm-glass-btn.sm {
@@ -223,23 +209,14 @@
   display: inline-flex;
   align-items: center;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
   overflow: hidden;
 }
 
 .vm-size-btn {
-  border: none;
-  background: transparent;
-  color: rgba(255, 255, 255, 0.88);
   font-size: 11px;
   font-weight: 600;
   padding: 5px 8px;
   cursor: pointer;
-}
-
-.vm-size-btn:hover {
-  background: rgba(255, 255, 255, 0.16);
 }
 
 .vm-size-val {
@@ -271,17 +248,24 @@
   padding: clamp(24px, 3cqi, 52px) clamp(28px, 4cqi, 64px);
 }
 
-/* Keep both tracks fixed so the lyric measurements stay valid during travel. */
+/* Animate mode changes only. Resizing must update the column and cover together. */
+@property --vm-side {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
 .vm-left-col {
   grid-area: 1 / 1 / 2 / -1;
-  transform: translateX(calc(max(140px, 21%) - 50%));
-  transition: transform 480ms cubic-bezier(0.22, 1, 0.36, 1);
+  --vm-side: 1;
+  --vm-side-space: min(58%, calc(100% - 280px));
+  margin-right: calc(var(--vm-side) * var(--vm-side-space));
+  transition: --vm-side 480ms cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
   display: flex;
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  gap: clamp(16px, 2cqh, 28px);
+  gap: clamp(14px, 2cqh, 24px);
   min-width: 0;
 }
 
@@ -290,10 +274,14 @@
 }
 
 .vm-no-lyrics .vm-left-col {
-  transform: translateX(0);
+  --vm-side: 0;
 }
 
-.vm-no-lyrics .vm-desktop-meta {
+.vm-desktop-meta {
+  width: clamp(250px, min(33cqi, 48cqh), 480px);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
   text-align: center;
 }
 
@@ -301,7 +289,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: clamp(16px, 2.4cqi, 40px);
+  gap: clamp(18px, 2.2cqi, 36px);
+  margin-top: 2px;
 }
 
 .vm-transport button {
@@ -330,14 +319,59 @@
   cursor: default;
 }
 
+@keyframes vmCoverFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .vm-cover-lg {
+  position: relative;
+  contain: paint;
+  isolation: isolate;
+  flex: none;
   width: clamp(250px, min(33cqi, 48cqh), 480px);
   aspect-ratio: 1 / 1;
-  border-radius: 16px;
+  border-radius: 12px;
   overflow: hidden;
-  background: rgba(15, 23, 42, 0.65);
-  box-shadow: 0 26px 64px rgba(0, 0, 0, 0.55);
+  background: rgba(15, 23, 42, 0.55);
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.45), 0 4px 16px rgba(0, 0, 0, 0.22);
   transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 420ms ease;
+}
+
+/* Large / fullscreen / 2K & 4K displays: scale up to Apple Music fullscreen proportions
+   while leaving compact window layouts untouched. */
+@container vmstage (min-width: 1500px) and (min-height: 860px) {
+  .vm-grid {
+    grid-template-columns: minmax(420px, 46%) 1fr;
+    gap: clamp(44px, 5cqi, 108px);
+    padding: clamp(32px, 3.6cqi, 72px) clamp(48px, 6cqi, 128px);
+  }
+
+  .vm-left-col {
+    --vm-side-space: min(54%, calc(100% - 420px));
+    gap: clamp(18px, 2.2cqh, 30px);
+  }
+
+  .vm-cover-lg,
+  .vm-desktop-meta {
+    width: clamp(440px, min(35cqi, 55cqh), 820px);
+  }
+
+  .vm-title-lg {
+    font-size: clamp(18px, min(1.25cqi, 2.1cqh), 26px);
+  }
+
+  .vm-artist-lg {
+    font-size: clamp(15px, min(1.0cqi, 1.7cqh), 20px);
+  }
+
+  .vm-transport {
+    gap: clamp(24px, 2.4cqi, 46px);
+  }
 }
 
 .vm-cover-lg.paused {
@@ -352,6 +386,20 @@
   display: block;
 }
 
+.vm-cover-img {
+  position: absolute;
+  inset: 0;
+}
+
+.vm-cover-prev {
+  z-index: 1;
+}
+
+.vm-cover-enter {
+  z-index: 2;
+  animation: vmCoverFadeIn 360ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
 .vm-cover-placeholder {
   width: 100%;
   height: 100%;
@@ -361,16 +409,10 @@
   background: linear-gradient(135deg, rgba(56, 249, 215, 0.14), rgba(96, 165, 250, 0.18));
 }
 
-.vm-desktop-meta {
-  width: clamp(250px, min(33cqi, 48cqh), 480px);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
 .vm-title-lg {
-  font-size: clamp(17px, min(1.65cqi, 2.5cqh), 26px);
-  font-weight: 700;
+  font-size: clamp(15px, min(1.3cqi, 2.0cqh), 21px);
+  font-weight: 650;
+  letter-spacing: -0.01em;
   color: rgba(255, 255, 255, 0.96);
   white-space: nowrap;
   overflow: hidden;
@@ -378,7 +420,7 @@
 }
 
 .vm-artist-lg {
-  font-size: clamp(13px, min(1.15cqi, 1.8cqh), 18px);
+  font-size: clamp(13px, min(1.05cqi, 1.65cqh), 16px);
   color: rgba(255, 255, 255, 0.68);
   white-space: nowrap;
   overflow: hidden;
@@ -388,8 +430,8 @@
 .vm-progress-wrap {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin-top: 6px;
+  gap: 5px;
+  margin-top: 8px;
 }
 
 .vm-seek {
@@ -426,10 +468,15 @@
 
 .vm-prog-track {
   width: 100%;
-  height: 5px;
+  height: 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.22);
   overflow: hidden;
+  transition: height 160ms ease;
+}
+
+.vm-seek[role="slider"]:is(:hover, :active, :focus-visible) .vm-prog-track {
+  height: 6px;
 }
 
 .vm-prog-fill {
@@ -493,6 +540,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .vm-grid .vm-cover-lg,
   .vm-grid .vm-left-col,
   .vm-grid .vm-lyric-viewport[aria-hidden] {
     transition: none;

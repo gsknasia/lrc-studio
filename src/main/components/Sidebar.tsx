@@ -1,3 +1,4 @@
+import { showCoverInfo } from "../hooks/coverSelection";
 import React, { useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -34,6 +35,7 @@ interface SidebarProps {
   displayPosMs: number;
   progressPct: number;
   coverSrc: string;
+  coverNote?: string;
   coverFailed: boolean;
   onCoverError: () => void;
   displayedSongOffset: number;
@@ -168,6 +170,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   displayPosMs,
   progressPct,
   coverSrc,
+  coverNote,
   coverFailed,
   onCoverError,
   displayedSongOffset,
@@ -219,6 +222,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 src={coverSrc}
                 alt={t.albumCover}
                 referrerPolicy="no-referrer"
+                onLoad={event => showCoverInfo(event, coverNote)}
+                onMouseEnter={event => showCoverInfo(event, coverNote)}
                 onError={onCoverError}
               />
             ) : (

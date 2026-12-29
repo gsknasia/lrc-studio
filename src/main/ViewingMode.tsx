@@ -1,3 +1,4 @@
+import { showCoverInfo } from "./hooks/coverSelection";
 import { playbackPosition } from "../shared/player";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Music2 } from "lucide-react";
@@ -25,7 +26,10 @@ import {
   type LiveClockRef,
   type SweepUnit,
 } from "./viewing/springEngine";
-import { useAmbientBackdrop } from "./viewing/useAmbientBackdrop";
+import {
+  useAmbientBackdrop,
+  type BackdropMotion,
+} from "./viewing/useAmbientBackdrop";
 import { matchesPlayingTrack } from "./utils/playerHelpers";
 import { useSeek } from "./viewing/useSeek";
 import { lyricPosition } from "./viewing/seek";
@@ -39,6 +43,7 @@ interface ViewingModeProps {
   player: PlayerSnapshot | null;
   settings: AppSettings;
   coverSrc: string;
+  coverNote?: string;
   coverFailed: boolean;
   onCoverError: () => void;
   clockRef: React.MutableRefObject<LiveClockRef>;
@@ -76,6 +81,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   player,
   settings,
   coverSrc,
+  coverNote,
   coverFailed,
   onCoverError,
   clockRef,
@@ -87,7 +93,13 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   onToggleOverlayVisible,
 }) => {
   const overlay = settings.overlay;
-  const activeSong = song && !song.meta.no_lyrics && song.lines.length ? song : null;
+  const [viewingShowLyrics, setViewingShowLyrics] = useState<boolean>(() =>
+    readBoolPref("lrcstudio_vm_show_lyrics", true),
+  );
+  const activeSong =
+    viewingShowLyrics && song && !song.meta.no_lyrics && song.lines.length
+      ? song
+      : null;
   const [outgoing, setOutgoing] = useState(activeSong);
   // Keep the last positioned rows mounted, frozen, only for the exit transition.
   useEffect(() => {
@@ -100,7 +112,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   }, [activeSong]);
   const displayed = activeSong ?? outgoing;
   const lines = displayed?.lines ?? EMPTY_LINES;
-  const isNoLyrics = !activeSong && Boolean(song?.meta.no_lyrics || player?.connected);
+  const isNoLyrics =
+    !activeSong && Boolean(!viewingShowLyrics || song?.meta.no_lyrics || player?.connected);
   const fading = !activeSong && !!outgoing;
 
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -146,7 +159,63 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     fpsLimitRef.current = settings.animation_fps_limit ?? 120;
   }, [settings.animation_fps_limit]);
 
-  const bgReady = useAmbientBackdrop(bgCanvasRef, coverSrc, coverFailed);
+  const [backdropMotion, setBackdropMotion] = useState<BackdropMotion>(() => {
+    try {
+      const saved = window.localStorage.getItem("lrcstudio_vm_bg_motion");
+      if (saved === "calm" || saved === "lively" || saved === "reactive") {
+        return saved;
+      }
+    } catch {
+      // ignore storage access errors
+    }
+    return "lively";
+  });
+  const backdropMotionRef = useRef<BackdropMotion>(backdropMotion);
+  useEffect(() => {
+    backdropMotionRef.current = backdropMotion;
+    localWakeRef.current?.();
+  }, [backdropMotion]);
+  const cycleBackdropMotion = () => {
+    setBackdropMotion((prev) => {
+      const next: BackdropMotion =
+        prev === "lively" ? "reactive" : prev === "reactive" ? "calm" : "lively";
+      try {
+        window.localStorage.setItem("lrcstudio_vm_bg_motion", next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const { bgReady, renderBackdropFrame } = useAmbientBackdrop(
+    bgCanvasRef,
+    coverSrc,
+    coverFailed,
+    backdropMotion,
+  );
+  const renderBackdropRef = useRef(renderBackdropFrame);
+  renderBackdropRef.current = renderBackdropFrame;
+  const bgEnergyRef = useRef<number>(0.25);
+  const lastEnergyLineRef = useRef<number>(-1);
+  const [coverPair, setCoverPair] = useState<{ cur: string; prev: string }>({
+    cur: coverSrc,
+    prev: "",
+  });
+  if (coverSrc !== coverPair.cur) {
+    setCoverPair({
+      cur: coverSrc,
+      prev: coverSrc && coverPair.cur ? coverPair.cur : "",
+    });
+  }
+  useEffect(() => {
+    if (!coverPair.prev) return;
+    const timer = window.setTimeout(
+      () => setCoverPair((p) => (p === coverPair ? { ...p, prev: "" } : p)),
+      400,
+    );
+    return () => window.clearTimeout(timer);
+  }, [coverPair]);
 
   // Direct DOM refs for progress bar & clock so animation loop causes ZERO React re-renders!
   const seek = useSeek(player, clockRef, localWakeRef, () => showToast(t.transportFailed));
@@ -341,7 +410,13 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     layoutRef.current.dirty = true;
     localWakeRef.current?.();
     const ro = new ResizeObserver(() => {
-      layoutRef.current.dirty = true;
+      const shell = shellRef.current;
+      if (!shell?.clientWidth || !shell.clientHeight) return;
+      const layout = layoutRef.current;
+      if (layout.shellW !== shell.clientWidth || layout.shellH !== shell.clientHeight) {
+        initializedRef.current = false;
+      }
+      layout.dirty = true;
       localWakeRef.current?.();
     });
     if (shellRef.current) ro.observe(shellRef.current);
@@ -418,6 +493,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       if (document.hidden) {
         return;
       }
+      if (layoutRef.current.dirty && !shellRef.current?.clientHeight) return;
       const limit = fpsLimitRef.current;
       if (limit > 0 && lastDrawNow > 0) {
         const minInterval = 1000 / limit;
@@ -434,14 +510,44 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       const rawPos = playbackPosition(c, now);
       const posMs = Math.max(0, rawPos + c.effectiveOffsetMs);
 
-      // Update ambient blurred cover drift & progress bar even in no-lyrics / empty mode
+      // Update ambient liquid mesh backdrop & progress bar even in no-lyrics / empty mode
       if (c.isPlaying && bgCanvasRef.current && now - lastBackdrop >= 1000 / 30 - 0.5) {
         lastBackdrop = now;
-        const phase = (now * 0.00022) % (Math.PI * 2);
-        const dx = Math.sin(phase) * 4.5;
-        const dy = Math.cos(phase * 0.8) * 3.8;
-        const sc = 1.24 + Math.sin(phase * 0.5) * 0.05;
-        bgCanvasRef.current.style.transform = `translate3d(${dx.toFixed(2)}%, ${dy.toFixed(2)}%, 0) scale(${sc.toFixed(4)})`;
+        const motion = backdropMotionRef.current;
+        if (motion === "calm") {
+          const phase = (now * 0.00022) % (Math.PI * 2);
+          const dx = Math.sin(phase) * 3.5;
+          const dy = Math.cos(phase * 0.8) * 3.0;
+          const sc = 1.14 + Math.sin(phase * 0.5) * 0.04;
+          bgCanvasRef.current.style.transform = `translate3d(${dx.toFixed(2)}%, ${dy.toFixed(2)}%, 0) scale(${sc.toFixed(4)})`;
+        } else {
+          let energy = bgEnergyRef.current;
+          if (motion === "reactive") {
+            // Musical pulse: harmonic beat swell + live lyric phrase/cadence surges
+            const tSec = posMs / 1000;
+            const beatWave =
+              0.35 +
+              0.28 * Math.sin(tSec * 2.15) +
+              0.18 * Math.sin(tSec * 4.3 + 0.9);
+            const activeLineNow =
+              lines.length > 0 ? findActiveLineIndex(lines, posMs) : -1;
+            if (activeLineNow >= 0 && activeLineNow !== lastEnergyLineRef.current) {
+              lastEnergyLineRef.current = activeLineNow;
+              const wordBoost = Math.min(0.45, (lines[activeLineNow]?.words.length ?? 0) * 0.03);
+              energy = Math.min(1.0, Math.max(energy, 0.72 + wordBoost));
+            }
+            energy = energy * 0.9 + Math.max(0.15, beatWave) * 0.1;
+            bgEnergyRef.current = energy;
+          } else {
+            energy = 0.35;
+          }
+          renderBackdropRef.current(now, motion, energy);
+          const breath =
+            motion === "reactive"
+              ? 1.08 + energy * 0.07
+              : 1.08 + Math.sin(now * 0.00045) * 0.03;
+          bgCanvasRef.current.style.transform = `translate3d(0, 0, 0) scale(${breath.toFixed(4)})`;
+        }
       }
 
       const dur = c.durationMs;
@@ -671,6 +777,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       if (document.hidden) {
         stopLoop();
       } else {
+        layoutRef.current.dirty = true;
+        initializedRef.current = false;
         ensureLoop();
       }
     };
@@ -698,13 +806,13 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       className={`vm-shell ${exiting ? "vm-exiting" : ""}`}
       style={{ "--vm-main-scale": mainScale } as React.CSSProperties}
     >
-      {/* Dynamic Ambient Blurred Album Art Backdrop (Pre-baked 128x128 Canvas) */}
+      {/* Dynamic Ambient Blurred Album Art Backdrop (Pre-baked 256x256 Canvas) */}
       <div className="vm-backdrop" aria-hidden="true">
-        {!bgReady && <div className="vm-bg-fallback" />}
+        <div className="vm-bg-fallback" />
         <canvas
           ref={bgCanvasRef}
-          width={128}
-          height={128}
+          width={256}
+          height={256}
           className="vm-bg-canvas"
           style={{ opacity: bgReady ? 1 : 0 }}
         />
@@ -714,6 +822,14 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       <ViewingControls
         controlsOpen={controlsOpen}
         onToggleControlsOpen={() => setControlsOpen((v) => !v)}
+        viewingShowLyrics={viewingShowLyrics}
+        onToggleLyrics={() =>
+          setViewingShowLyrics((v) => {
+            const next = !v;
+            writeBoolPref("lrcstudio_vm_show_lyrics", next);
+            return next;
+          })
+        }
         viewingShowRuby={viewingShowRuby}
         onToggleRuby={() =>
           setViewingShowRuby((v) => {
@@ -766,6 +882,8 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
             return next;
           })
         }
+        backdropMotion={backdropMotion}
+        onCycleBackdropMotion={cycleBackdropMotion}
         overlayVisible={overlay.visible}
         onToggleOverlayVisible={onToggleOverlayVisible}
         onExitViewing={onExitViewing}
@@ -776,13 +894,28 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
       <div className={`vm-grid${isNoLyrics ? " vm-no-lyrics" : ""}`}>
         <div className="vm-left-col">
           <div className={`vm-cover-lg ${player && !player.is_playing ? "paused" : ""}`}>
-            {coverSrc && !coverFailed ? (
-              <img
-                src={coverSrc}
-                alt={t.albumCover}
-                referrerPolicy="no-referrer"
-                onError={onCoverError}
-              />
+            {coverPair.cur && !coverFailed ? (
+              <>
+                {coverPair.prev && (
+                  <img
+                    src={coverPair.prev}
+                    alt=""
+                    aria-hidden="true"
+                    className="vm-cover-img vm-cover-prev"
+                    referrerPolicy="no-referrer"
+                  />
+                )}
+                <img
+                  key={coverPair.cur}
+                  src={coverPair.cur}
+                  alt={t.albumCover}
+                  className={`vm-cover-img${coverPair.prev ? " vm-cover-enter" : ""}`}
+                  referrerPolicy="no-referrer"
+                  onLoad={event => showCoverInfo(event, coverNote)}
+                  onMouseEnter={event => showCoverInfo(event, coverNote)}
+                  onError={onCoverError}
+                />
+              </>
             ) : (
               <div className="vm-cover-placeholder">
                 <Music2 size={56} opacity={0.45} />

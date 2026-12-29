@@ -101,8 +101,12 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
         return Ok(());
     };
     let changes: Vec<Change> = serde_json::from_slice(&raw)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut rollback = Vec::new();
+    // Validate the entire bundle before touching any sibling. A conflict must
+    // leave even the otherwise recoverable files available for inspection.
     for change in changes.iter().rev() {
-        if !song_file(&change.name) {
+        if !song_file(&change.name) || !seen.insert(&change.name) {
             return Err(io::Error::other("Invalid recovery filename"));
         }
         let path = dir.join(&change.name);
@@ -121,6 +125,13 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
                 path.display()
             )));
         }
+        rollback.push((path, old, change));
+    }
+    for (path, old, change) in rollback {
+        // An external editor can write while we validate the remaining files.
+        if optional(&path)?.as_deref() != Some(change.replacement.as_bytes()) {
+            return Err(io::Error::other(format!("Recovery conflict: {}", path.display())));
+        }
         match old {
             Some(bytes) => replace(&path, &bytes)?,
             None => fs::remove_file(&path)?,
@@ -137,6 +148,15 @@ pub(super) fn commit(files: &[(PathBuf, &[u8])]) -> io::Result<()> {
     let dir = first
         .parent()
         .ok_or_else(|| io::Error::other("Missing parent"))?;
+    if files.len() > 1 {
+        let mut seen = std::collections::HashSet::new();
+        for (path, _) in files {
+            let name = path.file_name().and_then(|v| v.to_str()).unwrap_or_default();
+            if path.parent() != Some(dir) || !song_file(name) || !seen.insert(name) {
+                return Err(io::Error::other("Invalid or duplicate song bundle path"));
+            }
+        }
+    }
     recover(dir)?;
     let mut pending = Vec::new();
     let mut changes = Vec::new();
@@ -145,9 +165,6 @@ pub(super) fn commit(files: &[(PathBuf, &[u8])]) -> io::Result<()> {
             .file_name()
             .and_then(|v| v.to_str())
             .unwrap_or_default();
-        if files.len() > 1 && (path.parent() != Some(dir) || !song_file(name)) {
-            return Err(io::Error::other("Invalid song bundle path"));
-        }
         let old = optional(path)?;
         if old.as_deref() == Some(*data) {
             continue;

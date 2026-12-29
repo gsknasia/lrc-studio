@@ -11,7 +11,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 16px;
+  flex: 0 0 var(--titlebar-height);
+  padding: 0 16px;
   border-bottom: 1px solid var(--border);
   user-select: none;
 }

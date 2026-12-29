@@ -671,3 +671,29 @@ input[type="range"] {
   border: 1px solid var(--border);
 }
 
+
+.setting-rows {
+  container: settings-rows / inline-size;
+}
+
+@container settings-rows (max-width: 560px) {
+  .setting-row:has(.setting-row-ctrl, .segmented) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .setting-row-ctrl {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .setting-row .segmented {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .setting-row .seg-btn {
+    flex: 1 0 auto;
+  }
+}

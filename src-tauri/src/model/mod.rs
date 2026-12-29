@@ -257,6 +257,10 @@ fn default_animation_fps_limit() -> u32 {
     120
 }
 
+fn default_gpu_preference() -> String {
+    "primary".to_string()
+}
+
 fn default_preferred_lyric_source() -> String {
     "netease".to_string()
 }
@@ -338,6 +342,8 @@ pub struct AppSettings {
     pub close_action: String,
     #[serde(default = "default_animation_fps_limit")]
     pub animation_fps_limit: u32,
+    #[serde(default = "default_gpu_preference")]
+    pub gpu_preference: String,
     #[serde(default)]
     pub overlay: OverlaySettings,
 }

@@ -1,4 +1,4 @@
-use super::{capture_overlay_geometry, AppState};
+use super::{window::read_geometry, AppState};
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -41,12 +41,7 @@ pub fn flush_geometry_if_due(app: &AppHandle) {
         return;
     }
     let state = app.state::<AppState>();
-    let mut snapshot = state
-        .settings
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    capture_overlay_geometry(app, &mut snapshot);
+    let apply_geometry = read_geometry(app);
     let mut settings = state.settings.lock().unwrap_or_else(|e| e.into_inner());
     if lifecycle
         .moved
@@ -56,12 +51,7 @@ pub fn flush_geometry_if_due(app: &AppHandle) {
     {
         return;
     }
-    let src = snapshot.overlay;
-    let dest = &mut settings.overlay;
-    dest.window_x = src.window_x;
-    dest.window_y = src.window_y;
-    dest.window_width = src.window_width;
-    dest.window_height = src.window_height;
+    apply_geometry(&mut settings);
     if let Err(err) = crate::storage::save_settings(&state.data_root, &settings) {
         eprintln!("Overlay geometry save failed: {err}");
     }

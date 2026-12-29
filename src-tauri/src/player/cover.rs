@@ -1,6 +1,12 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::time::{Duration, Instant};
 
+// Keep the SMTC byte budget bounded before allocating or encoding for IPC.
+pub(super) fn stream_size(bytes: u64) -> Option<usize> {
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    (1..=MAX_BYTES).contains(&bytes).then_some(bytes as usize)
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) struct Cover {
     pub mime: String,
@@ -39,11 +45,11 @@ impl Refresh {
         if elapsed < next {
             return false;
         }
-        self.next = [300, 800, 1500, 3000]
+        self.next = [180, 450, 900, 1500, 2500]
             .into_iter()
             .map(Duration::from_millis)
             .find(|&d| d > elapsed)
-            .or_else(|| missing.then_some(elapsed + Duration::from_secs(3)));
+            .or_else(|| missing.then_some(elapsed + Duration::from_millis(1500)));
         true
     }
 }
@@ -51,6 +57,15 @@ impl Refresh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thumbnail_budget_allows_large_originals_but_rejects_invalid_streams() {
+        assert_eq!(stream_size(0), None);
+        assert_eq!(stream_size(8 << 20), Some(8 << 20));
+        assert_eq!(stream_size(16 << 20), Some(16 << 20));
+        assert_eq!(stream_size((16 << 20) + 1), None);
+        assert_eq!(stream_size(u64::MAX), None);
+    }
+
     #[test]
     fn same_size_changes_replace_cover_but_failed_reads_do_not() {
         let mut state = super::super::ClockAnchor::default();
@@ -81,12 +96,13 @@ mod tests {
         let mut r = Refresh::new(start);
         for (ms, due) in [
             (0, true),
-            (150, false),
-            (300, true),
+            (100, false),
+            (180, true),
+            (500, true),
+            (700, false),
             (900, true),
-            (1050, false),
             (1500, true),
-            (3000, true),
+            (2500, true),
             (9000, false),
         ] {
             assert_eq!(r.due(start + Duration::from_millis(ms), false), due);
@@ -99,8 +115,8 @@ mod tests {
         let start = Instant::now();
         let mut r = Refresh::new(start);
         assert!(r.due(start, true));
-        assert!(r.due(start + Duration::from_secs(3), true));
-        assert!(!r.due(start + Duration::from_secs(4), true));
-        assert!(r.due(start + Duration::from_secs(6), true));
+        assert!(r.due(start + Duration::from_millis(2500), true));
+        assert!(!r.due(start + Duration::from_millis(3200), true));
+        assert!(r.due(start + Duration::from_millis(4000), true));
     }
 }

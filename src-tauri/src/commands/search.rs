@@ -25,6 +25,73 @@ use crate::storage::{
     sanitize_folder_name, save_bundle, SaveMode,
 };
 
+// Some CDN responses are displayable in WebView2 but cannot be read by canvas.
+// Only accept the two catalog thumbnail formats, never arbitrary image URLs.
+fn sample_url(raw: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty()
+        || url.password().is_some() || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host == "y.gtimg.cn" {
+        let id = url.path().strip_prefix("/music/photo_new/T002R300x300M000")?
+            .strip_suffix(".jpg")?;
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) || url.query().is_some() {
+            return None;
+        }
+    } else {
+        let server = host.strip_suffix(".music.126.net")?.strip_prefix('p')?;
+        if server.is_empty() || !server.bytes().all(|b| b.is_ascii_digit())
+            || !url.path().ends_with(".jpg") || url.query() != Some("param=64y64")
+        {
+            return None;
+        }
+    }
+    Some(url)
+}
+
+#[tauri::command]
+pub async fn cover_sample(url: String) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use reqwest::Client;
+    use std::{sync::OnceLock, time::Duration};
+    static HTTP: OnceLock<Option<Client>> = OnceLock::new();
+    const LIMIT: usize = 512 * 1024;
+    let url = sample_url(&url)?;
+    let http = HTTP.get_or_init(|| Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4))
+        .build().ok()).as_ref()?;
+    let mut response = http.get(url).send().await.ok()?;
+    if !response.status().is_success() || response.content_length().unwrap_or(0) > LIMIT as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > LIMIT { return None; }
+        bytes.extend_from_slice(&chunk);
+    }
+    if !bytes.starts_with(&[0xff, 0xd8, 0xff]) { return None; }
+    Some(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)))
+}
+
+#[test]
+fn only_catalog_thumbnails_can_be_sampled() {
+    assert!(sample_url("https://p2.music.126.net/abc/123.jpg?param=64y64").is_some());
+    assert!(sample_url("https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg").is_some());
+    for bad in [
+        "https://example.org/abc.jpg?param=64y64",
+        "https://p2.music.126.net/abc.jpg?param=1600y1600",
+        "https://p2.music.126.net.example.org/abc.jpg?param=64y64",
+        "http://p2.music.126.net/abc.jpg?param=64y64",
+        "https://y.gtimg.cn/other.jpg",
+    ] {
+        assert!(sample_url(bad).is_none());
+    }
+}
+
 #[tauri::command]
 pub async fn resolve_album_cover(
     state: State<'_, AppState>,
@@ -33,31 +100,77 @@ pub async fn resolve_album_cover(
     artist: String,
     album: String,
     app_id: String,
-) -> Result<Option<String>, String> {
-    let generation = state.track_generation.load(Ordering::SeqCst);
+    has_thumbnail: Option<bool>,
+) -> Result<Vec<String>, String> {
     let snap = state.player.snapshot_light();
-    if !snap.connected || snap.app_id != app_id || snap.title != title
-        || snap.artist != artist || snap.album != album || album.trim().is_empty()
-        || title.trim().is_empty() || artist.trim().is_empty()
+    let clean_album = album.trim();
+    if !snap.connected
+        || snap.app_id != app_id
+        || snap.title != title
+        || snap.artist != artist
+        || title.trim().is_empty()
+        || artist.trim().is_empty()
     {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let query = format!("{title} {artist}");
-    let results = match source.as_str() {
-        "qqmusic" => sources::qqmusic::search(
-            &state.http, &query, &title, &artist, &album, snap.duration_ms,
-        ).await,
-        "netease" => sources::netease::search(
-            &state.http, &query, &title, &artist, &album, snap.duration_ms,
-        ).await,
-        _ => return Ok(None),
-    }?;
-    if state.track_generation.load(Ordering::SeqCst) != generation {
-        return Ok(None);
+    // Lyric metadata can change when the user switches providers. Only the
+    // player identifies the release. Never derive it from a manual lyric edit.
+    if snap.album != album {
+        return Ok(Vec::new());
     }
-    Ok(crate::matching::decision::album_cover(
-        &results, &source, &title, &artist, &album, snap.duration_ms,
-    ))
+    let mut queries = vec![format!("{title} {artist}")];
+    // Lyrics already handle featured artists and translated titles. Use the
+    // same cleaned queries when the literal SMTC credits return no artwork.
+    for q in sources::build_smart_queries(&title, &artist, clean_album) {
+        if !queries.contains(&q) { queries.push(q); }
+        if queries.len() == 3 { break; }
+    }
+    let order: [&str; 2] = match source.as_str() {
+        "qqmusic" => ["qqmusic", "netease"],
+        "netease" => ["netease", "qqmusic"],
+        _ => return Ok(Vec::new()),
+    };
+    let effective_dur = snap.duration_ms;
+    for catalog in order {
+        for query in &queries {
+            let results = match catalog {
+                "qqmusic" => sources::qqmusic::search(
+                    &state.http, query, &title, &artist, clean_album, effective_dur,
+                ).await,
+                "netease" => sources::netease::search(
+                    &state.http, query, &title, &artist, clean_album, effective_dur,
+                ).await,
+                _ => continue,
+            };
+            // Starting a lyric load advances the generation for the same song.
+            // Validate the actual recording before returning or trying another source.
+            if !state.player.still_playing_track(&app_id, &title, &artist, &snap.album) {
+                return Ok(Vec::new());
+            }
+            let Ok(list) = &results else { break };
+            let covers = if !clean_album.is_empty() {
+                crate::matching::decision::album_cover(
+                    list, catalog, &title, &artist, clean_album, effective_dur,
+                )
+                .into_iter()
+                .collect()
+            } else if !has_thumbnail.unwrap_or(false) {
+                crate::matching::decision::track_cover_without_album(
+                    list, catalog, &title, &artist, effective_dur,
+                ).into_iter().collect()
+            } else {
+                // SMTC omitted AlbumTitle (common on NetEase): return all matching release covers
+                // so the frontend can pick the exact release visually matching the SMTC thumbnail.
+                crate::matching::decision::track_cover_candidates_without_album(
+                    list, catalog, &title, &artist, effective_dur,
+                )
+            };
+            if !covers.is_empty() {
+                return Ok(covers);
+            }
+        }
+    }
+    Ok(Vec::new())
 }
 
 #[tauri::command]
@@ -145,13 +258,25 @@ pub async fn apply_search_candidate(
     state: State<'_, AppState>,
     candidate: SearchCandidate,
     bind_to_current_track: bool,
+    expected_track: Option<crate::player::RecordingKey>,
     replace_trans: Option<bool>,
     replace_roma: Option<bool>,
     replace_ruby: Option<bool>,
 ) -> Result<LoadedSong, String> {
     let generation = state.track_generation.load(Ordering::SeqCst);
-    let current = || state.track_generation.load(Ordering::SeqCst) == generation;
     let snap = state.player.snapshot_light();
+    if bind_to_current_track && expected_track.as_ref() != Some(&crate::player::RecordingKey::from(&snap)) {
+        return Err("Track changed".into());
+    }
+    let current = || {
+        state.track_generation.load(Ordering::SeqCst) == generation
+            && (!bind_to_current_track || state.player.still_playing_track(
+                &snap.app_id, &snap.title, &snap.artist, &snap.album,
+            ))
+    };
+    if !current() {
+        return Err("Track changed".into());
+    }
     let mut fetched = sources::fetch_candidate(&state.http, &candidate).await?;
     if classify_lyric_quality(&fetched.lines, fetched.lyric_type.clone())
         == LyricQualityIssue::Empty
@@ -500,7 +625,20 @@ pub async fn handle_track_changed(
     duration_ms: u64,
 ) {
     let state = app.state::<AppState>();
-    let is_current = || state.track_generation.load(Ordering::SeqCst) == generation;
+    let is_current = || {
+        if state.track_generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        if state.player.still_playing_track(&source_app_id, &title, &artist, &album) {
+            return true;
+        }
+        // Allow a retry if the player returns to A before B settles.
+        let mut last = state.last_loaded_track_key.lock().unwrap_or_else(|e| e.into_inner());
+        if state.track_generation.load(Ordering::SeqCst) == generation {
+            *last = Default::default();
+        }
+        false
+    };
     let settings = state
         .settings
         .lock()
@@ -558,6 +696,17 @@ pub async fn handle_track_changed(
 
     match outcome.result {
         Ok(mut fetched) => {
+            // Only automatic results carry the original catalog album here.
+            // A manual import can relabel a different release with playback metadata.
+            if is_current() && !album.trim().is_empty()
+                && fetched.album.trim().eq_ignore_ascii_case(album.trim())
+                && fetched.title.trim().eq_ignore_ascii_case(title.trim())
+                && crate::matching::artist::same_artist(&artist, &fetched.artist)
+            {
+                if let Some(url) = fetched.cover_url.as_deref().filter(|url| !url.is_empty()) {
+                    let _ = app.emit_to("main", "auto-cover", (&source_app_id, &title, &artist, &album, url));
+                }
+            }
             if settings.auto_generate_ruby
                 && detect_song_language(&fetched.lines) == DetectedLanguage::Japanese
             {
@@ -580,9 +729,18 @@ pub async fn handle_track_changed(
                 );
                 l
             })
-            .await
-            .unwrap_or_default();
-            fetched.lines = annotated_lines;
+            .await;
+            fetched.lines = match annotated_lines {
+                Ok(lines) => lines,
+                Err(err) => {
+                    if is_current() {
+                        let msg = format!("error: annotation failed: {err}");
+                        *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = msg.clone();
+                        let _ = app.emit("song-status", msg);
+                    }
+                    return;
+                }
+            };
 
             let folder_name = sanitize_folder_name(&artist, &title);
             let mut meta = SongMeta {
@@ -591,7 +749,7 @@ pub async fn handle_track_changed(
                 album: if album.is_empty() {
                     fetched.album
                 } else {
-                    album
+                    album.clone()
                 },
                 duration_ms: if duration_ms > 0 {
                     duration_ms

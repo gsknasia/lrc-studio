@@ -147,7 +147,7 @@ export default function App() {
     t, player, setEditingSong, selectionId, setTab, showToast,
   });
 
-  const { coverSrc, coverFailed, onCoverError } = useCoverArt(
+  const { coverSrc, coverFailed, coverNote, onCoverError } = useCoverArt(
     player,
     coverSource(activePlayerKey, settings?.preferred_lyric_source),
     !player?.connected ? playingSong?.meta.cover_url ?? "" : "",
@@ -282,6 +282,7 @@ export default function App() {
           player={player}
           settings={settings}
           coverSrc={coverSrc}
+          coverNote={coverNote ? t[coverNote] : ""}
           coverFailed={coverFailed}
           onCoverError={onCoverError}
           clockRef={clockRef}
@@ -311,6 +312,7 @@ export default function App() {
         displayPosMs={displayPosMs}
         progressPct={progressPct}
         coverSrc={coverSrc}
+        coverNote={coverNote ? t[coverNote] : ""}
         coverFailed={coverFailed}
         onCoverError={onCoverError}
         displayedSongOffset={displayedSongOffset}

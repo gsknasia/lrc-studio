@@ -41,7 +41,7 @@ export function usePlayerSync({
   const lastMetaTrackRef = useRef<string>("");
   const selectionId = useRef(0);
   const returningRef = useRef<number | null>(null);
-  const [localSongs, setLocalSongs] = useLocalLibrary();
+  const [localSongs, setLocalSongs, libraryRevision] = useLocalLibrary();
   const [fetchStatus, setFetchStatus] = useState("idle");
   const [displayPosMs, setDisplayPosMs] = useState(0);
   const clockRef = useRef<LiveClockRef>({
@@ -108,15 +108,33 @@ export function usePlayerSync({
   useEffect(() => {
     let disposed = false;
     let fileReload = 0;
-    invoke<InitialStatePayload>("get_initial_state")
+    const initialRevision = libraryRevision.current;
+    let settingsSeen = false, statusSeen = false, songSeen = false;
+    let lastMeta: PlayerSnapshot | undefined;
+    let lastTick: PlayerTickPayload | undefined;
+    const initialize = () => invoke<InitialStatePayload>("get_initial_state")
       .then((init) => {
         if (disposed) return;
-        setSettings(init.settings);
-        lastMetaTrackRef.current = playerTrackKey(init.player);
-        setPlayer(init.player);
-        setPlayingSong(init.current_song);
-        setLocalSongs(init.local_songs);
-        setFetchStatus(init.fetch_status);
+        if (!settingsSeen) setSettings(init.settings);
+        if (libraryRevision.current === initialRevision) setLocalSongs(init.local_songs);
+        if (!statusSeen) setFetchStatus(init.fetch_status);
+        const matchesInitial = (p: PlayerSnapshot | PlayerTickPayload) =>
+          p.app_id === init.player.app_id && p.title === init.player.title &&
+          p.artist === init.player.artist && p.album === init.player.album &&
+          p.connected === init.player.connected;
+        const sameTrack = !lastTick || matchesInitial(lastTick);
+        const hadTick = !!lastTick;
+        if (!songSeen && sameTrack && (!lastMeta || matchesInitial(lastMeta))) setPlayingSong(init.current_song);
+        if (!lastMeta) {
+          if (sameTrack) lastMetaTrackRef.current = playerTrackKey(init.player);
+          setPlayer(prev => !hadTick || !prev ? init.player : {
+            ...prev,
+            thumbnail_data_url: sameTrack ? init.player.thumbnail_data_url : prev.thumbnail_data_url,
+            smtc_sessions: init.player.smtc_sessions,
+            active_session_filter: init.player.active_session_filter,
+          });
+        }
+        if (lastTick || lastMeta) return;
         const initKey = detectPlayerKeyClient(init.player.app_id);
         const effOff =
           getPlayerOffsetFromSettings(init.settings, initKey) +
@@ -130,11 +148,13 @@ export function usePlayerSync({
         };
         setDisplayPosMs(Math.max(0, init.player.position_ms + effOff));
       })
-      .catch((e) => showToast(`初始化失败: ${e}`));
+      .catch((e) => { if (!disposed) showToast(`初始化失败: ${e}`); });
 
     let lastUiSec = -1;
     let lastUiLineIdx = -2;
     const uTick = listen<PlayerTickPayload>("player-tick", (ev) => {
+      if (disposed) return;
+      lastTick = ev.payload;
       const p = ev.payload;
       clockRef.current = {
         basePosMs: p.position_ms,
@@ -201,6 +221,8 @@ export function usePlayerSync({
     });
 
     const uMeta = listen<PlayerSnapshot>("player-meta-updated", (ev) => {
+      if (disposed) return;
+      lastMeta = ev.payload;
       setPlayer(ev.payload);
       const trackKey = playerTrackKey(ev.payload);
       if (trackKey !== lastMetaTrackRef.current) {
@@ -210,12 +232,15 @@ export function usePlayerSync({
     });
 
     const uSong = listen<LoadedSong | null>("song-loaded", (ev) => {
+      if (disposed) return;
+      songSeen = true;
       setPlayingSong(ev.payload);
       if (
         ev.payload &&
         editingSongRef.current &&
         editingSongRef.current.folder_path === ev.payload.folder_path
       ) {
+        fileReload++;
         setEditingSong(ev.payload);
       }
     });
@@ -223,6 +248,7 @@ export function usePlayerSync({
     const uLocalFileChanged = listen<string>(
       "local-song-file-changed",
       (ev) => {
+        if (disposed) return;
         const changedFolder = ev.payload;
         const curEdit = editingSongRef.current;
         if (curEdit && curEdit.folder_path === changedFolder) {
@@ -240,12 +266,19 @@ export function usePlayerSync({
     );
 
     const uStatus = listen<string>("song-status", (ev) => {
+      if (disposed) return;
+      statusSeen = true;
       setFetchStatus(ev.payload);
     });
 
     const uSettings = listen<AppSettings>("settings-updated", (ev) => {
+      if (disposed) return;
+      settingsSeen = true;
       setSettings(ev.payload);
     });
+
+    void Promise.allSettled([uTick, uMeta, uSong, uStatus, uSettings, uLocalFileChanged])
+      .then(() => { if (!disposed) return initialize(); });
 
     return () => {
       disposed = true;

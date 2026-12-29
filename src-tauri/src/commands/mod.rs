@@ -34,7 +34,7 @@ pub struct AppState {
     pub player: Arc<PlayerMonitor>,
     pub http: Client,
     pub current_song: Mutex<Option<LoadedSong>>,
-    pub last_loaded_track_key: Mutex<String>,
+    pub last_loaded_track_key: Mutex<crate::player::RecordingKey>,
     pub fetch_status: Mutex<String>,
     pub track_generation: AtomicU64,
     pub last_internal_write_at: Mutex<Instant>,

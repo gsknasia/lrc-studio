@@ -13,7 +13,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 12px 10px 16px;
+  flex: 0 0 var(--titlebar-height);
+  padding: 0 12px 0 16px;
   border-bottom: 1px solid var(--border);
   background: light-dark(var(--panel), rgba(15, 22, 36, 0.78));
   backdrop-filter: blur(10px);

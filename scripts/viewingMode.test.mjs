@@ -51,7 +51,9 @@ try {
         const vp = one(".vm-lyric-viewport");
         const col = one(".vm-left-col");
         check(one(".vm-no-lyrics") && getComputedStyle(vp).opacity === "0", "empty stage");
-        check(getComputedStyle(col).transitionProperty.includes("transform"), "cover motion");
+        check(getComputedStyle(col).transitionProperty.includes("--vm-side"), "mode-only motion");
+        check(getComputedStyle(col).transform === "none", "no persistent translated cover layer");
+        check(getComputedStyle(one(".vm-icon-btn")).backgroundColor === "rgba(0, 0, 0, 0)", "transparent controls");
         render(song);
         check(getComputedStyle(one(".vm-line")).visibility === "hidden", "first paint");
         frame();
@@ -64,6 +66,22 @@ try {
         frame();
         await wait(250);
         check(one(".vm-line.is-active") && vp.ariaHidden === "false", "rapid reversal");
+        const shell = one(".vm-shell");
+        col.style.transition = "none";
+        void col.offsetWidth;
+        col.style.removeProperty("transition");
+        for (const [w,h] of [[1180,760],[1920,1080],[1180,760]]) {
+          shell.style.width = w + "px";
+          shell.style.height = h + "px";
+          frame();
+          const grid = one(".vm-grid");
+          const width = parseFloat(getComputedStyle(grid).gridTemplateColumns);
+          check(Math.abs(col.offsetWidth - width) <= 1, "cover column at " + w);
+          check(!col.getAnimations().length, "no residual movement");
+        }
+        shell.style.removeProperty("width");
+        shell.style.removeProperty("height");
+        col.style.removeProperty("transition");
         for (const action of ["previous","play","next","pause"]) {
           player.is_playing = action === "pause";
           render(song);

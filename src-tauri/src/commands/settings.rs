@@ -5,8 +5,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::commands::{
     apply_auto_start, apply_global_shortcut, apply_main_window_title, apply_main_window_zoom,
     apply_overlay_window_state, apply_pinned_position, capture_overlay_geometry,
-    restore_overlay_geometry, AppState, InitialStatePayload, OverlayInitialStatePayload,
+    restore_overlay_geometry, save_window_settings, AppState, InitialStatePayload, OverlayInitialStatePayload,
 };
+use crate::gpu::GpuAdapterInfo;
 use crate::model::{AppSettings, PlayerSnapshot};
 use crate::storage::{list_local_songs, save_settings};
 
@@ -29,10 +30,41 @@ pub fn get_overlay_initial_state(state: State<'_, AppState>) -> OverlayInitialSt
 }
 
 #[tauri::command]
+pub fn list_gpu_adapters() -> Vec<GpuAdapterInfo> {
+    crate::gpu::list_gpu_adapters()
+}
+
+#[tauri::command]
+pub fn restart_app(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    gpu_preference: String,
+) -> Result<(), String> {
+    save_window_settings(&app, &state, |live| {
+        if live.gpu_preference != gpu_preference {
+            return Err("GPU selection has not been saved yet".into());
+        }
+        Ok(())
+    })?;
+    app.restart()
+}
+
+#[tauri::command]
 pub fn get_initial_state(state: State<'_, AppState>) -> InitialStatePayload {
     let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let player = state.player.snapshot();
+    let mut player = state.player.snapshot();
     let current_song = state.current_song.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if player.connected && player.duration_ms == 0 {
+        if let Some(ref song) = current_song {
+            if song.meta.duration_ms > 0
+                && crate::matching::gate::local_match(
+                    &player.title, &player.artist, &player.album, 0, &song.meta,
+                )
+            {
+                player.duration_ms = song.meta.duration_ms;
+            }
+        }
+    }
     let fetch_status = state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let local_songs = list_local_songs(Path::new(&settings.lyrics_dir));
     InitialStatePayload {
@@ -126,7 +158,7 @@ pub fn update_settings(
         *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "idle".into();
         let _ = app.emit("song-status", "idle");
         crate::commands::broadcast_library_and_song(&app, &state, None);
-        state.last_loaded_track_key.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *state.last_loaded_track_key.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     }
     let _ = app.emit("settings-updated", &new_settings);
     Ok(())
@@ -134,15 +166,10 @@ pub fn update_settings(
 
 #[tauri::command]
 pub fn toggle_overlay_lock(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
-    let updated = {
-        let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = guard.clone();
-        capture_overlay_geometry(&app, &mut next);
+    let updated = save_window_settings(&app, &state, |next| {
         next.overlay.locked = !next.overlay.locked;
-        save_settings(&state.data_root, &next)?;
-        *guard = next.clone();
-        next
-    };
+        Ok(())
+    })?;
     apply_overlay_window_state(&app, &updated);
     let _ = app.emit("settings-updated", &updated);
     Ok(updated.overlay.locked)
@@ -154,15 +181,10 @@ pub fn toggle_overlay_visible(app: AppHandle, state: State<'_, AppState>) -> Res
 }
 
 pub fn set_overlay_visibility(app: AppHandle, state: State<'_, AppState>, visible: Option<bool>) -> Result<bool, String> {
-    let updated = {
-        let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = guard.clone();
-        capture_overlay_geometry(&app, &mut next);
+    let updated = save_window_settings(&app, &state, |next| {
         next.overlay.visible = visible.unwrap_or(!next.overlay.visible);
-        save_settings(&state.data_root, &next)?;
-        *guard = next.clone();
-        next
-    };
+        Ok(())
+    })?;
     apply_overlay_window_state(&app, &updated);
     if updated.overlay.visible {
         restore_overlay_geometry(&app, &updated);

@@ -39,6 +39,7 @@ export function useLyricsSearch({
     Record<string, LyricPreviewPayload>
   >({});
 
+  const applying = useRef(false);
   const searchRevision = useRef(0);
   const previewRevision = useRef(0);
 
@@ -104,6 +105,8 @@ export function useLyricsSearch({
   };
 
   const handleApplyCandidate = async (cand: SearchCandidate, overrides: SearchOverrides) => {
+    if (applying.current) return;
+    applying.current = true;
     const request = ++selectionId.current;
     setApplyingId(`${cand.source}:${cand.source_id}`);
     try {
@@ -111,26 +114,29 @@ export function useLyricsSearch({
         candidate: cand,
         ...overrides,
         bindToCurrentTrack: Boolean(player?.connected && player?.title),
+        expectedTrack: player?.connected && player.title ? {
+          app_id: player.app_id, title: player.title, artist: player.artist, album: player.album,
+        } : null,
       });
       if (request !== selectionId.current) return;
       setEditingSong(null);
       showToast(fmt(t.toastSwitchedSource, { source: cand.source }));
       setTab("lyrics");
     } catch (e) {
-      showToast(fmt(t.toastFetchFailed, { err: String(e) }));
+      if (request === selectionId.current) showToast(fmt(t.toastFetchFailed, { err: String(e) }));
     } finally {
+      applying.current = false;
       setApplyingId(null);
     }
   };
 
   useEffect(() => {
-    if (!player?.title) return;
-    setSearchQuery(buildCleanSearchBoxText(player.title, player.artist));
+    if (player?.title) setSearchQuery(buildCleanSearchBoxText(player.title, player.artist));
     searchRevision.current++;
     setSearching(false);
     setCandidates([]);
     clearPreview();
-  }, [player?.title, player?.artist]);
+  }, [player?.connected, player?.app_id, player?.title, player?.artist, player?.album]);
 
   return {
     searchQuery, setSearchQuery, searching, candidates, applyingId,

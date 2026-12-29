@@ -44,6 +44,8 @@ windows = { version = "0.61", features = [
     "Foundation",
     "Foundation_Collections",
     "Storage_Streams",
+    "Win32_Graphics_Dxgi",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_System_Registry",
 ] }
 webview2-com = "0.39"

@@ -76,7 +76,8 @@ data/lyrics/
   - In narrow panels, lyric and search actions show icons. Hover for button names. Overwrite options wrap as whole labels.
   - Viewing Mode smoothly transitions between lyrics and centered artwork. Previous, play/pause and next control the selected SMTC player when supported. If the player supports seeking, click the progress bar or a synced lyric to jump, or drag to preview the time and release to seek.
   - Choose Light, Dark (default) or System for the main window. Experimental force seek is off by default. It requests SMTC seeking even when support is not advertised. Players may still reject the request.
-  - SMTC artwork keeps its original resolution. Below 600 px on the short edge or without artwork, QQ Music and NetEase use their own catalog, and Apple Music uses the preferred lyric source. Only matching albums qualify for a higher-resolution cover.
+  - **Render GPU selection** defaults to automatic high performance. Choose a specific GPU or System Default in Settings and restart to apply changes.
+  - QQ Music and NetEase use their own catalogs first. Apple Music follows the preferred lyrics provider. Changing lyrics for a song leaves playback artwork alone. Hover over the cover to see its decoded dimensions and source.
   - Manual search preserves existing files by default. Select translation, romaji or furigana to overwrite each file only when new content is available.
   - Direct import supports `.lrc`, Enhanced LRC, plaintext `.qrc`, and **multi-selecting all 3 encrypted QQ Music `.qrc` files** (`_qm.qrc` original + `_qmRoma.qrc` romaji + `_qmts.qrc` translation) at once (`QMC1 + 11B + 3DES + Zlib`), with timestamp-coverage validation (`0%` rejected, `<80%` asks confirmation) and atomic bundle commit.
 - **Desktop Polish**: Single-instance guard (re-launching activates the existing window), optional **Launch on Windows Startup** & **Start Minimized to Tray** (zero window flash—only the Desktop Overlay appears), 4-language UI (**English / 简体中文 / 繁體中文 / 日本語**), `85%–180%` Edit Mode zoom, and version indicator in Settings.
@@ -91,6 +92,14 @@ data/lyrics/
 | **QQ Music** | Settings → General → Enable **System Media Transport Controls (SMTC)** and restart |
 | **Apple Music (Windows)** | Native Windows SMTC supported out of the box (cross-region titles auto-resolve) |
 | **Other Players** | Spotify, Foobar2000 (with SMTC component), MusicBee, YesPlayMusic, etc. work automatically in **Auto** mode |
+
+---
+
+## Known Limitations
+
+- **NetEase playback position** Some Windows versions omit the end time or fail to report seeks. LrcStudio uses matching lyric metadata for missing duration and a local clock between updates. Lyrics can drift after an unreported seek.
+- **Artwork** SMTC images retain their native resolution (16 MiB per image). Below 800 px on the short edge for QQ Music or 1600 px for NetEase, LrcStudio looks for a larger image. QQ Music requests 800×800. NetEase tries the original, then 1600, 1080, 800 and the thumbnail. Only a larger decoded short edge qualifies. If the preferred catalog has no match, the other catalog is checked. Artwork search runs even without lyrics. If the album is missing, the app searches by title and artist and compares the SMTC thumbnail. When pixels are unavailable, a unique cover must match the title, lead artist and recording version.
+- **Optional NetEase tools** [InfLink-rs](https://github.com/apoint123/inflink-rs) can publish album names, covers and progress via SMTC. [netease-smtc-inject](https://github.com/hashirinio-chan/netease-smtc-inject) only improves artwork. Both are independent third-party projects with client version constraints. LrcStudio does not install or load them.
 
 ---
 

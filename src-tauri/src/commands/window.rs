@@ -3,26 +3,42 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::commands::AppState;
 use crate::model::AppSettings;
 
-pub fn capture_overlay_geometry(app: &AppHandle, settings: &mut AppSettings) {
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        if let Ok(pos) = overlay.outer_position() {
-            // Guard against Windows minimized sentinel coordinates (-32000, -32000)
-            if pos.x > -10000 && pos.y > -10000 && pos.x < 20000 && pos.y < 20000 {
-                settings.overlay.window_x = Some(pos.x);
-                settings.overlay.window_y = Some(pos.y);
-            }
+// Window queries may dispatch to the UI thread. Never hold settings while waiting.
+pub(super) fn read_geometry(app: &AppHandle) -> impl FnOnce(&mut AppSettings) {
+    let window = app.get_webview_window("overlay");
+    let position = window.as_ref().and_then(|w| w.outer_position().ok())
+        .filter(|p| p.x > -10000 && p.y > -10000 && p.x < 20000 && p.y < 20000);
+    let size = window.as_ref().and_then(|w| w.inner_size().ok())
+        .filter(|s| (300..=8000).contains(&s.width) && (80..=4000).contains(&s.height));
+    move |settings| {
+        if let Some(pos) = position {
+            settings.overlay.window_x = Some(pos.x);
+            settings.overlay.window_y = Some(pos.y);
         }
-        if let Ok(size) = overlay.inner_size() {
-            if size.width >= 300
-                && size.height >= 80
-                && size.width <= 8000
-                && size.height <= 4000
-            {
-                settings.overlay.window_width = Some(size.width);
-                settings.overlay.window_height = Some(size.height);
-            }
+        if let Some(size) = size {
+            settings.overlay.window_width = Some(size.width);
+            settings.overlay.window_height = Some(size.height);
         }
     }
+}
+
+pub fn capture_overlay_geometry(app: &AppHandle, settings: &mut AppSettings) {
+    read_geometry(app)(settings);
+}
+
+pub(crate) fn save_window_settings(
+    app: &AppHandle,
+    state: &AppState,
+    edit: impl FnOnce(&mut AppSettings) -> Result<(), String>,
+) -> Result<AppSettings, String> {
+    let apply_geometry = read_geometry(app);
+    let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = live.clone();
+    apply_geometry(&mut next);
+    edit(&mut next)?;
+    crate::storage::save_settings(&state.data_root, &next)?;
+    *live = next.clone();
+    Ok(next)
 }
 
 pub fn restore_overlay_geometry(app: &AppHandle, settings: &AppSettings) {

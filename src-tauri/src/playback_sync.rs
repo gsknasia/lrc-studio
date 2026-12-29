@@ -23,7 +23,7 @@ pub fn start(tick_handle: tauri::AppHandle) {
         let mut last_emit_playing = false;
         let mut last_main_visible = true;
         let mut last_overlay_visible = true;
-        let mut pending_track: Option<(String, Instant)> = None;
+        let mut pending_track: Option<(crate::player::RecordingKey, Instant)> = None;
         let mut prev_track_duration_ms: u64 = 0;
 
         loop {
@@ -44,19 +44,34 @@ pub fn start(tick_handle: tauri::AppHandle) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .global_offset_for_key(&active_player_key);
-            let song_off = state
-                .current_song
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .map(|s| s.meta.offset_ms)
-                .unwrap_or(0);
+            let (song_off, fallback_dur) = {
+                let guard = state
+                    .current_song
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let off = guard.as_ref().map(|s| s.meta.offset_ms).unwrap_or(0);
+                let dur = guard
+                    .as_ref()
+                    .filter(|s| {
+                        snap.connected && snap.duration_ms == 0
+                            && crate::matching::gate::local_match(
+                                &snap.title, &snap.artist, &snap.album, 0, &s.meta,
+                            )
+                    })
+                    .map(|s| s.meta.duration_ms)
+                    .unwrap_or(0);
+                (off, dur)
+            };
             let eff_off = global_off.saturating_add(song_off);
+            let effective_duration_ms = if snap.duration_ms > 0 {
+                snap.duration_ms
+            } else {
+                fallback_dur
+            };
 
             let main_visible = tick_handle
                 .get_webview_window("main")
-                .and_then(|w| w.is_visible().ok())
-                .unwrap_or(false);
+                .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
             let overlay_visible = tick_handle
                 .get_webview_window("overlay")
                 .and_then(|w| w.is_visible().ok())
@@ -74,7 +89,7 @@ pub fn start(tick_handle: tauri::AppHandle) {
                 snap.app_id,
                 snap.title,
                 snap.artist,
-                snap.duration_ms,
+                effective_duration_ms,
                 snap.has_timeline,
                 eff_off,
                 snap.seek_id
@@ -111,7 +126,7 @@ pub fn start(tick_handle: tauri::AppHandle) {
                     album: snap.album.clone(),
                     is_playing: snap.is_playing,
                     position_ms: snap.position_ms,
-                    duration_ms: snap.duration_ms,
+                    duration_ms: effective_duration_ms,
                     has_timeline: snap.has_timeline,
                     seek_id: snap.seek_id,
                     player_global_offset_ms: global_off,
@@ -137,13 +152,19 @@ pub fn start(tick_handle: tauri::AppHandle) {
             );
             if main_visible && (meta_sig != last_meta_sig || main_resumed) {
                 last_meta_sig = meta_sig;
-                let full_snap = state.player.snapshot();
+                let mut full_snap = state.player.snapshot();
+                if full_snap.duration_ms == 0 && full_snap.connected
+                    && full_snap.app_id == snap.app_id && full_snap.title == snap.title
+                    && full_snap.artist == snap.artist && full_snap.album == snap.album
+                {
+                    full_snap.duration_ms = fallback_dur;
+                }
                 // Only Main Window uses cover art & SMTC session list — never send base64 art to Overlay!
                 let _ = tick_handle.emit_to("main", "player-meta-updated", &full_snap);
             }
 
             if snap.connected && !snap.title.trim().is_empty() {
-                let track_key = format!("{}|{}", snap.title.trim(), snap.artist.trim());
+                let track_key = crate::player::RecordingKey::from(&snap);
                 let already_loaded = {
                     let last = state
                         .last_loaded_track_key
@@ -171,11 +192,12 @@ pub fn start(tick_handle: tauri::AppHandle) {
                                     prev_track_duration_ms = raw_d;
                                     raw_d
                                 };
-                                *state
-                                    .last_loaded_track_key
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = track_key;
-                                let gen = state.track_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                                let gen = {
+                                    let mut last = state.last_loaded_track_key
+                                        .lock().unwrap_or_else(|e| e.into_inner());
+                                    *last = track_key;
+                                    state.track_generation.fetch_add(1, Ordering::SeqCst) + 1
+                                };
                                 let h = tick_handle.clone();
                                 tauri::async_runtime::spawn(async move {
                                     handle_track_changed(

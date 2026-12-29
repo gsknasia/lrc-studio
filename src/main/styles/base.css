@@ -1,4 +1,5 @@
 :root {
+  --titlebar-height: 51px;
   color-scheme: dark;
   --bg: light-dark(#f3f6fa, #0b0f1a);
   --panel: light-dark(#ffffff, #111827);

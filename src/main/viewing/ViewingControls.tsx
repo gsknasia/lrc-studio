@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Eye,
   EyeOff,
+  MessageSquareQuote,
   Minimize2,
   Minus,
   Square,
@@ -12,10 +13,13 @@ import {
 } from "lucide-react";
 
 import type { Messages } from "../../shared/i18n";
+import type { BackdropMotion } from "./useAmbientBackdrop";
 
 interface ViewingControlsProps {
   controlsOpen: boolean;
   onToggleControlsOpen: () => void;
+  viewingShowLyrics: boolean;
+  onToggleLyrics: () => void;
   viewingShowRuby: boolean;
   onToggleRuby: () => void;
   viewingShowRomaji: boolean;
@@ -30,6 +34,8 @@ interface ViewingControlsProps {
   onResetViewingTransSize: () => void;
   blurEnabled: boolean;
   onToggleBlur: () => void;
+  backdropMotion: BackdropMotion;
+  onCycleBackdropMotion: () => void;
   overlayVisible: boolean;
   onToggleOverlayVisible: () => void;
   onExitViewing: () => void;
@@ -39,6 +45,8 @@ interface ViewingControlsProps {
 export const ViewingControls: React.FC<ViewingControlsProps> = ({
   controlsOpen,
   onToggleControlsOpen,
+  viewingShowLyrics,
+  onToggleLyrics,
   viewingShowRuby,
   onToggleRuby,
   viewingShowRomaji,
@@ -53,11 +61,20 @@ export const ViewingControls: React.FC<ViewingControlsProps> = ({
   onResetViewingTransSize,
   blurEnabled,
   onToggleBlur,
+  backdropMotion,
+  onCycleBackdropMotion,
   overlayVisible,
   onToggleOverlayVisible,
   onExitViewing,
   t,
 }) => {
+  const motionLabel =
+    backdropMotion === "reactive"
+      ? t.viewingMotionReactive
+      : backdropMotion === "calm"
+        ? t.viewingMotionCalm
+        : t.viewingMotionLively;
+
   return (
     <>
       {/* Frameless Top Drag & Double-Click Maximize Strip */}
@@ -67,9 +84,10 @@ export const ViewingControls: React.FC<ViewingControlsProps> = ({
         onDoubleClick={() => getCurrentWindow().toggleMaximize().catch(() => {})}
       />
 
-      {/* Collapsible Top-Right Bar: single frosted glass capsule (replaces 13 separate blur surfaces) */}
-      <div className={`vm-corner-bar ${controlsOpen ? "open" : ""}`}>
-        <div className={`vm-corner-drawer ${controlsOpen ? "open" : ""}`}>
+      {/* Auto-hiding Top-Right Hover Zone: invisible when untouched, glides in on hover/open */}
+      <div className={`vm-corner-zone ${controlsOpen ? "open" : ""}`}>
+        <div className={`vm-corner-bar ${controlsOpen ? "open" : ""}`}>
+        <div inert={!controlsOpen} className={`vm-corner-drawer ${controlsOpen ? "open" : ""}`}>
           <button
             type="button"
             className={`vm-glass-btn ${viewingShowRuby ? "active" : ""}`}
@@ -148,6 +166,14 @@ export const ViewingControls: React.FC<ViewingControlsProps> = ({
           </button>
           <button
             type="button"
+            className={`vm-glass-btn ${backdropMotion !== "calm" ? "active" : ""}`}
+            title={t.viewingMotionTitle}
+            onClick={onCycleBackdropMotion}
+          >
+            {motionLabel}
+          </button>
+          <button
+            type="button"
             className={`vm-glass-btn ${overlayVisible ? "active" : ""}`}
             title={t.overlayToggleTitle}
             onClick={onToggleOverlayVisible}
@@ -162,6 +188,16 @@ export const ViewingControls: React.FC<ViewingControlsProps> = ({
           onClick={onToggleControlsOpen}
         >
           {controlsOpen ? <ChevronRight size={15} /> : <ChevronLeft size={15} />}
+        </button>
+        <button
+          type="button"
+          className={`vm-icon-btn ${viewingShowLyrics ? "active" : ""}`}
+          title={t.viewingToggleLyricsTitle}
+          aria-label={t.viewingToggleLyricsTitle}
+          aria-pressed={viewingShowLyrics}
+          onClick={onToggleLyrics}
+        >
+          <MessageSquareQuote size={14} />
         </button>
         <button
           type="button"
@@ -196,6 +232,7 @@ export const ViewingControls: React.FC<ViewingControlsProps> = ({
         >
           <X size={15} />
         </button>
+        </div>
       </div>
     </>
   );

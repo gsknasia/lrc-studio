@@ -74,6 +74,7 @@ pub fn load_settings(data_root: &Path) -> AppSettings {
         start_minimized_to_tray: false,
         close_action: "tray".to_string(),
         animation_fps_limit: 120,
+        gpu_preference: "primary".to_string(),
         overlay: OverlaySettings::default(),
     };
     for name in [

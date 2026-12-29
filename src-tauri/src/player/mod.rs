@@ -73,6 +73,25 @@ impl Default for ClockAnchor {
 }
 
 /// Lightweight player snapshot without cloning the multi-hundred-KB base64 cover art string.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct RecordingKey {
+    pub app_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+}
+
+impl From<&LightPlayerSnapshot> for RecordingKey {
+    fn from(snap: &LightPlayerSnapshot) -> Self {
+        Self {
+            app_id: snap.app_id.clone(),
+            title: snap.title.clone(),
+            artist: snap.artist.clone(),
+            album: snap.album.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LightPlayerSnapshot {
     pub connected: bool,
@@ -122,7 +141,17 @@ impl PlayerMonitor {
         }
     }
 
-    /// Return a lightweight snapshot without cloning `thumbnail_data_url` (zero heap churn per tick!).
+    // Check the live anchor before committing slow network work. The UI tick
+    // and the debounced track generation can both lag behind SMTC.
+    pub(crate) fn still_playing_track(
+        &self, app: &str, title: &str, artist: &str, album: &str,
+    ) -> bool {
+        let live = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
+        live.connected && !title.trim().is_empty() && live.app_id == app
+            && live.title == title && live.artist == artist && live.album == album
+    }
+
+    /// Read playback state without cloning the cover image.
     pub fn snapshot_light(&self) -> LightPlayerSnapshot {
         let guard = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
         let mut pos = guard.base_position_ms;
@@ -264,7 +293,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
                     .unwrap_or(false);
 
-                let (title, artist, album, thumb_ref) = session
+                let Ok((title, artist, album, thumb_ref)) = session
                     .TryGetMediaPropertiesAsync()
                     .and_then(|op| op.get())
                     .map(|props| {
@@ -276,8 +305,11 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                             .unwrap_or_default();
                         let th = props.Thumbnail().ok();
                         (t, a, al, th)
-                    })
-                    .unwrap_or_default();
+                    }) else {
+                        // A failed metadata read must not look like a track change.
+                        std::thread::sleep(Duration::from_millis(150));
+                        continue;
+                    };
 
                 let (new_cover_key, missing) = {
                     let g = anchor.lock().unwrap_or_else(|e| e.into_inner());
@@ -384,14 +416,29 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                         }
                         g.last_smtc_position_ms = smtc_pos_ms;
                         g.last_smtc_updated_ticks = updated_ticks;
-                    } else if has_timeline && smtc_timeline_updated {
-                        let extrapolated = extrapolate_from_ticks(
-                            smtc_pos_ms,
-                            updated_ticks,
-                            now_ticks,
-                            is_playing,
-                            end_ms,
-                        );
+                    } else if (has_timeline || confirmed_zero_seek(
+                        g.last_smtc_position_ms, prev_updated_ticks, updated_ticks,
+                    )) && smtc_timeline_updated {
+                        // Some players (notably NetEase Cloud Music 3.x) occasionally update
+                        // `Position` after a seek without refreshing `LastUpdatedTime`; in that
+                        // case extrapolating from the stale `updated_ticks` jumps far ahead.
+                        let stale_updated_ticks = smtc_pos_ms != g.last_smtc_position_ms
+                            && updated_ticks == prev_updated_ticks;
+                        let extrapolated = if stale_updated_ticks {
+                            if end_ms > 0 && smtc_pos_ms > end_ms {
+                                end_ms
+                            } else {
+                                smtc_pos_ms
+                            }
+                        } else {
+                            extrapolate_from_ticks(
+                                smtc_pos_ms,
+                                updated_ticks,
+                                now_ticks,
+                                is_playing,
+                                end_ms,
+                            )
+                        };
                         // SMTC timeline smoothing:
                         // - Ignore micro-jitter <= 65ms so monotonic 120fps clock stays silky smooth
                         // - Gently blend small 65..450ms drift (35% step) to avoid visible stutter
@@ -423,16 +470,8 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                             }
                             g.anchor_instant = now_inst;
                         } else {
-                            // Resume from frozen position (or fresh SMTC pos if available)
-                            if has_timeline {
-                                g.base_position_ms = extrapolate_from_ticks(
-                                    smtc_pos_ms,
-                                    updated_ticks,
-                                    now_ticks,
-                                    true,
-                                    end_ms,
-                                );
-                            }
+                            // A fresh timeline was already handled above. Reusing a stale
+                            // timestamp here would count time spent paused as playback.
                             g.anchor_instant = now_inst;
                         }
                     }
@@ -451,6 +490,11 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
             std::thread::sleep(Duration::from_millis(150));
         }
     }
+}
+
+// A zero position without EndTime can also be a failed timeline read.
+fn confirmed_zero_seek(previous_ms: u64, previous_ticks: i64, ticks: i64) -> bool {
+    previous_ms > 0 && previous_ticks > 0 && ticks > previous_ticks
 }
 
 fn extrapolate_from_ticks(
@@ -475,6 +519,51 @@ fn extrapolate_from_ticks(
     est
 }
 
+#[cfg(test)]
+mod timeline_tests {
+    use super::extrapolate_from_ticks;
+
+    #[test]
+    fn track_guard_distinguishes_releases_players_and_disconnects() {
+        let monitor = super::PlayerMonitor { anchor: Default::default() };
+        {
+            let mut live = monitor.anchor.lock().unwrap();
+            live.connected = true;
+            live.app_id = "qq".into();
+            live.title = "Song".into();
+            live.artist = "Band".into();
+            live.album = "Single".into();
+        }
+        assert!(monitor.still_playing_track("qq", "Song", "Band", "Single"));
+        assert!(!monitor.still_playing_track("qq", "Song", "Band", "Live"));
+        assert!(!monitor.still_playing_track("other", "Song", "Band", "Single"));
+        assert!(!monitor.still_playing_track("qq", "Next", "Band", "Single"));
+        monitor.anchor.lock().unwrap().connected = false;
+        assert!(!monitor.still_playing_track("qq", "Song", "Band", "Single"));
+    }
+
+    #[test]
+    fn zero_seek_needs_a_fresh_timestamp_when_duration_is_missing() {
+        assert!(super::confirmed_zero_seek(12_300, 100, 120));
+        assert!(!super::confirmed_zero_seek(12_300, 100, 100));
+        assert!(!super::confirmed_zero_seek(12_300, 100, 0));
+        assert!(!super::confirmed_zero_seek(0, 100, 120));
+    }
+
+    #[test]
+    fn extrapolate_handles_bounds_and_invalid_ticks() {
+        // Normal extrapolation
+        assert_eq!(extrapolate_from_ticks(10_000, 1_000_000, 21_000_000, true, 180_000), 12_000);
+        // Clamped to EndTime
+        assert_eq!(extrapolate_from_ticks(179_000, 1_000_000, 51_000_000, true, 180_000), 180_000);
+        // Paused or zero ticks does not extrapolate
+        assert_eq!(extrapolate_from_ticks(10_000, 1_000_000, 21_000_000, false, 180_000), 10_000);
+        assert_eq!(extrapolate_from_ticks(10_000, 0, 21_000_000, true, 180_000), 10_000);
+        // Bogus stale LastUpdatedTime (>10 min) ignored
+        assert_eq!(extrapolate_from_ticks(10_000, 1, 7_000_000_001, true, 0), 10_000);
+    }
+}
+
 #[cfg(windows)]
 fn read_smtc_thumbnail(
     tref: &windows::Storage::Streams::IRandomAccessStreamReference,
@@ -483,10 +572,7 @@ fn read_smtc_thumbnail(
 
     let stream = tref.OpenReadAsync().ok()?.get().ok()?;
     stream.Seek(0).ok()?;
-    let total_size = stream.Size().ok()? as usize;
-    if total_size == 0 || total_size > 6 * 1024 * 1024 {
-        return None;
-    }
+    let total_size = cover::stream_size(stream.Size().ok()?)?;
 
     let reader = DataReader::CreateDataReader(&stream).ok()?;
     let mut buf = vec![0u8; total_size];

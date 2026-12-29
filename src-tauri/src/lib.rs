@@ -1,6 +1,7 @@
 mod matching;
 pub mod annotator;
 pub mod commands;
+pub mod gpu;
 pub mod model;
 pub mod player;
 pub mod sources;
@@ -20,7 +21,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 
 use crate::commands::{
     apply_main_window_zoom, apply_overlay_window_state,
-    capture_overlay_geometry, restore_overlay_geometry, AppState,
+    save_window_settings, restore_overlay_geometry, AppState,
 };
 use crate::player::PlayerMonitor;
 use crate::storage::{default_data_root, load_settings};
@@ -30,6 +31,8 @@ pub fn run() {
     let data_root = default_data_root();
     let settings = load_settings(&data_root);
     let _ = std::fs::create_dir_all(&settings.lyrics_dir);
+    // Apply configured GPU renderer BEFORE Tauri initializes WebView2 environment.
+    gpu::apply_gpu_preference_env(&settings.gpu_preference);
 
     let player = Arc::new(PlayerMonitor::new(
         settings.preferred_player.clone(),
@@ -43,7 +46,7 @@ pub fn run() {
         player,
         http,
         current_song: Mutex::new(None),
-        last_loaded_track_key: Mutex::new(String::new()),
+        last_loaded_track_key: Mutex::default(),
         fetch_status: Mutex::new("idle".to_string()),
         track_generation: AtomicU64::new(0),
         last_internal_write_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
@@ -83,6 +86,7 @@ pub fn run() {
             commands::show_main_window,
             commands::set_main_window_zoom_override,
             commands::resolve_album_cover,
+            commands::cover_sample,
             commands::search_lyrics_online,
             commands::preview_search_candidate,
             commands::apply_search_candidate,
@@ -105,6 +109,8 @@ pub fn run() {
             commands::open_path_in_explorer,
             commands::open_search_log,
             commands::list_system_fonts,
+            commands::list_gpu_adapters,
+            commands::restart_app,
             commands::read_raw_companion_file,
             commands::save_raw_companion_file,
         ])
@@ -113,12 +119,10 @@ pub fn run() {
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     let state = app.state::<AppState>();
-                    let snapshot = {
-                        let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-                        capture_overlay_geometry(app, &mut guard);
-                        guard.clone()
-                    };
-                    let _ = storage::save_settings(&state.data_root, &snapshot);
+                    let snapshot = save_window_settings(app, &state, |_| Ok(())).unwrap_or_else(|err| {
+                        eprintln!("Window settings save failed: {err}");
+                        state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    });
                     if snapshot.close_action == "tray" {
                         api.prevent_close();
                         if window.hide().is_ok() {
@@ -259,12 +263,9 @@ pub fn run() {
                     }
                     "quit" => {
                         let state = app.state::<AppState>();
-                        let snapshot = {
-                            let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-                            capture_overlay_geometry(app, &mut guard);
-                            guard.clone()
-                        };
-                        let _ = storage::save_settings(&state.data_root, &snapshot);
+                        if let Err(err) = save_window_settings(app, &state, |_| Ok(())) {
+                            eprintln!("Window settings save failed: {err}");
+                        }
                         app.exit(0);
                     }
                     _ => {}
