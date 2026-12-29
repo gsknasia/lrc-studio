@@ -1,7 +1,7 @@
 use super::{window::read_geometry, AppState};
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -10,11 +10,15 @@ use tauri::{AppHandle, Manager};
 
 #[derive(Default, Clone)]
 pub struct WindowLifecycle {
+    hidden: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     moved: Arc<Mutex<Option<Instant>>>,
+    flushing: Arc<AtomicBool>,
 }
 
 impl WindowLifecycle {
+    pub fn hidden(&self) -> bool { self.hidden.load(Ordering::SeqCst) }
+    pub fn set_hidden(&self, hidden: bool) { self.hidden.store(hidden, Ordering::SeqCst); }
     pub fn transition(&self) -> u64 {
         self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
     }
@@ -23,6 +27,9 @@ impl WindowLifecycle {
     }
     pub fn geometry_changed(&self) {
         *self.moved.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+    pub fn clear_pending_geometry(&self) {
+        *self.moved.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     fn take_due(&self, now: Instant) -> bool {
         let mut last = self.moved.lock().unwrap_or_else(|e| e.into_inner());
@@ -36,25 +43,44 @@ impl WindowLifecycle {
 }
 
 pub fn flush_geometry_if_due(app: &AppHandle) {
-    let lifecycle = app.state::<WindowLifecycle>();
-    if !lifecycle.take_due(Instant::now()) {
+    let lifecycle = app.state::<WindowLifecycle>().inner().clone();
+    if lifecycle.flushing.load(Ordering::Acquire) || !lifecycle.take_due(Instant::now()) {
         return;
     }
-    let state = app.state::<AppState>();
-    let apply_geometry = read_geometry(app);
-    let mut settings = state.settings.lock().unwrap_or_else(|e| e.into_inner());
     if lifecycle
-        .moved
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some()
+        .flushing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
     {
         return;
     }
-    apply_geometry(&mut settings);
-    if let Err(err) = crate::storage::save_settings(&state.data_root, &settings) {
-        eprintln!("Overlay geometry save failed: {err}");
-    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        struct Reset(Arc<AtomicBool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset(lifecycle.flushing.clone());
+        let state = handle.state::<AppState>();
+        let apply_geometry = read_geometry(&handle);
+        let mut settings = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+        if lifecycle
+            .moved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return;
+        }
+        let mut next = settings.clone();
+        apply_geometry(&mut next);
+        match crate::storage::save_settings(&state.data_root, &next) {
+            Ok(()) => *settings = next,
+            Err(err) => eprintln!("Overlay geometry save failed: {err}"),
+        }
+    });
 }
 
 #[cfg(windows)]

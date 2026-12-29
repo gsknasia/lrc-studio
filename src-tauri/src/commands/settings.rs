@@ -1,21 +1,151 @@
-use std::path::Path;
+use std::path::{Component, Path};
 
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::commands::{
     apply_auto_start, apply_global_shortcut, apply_main_window_title, apply_main_window_zoom,
-    apply_overlay_window_state, apply_pinned_position, capture_overlay_geometry,
-    restore_overlay_geometry, save_window_settings, AppState, InitialStatePayload, OverlayInitialStatePayload,
+    apply_overlay_window_state, apply_pinned_position, emit_ui, read_geometry,
+    restore_overlay_geometry, save_window_settings, update_tray_menu_language, AppState,
+    InitialStatePayload, OverlayInitialStatePayload,
 };
 use crate::gpu::GpuAdapterInfo;
 use crate::model::{AppSettings, PlayerSnapshot};
 use crate::storage::{list_local_songs, save_settings};
+
+fn fallback_duration_ms(
+    connected: bool,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_ms: u64,
+    current_song: Option<&crate::model::LoadedSong>,
+) -> u64 {
+    if !connected || duration_ms > 0 {
+        return duration_ms;
+    }
+    if let Some(song) = current_song {
+        if song.meta.duration_ms > 0
+            && crate::matching::gate::local_match(title, artist, album, 0, &song.meta)
+        {
+            return song.meta.duration_ms;
+        }
+    }
+    0
+}
+
+fn sanitize_settings(next: &mut AppSettings, fallback: &AppSettings) {
+    next.ui_scale = if next.ui_scale.is_finite() {
+        next.ui_scale.clamp(0.85, 1.8)
+    } else {
+        fallback.ui_scale.clamp(0.85, 1.8)
+    };
+    next.overlay.bg_opacity = if next.overlay.bg_opacity.is_finite() {
+        next.overlay.bg_opacity.clamp(0.0, 1.0)
+    } else {
+        fallback.overlay.bg_opacity.clamp(0.0, 1.0)
+    };
+    if !matches!(next.animation_fps_limit, 0 | 30 | 60 | 90 | 120 | 240) {
+        next.animation_fps_limit = if matches!(fallback.animation_fps_limit, 0 | 30 | 60 | 90 | 120 | 240) {
+            fallback.animation_fps_limit
+        } else {
+            120
+        };
+    }
+}
+
+/// Three-way merge between `base` and `incoming` onto `live`, always preserving
+/// independently managed offsets and live overlay window geometry.
+pub(crate) fn merge_settings_patch(
+    live: &AppSettings,
+    base: Option<&AppSettings>,
+    incoming: &AppSettings,
+) -> AppSettings {
+    let mut merged = if let Some(base) = base {
+        let try_merge = || -> Option<AppSettings> {
+            let mut live_v = serde_json::to_value(live).ok()?;
+            let base_v = serde_json::to_value(base).ok()?;
+            let inc_v = serde_json::to_value(incoming).ok()?;
+            let live_obj = live_v.as_object_mut()?;
+            let base_obj = base_v.as_object()?;
+            let inc_obj = inc_v.as_object()?;
+
+            for (key, inc_val) in inc_obj {
+                if matches!(key.as_str(), "player_offsets" | "global_offset_ms") {
+                    continue;
+                }
+                if key == "overlay" {
+                    if let (Some(live_ov), Some(base_ov), Some(inc_ov)) = (
+                        live_obj.get_mut("overlay").and_then(|v| v.as_object_mut()),
+                        base_obj.get("overlay").and_then(|v| v.as_object()),
+                        inc_val.as_object(),
+                    ) {
+                        for (ok, ov_val) in inc_ov {
+                            if matches!(
+                                ok.as_str(),
+                                "window_x" | "window_y" | "window_width" | "window_height"
+                            ) {
+                                continue;
+                            }
+                            if base_ov.get(ok) != Some(ov_val) {
+                                live_ov.insert(ok.clone(), ov_val.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if base_obj.get(key) != Some(inc_val) {
+                    live_obj.insert(key.clone(), inc_val.clone());
+                }
+            }
+            serde_json::from_value(live_v).ok()
+        };
+        try_merge().unwrap_or_else(|| incoming.clone())
+    } else {
+        incoming.clone()
+    };
+    merged.player_offsets = live.player_offsets.clone();
+    merged.global_offset_ms = live.global_offset_ms;
+    merged.overlay.window_x = live.overlay.window_x;
+    merged.overlay.window_y = live.overlay.window_y;
+    merged.overlay.window_width = live.overlay.window_width;
+    merged.overlay.window_height = live.overlay.window_height;
+    sanitize_settings(&mut merged, live);
+    merged
+}
+
+fn validate_lyrics_dir(raw: &str) -> Result<(), String> {
+    let dir = Path::new(raw);
+    if !dir.is_absolute()
+        || dir.parent().is_none()
+        || dir.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("Choose an absolute lyrics directory, not a drive root".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let canon = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    if canon.parent().is_none() {
+        return Err("Choose an absolute lyrics directory, not a drive root".into());
+    }
+    std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    if !crate::storage::dir_is_writable(dir) {
+        return Err(format!("Cannot write to {}", dir.display()));
+    }
+    Ok(())
+}
 
 #[tauri::command]
 pub fn get_overlay_initial_state(state: State<'_, AppState>) -> OverlayInitialStatePayload {
     let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let snap = state.player.snapshot_light();
     let current_song = state.current_song.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let duration_ms = fallback_duration_ms(
+        snap.connected,
+        &snap.title,
+        &snap.artist,
+        &snap.album,
+        snap.duration_ms,
+        current_song.as_ref(),
+    );
     OverlayInitialStatePayload {
         settings,
         connected: snap.connected,
@@ -24,12 +154,12 @@ pub fn get_overlay_initial_state(state: State<'_, AppState>) -> OverlayInitialSt
         artist: snap.artist,
         is_playing: snap.is_playing,
         position_ms: snap.position_ms,
-        duration_ms: snap.duration_ms,
+        duration_ms,
         current_song,
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_gpu_adapters() -> Vec<GpuAdapterInfo> {
     crate::gpu::list_gpu_adapters()
 }
@@ -49,22 +179,19 @@ pub fn restart_app(
     app.restart()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_initial_state(state: State<'_, AppState>) -> InitialStatePayload {
     let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut player = state.player.snapshot();
     let current_song = state.current_song.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if player.connected && player.duration_ms == 0 {
-        if let Some(ref song) = current_song {
-            if song.meta.duration_ms > 0
-                && crate::matching::gate::local_match(
-                    &player.title, &player.artist, &player.album, 0, &song.meta,
-                )
-            {
-                player.duration_ms = song.meta.duration_ms;
-            }
-        }
-    }
+    player.duration_ms = fallback_duration_ms(
+        player.connected,
+        &player.title,
+        &player.artist,
+        &player.album,
+        player.duration_ms,
+        current_song.as_ref(),
+    );
     let fetch_status = state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let local_songs = list_local_songs(Path::new(&settings.lyrics_dir));
     InitialStatePayload {
@@ -76,92 +203,122 @@ pub fn get_initial_state(state: State<'_, AppState>) -> InitialStatePayload {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_player_snapshot(state: State<'_, AppState>) -> PlayerSnapshot {
     state.player.snapshot()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_settings(
     app: AppHandle,
     state: State<'_, AppState>,
-    mut new_settings: AppSettings,
-) -> Result<(), String> {
-    let previous = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let directory_changed = previous.lyrics_dir != new_settings.lyrics_dir;
-    if directory_changed {
-        let dir = Path::new(&new_settings.lyrics_dir);
-        if !dir.is_absolute() || dir.parent().is_none() {
-            return Err("Choose an absolute lyrics directory, not a drive root".into());
-        }
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        std::fs::read_dir(dir).map_err(|e| e.to_string())?;
-        if !crate::storage::dir_is_writable(dir) {
-            return Err(format!("Cannot write to {}", dir.display()));
-        }
+    base_settings: Option<AppSettings>,
+    new_settings: AppSettings,
+) -> Result<AppSettings, String> {
+    let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
+    let initial_live = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let preview = merge_settings_patch(&initial_live, base_settings.as_ref(), &new_settings);
+    let want_dir_change = initial_live.lyrics_dir != preview.lyrics_dir;
+    if want_dir_change {
+        validate_lyrics_dir(&preview.lyrics_dir)?;
     }
-    // Always preserve live overlay geometry first
-    capture_overlay_geometry(&app, &mut new_settings);
-    // If user selected bottom_center / top_center (or changed bottom_margin), snap immediately
-    if matches!(
-        new_settings.overlay.position_mode.as_str(),
-        "bottom_center" | "top_center"
-    ) {
-        if let Some(overlay) = app.get_webview_window("overlay") {
-            apply_pinned_position(
-                &overlay,
-                &new_settings.overlay.position_mode,
-                new_settings.overlay.bottom_margin,
-            );
-            capture_overlay_geometry(&app, &mut new_settings);
-        }
-    }
-    new_settings.ui_scale = new_settings.ui_scale.clamp(0.85, 1.8);
-    let startup_changed = previous.auto_start != new_settings.auto_start;
-    let shortcut_changed = previous.global_shortcut_enabled != new_settings.global_shortcut_enabled;
+
+    // Read live geometry outside `state.settings` lock. Never move the overlay before persistence succeeds.
+    let apply_geo = read_geometry(&app);
+
+    let (shortcut_changed, want_shortcut, prev_shortcut) = {
+        let live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let candidate = merge_settings_patch(&live, base_settings.as_ref(), &new_settings);
+        (
+            live.global_shortcut_enabled != candidate.global_shortcut_enabled,
+            candidate.global_shortcut_enabled,
+            live.global_shortcut_enabled,
+        )
+    };
     if shortcut_changed {
-        apply_global_shortcut(&app, new_settings.global_shortcut_enabled)?;
+        apply_global_shortcut(&app, want_shortcut)?;
     }
-    // A player offset update may have completed during directory validation.
-    let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-    new_settings.player_offsets = live.player_offsets.clone();
-    new_settings.global_offset_ms = live.global_offset_ms;
-    let persist = || -> Result<(), String> {
-        if startup_changed {
-            apply_auto_start(new_settings.auto_start)?;
+
+    let (saved, directory_changed, language_changed, pin_changed) = {
+        let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidate = merge_settings_patch(&live, base_settings.as_ref(), &new_settings);
+        apply_geo(&mut candidate);
+        if shortcut_changed {
+            candidate.global_shortcut_enabled = want_shortcut;
         }
-        if let Err(err) = save_settings(&state.data_root, &new_settings) {
+        let dir_changed = live.lyrics_dir != candidate.lyrics_dir;
+        let startup_changed = live.auto_start != candidate.auto_start;
+        let prev_auto_start = live.auto_start;
+        let lang_changed = live.language != candidate.language;
+        let pinned_changed = live.overlay.position_mode != candidate.overlay.position_mode
+            || live.overlay.bottom_margin != candidate.overlay.bottom_margin;
+
+        let persist = || -> Result<(), String> {
             if startup_changed {
-                apply_auto_start(previous.auto_start)?;
+                apply_auto_start(candidate.auto_start)?;
+            }
+            if let Err(err) = save_settings(&state.data_root, &candidate) {
+                if startup_changed {
+                    if let Err(rb) = apply_auto_start(prev_auto_start) {
+                        eprintln!("Auto-start rollback failed: {rb}");
+                    }
+                }
+                return Err(err);
+            }
+            Ok(())
+        };
+
+        if let Err(err) = persist() {
+            drop(live);
+            if shortcut_changed {
+                if let Err(rb) = apply_global_shortcut(&app, prev_shortcut) {
+                    eprintln!("Global shortcut rollback failed: {rb}");
+                }
             }
             return Err(err);
         }
-        Ok(())
+
+        *live = candidate.clone();
+        (candidate, dir_changed, lang_changed, pinned_changed)
     };
-    if let Err(err) = persist() {
-        drop(live);
-        if shortcut_changed {
-            apply_global_shortcut(&app, previous.global_shortcut_enabled)?;
-        }
-        return Err(err);
-    }
-    *live = new_settings.clone();
-    drop(live);
+
     state
         .player
-        .set_preferences(new_settings.preferred_player.clone(), new_settings.force_smtc_seek);
-    apply_main_window_zoom(&app, &new_settings);
-    apply_main_window_title(&app, &new_settings);
-    apply_overlay_window_state(&app, &new_settings);
-    if directory_changed {
-        state.track_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "idle".into();
-        let _ = app.emit("song-status", "idle");
-        crate::commands::broadcast_library_and_song(&app, &state, None);
-        *state.last_loaded_track_key.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        .set_preferences(saved.preferred_player.clone(), saved.force_smtc_seek);
+    apply_main_window_zoom(&app, &saved);
+    apply_main_window_title(&app, &saved);
+    if language_changed {
+        update_tray_menu_language(&app, &saved.language);
     }
-    let _ = app.emit("settings-updated", &new_settings);
-    Ok(())
+    if pin_changed
+        && matches!(
+            saved.overlay.position_mode.as_str(),
+            "bottom_center" | "top_center"
+        )
+    {
+        if let Some(overlay) = app.get_webview_window("overlay") {
+            apply_pinned_position(
+                &overlay,
+                &saved.overlay.position_mode,
+                saved.overlay.bottom_margin,
+            );
+        }
+    }
+    apply_overlay_window_state(&app, &saved);
+    if directory_changed {
+        state
+            .track_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "idle".into();
+        emit_ui(&app, "song-status", "idle");
+        crate::commands::broadcast_library_and_song(&app, &state, None);
+        *state
+            .last_loaded_track_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+    emit_ui(&app, "settings-updated", &saved);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -171,7 +328,7 @@ pub fn toggle_overlay_lock(app: AppHandle, state: State<'_, AppState>) -> Result
         Ok(())
     })?;
     apply_overlay_window_state(&app, &updated);
-    let _ = app.emit("settings-updated", &updated);
+    emit_ui(&app, "settings-updated", &updated);
     Ok(updated.overlay.locked)
 }
 
@@ -180,15 +337,63 @@ pub fn toggle_overlay_visible(app: AppHandle, state: State<'_, AppState>) -> Res
     set_overlay_visibility(app, state, None)
 }
 
-pub fn set_overlay_visibility(app: AppHandle, state: State<'_, AppState>, visible: Option<bool>) -> Result<bool, String> {
+pub fn set_overlay_visibility(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    visible: Option<bool>,
+) -> Result<bool, String> {
     let updated = save_window_settings(&app, &state, |next| {
         next.overlay.visible = visible.unwrap_or(!next.overlay.visible);
         Ok(())
     })?;
-    apply_overlay_window_state(&app, &updated);
     if updated.overlay.visible {
         restore_overlay_geometry(&app, &updated);
     }
-    let _ = app.emit("settings-updated", &updated);
+    apply_overlay_window_state(&app, &updated);
+    emit_ui(&app, "settings-updated", &updated);
     Ok(updated.overlay.visible)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::UiTheme;
+    use crate::storage::load_settings;
+
+    #[test]
+    fn three_way_merge_preserves_concurrent_overlay_and_offsets_and_clamps_values() {
+        let base = load_settings(Path::new("nonexistent-test-dir"));
+        let mut live = base.clone();
+        live.overlay.locked = true;
+        live.overlay.visible = false;
+        live.overlay.window_x = Some(320);
+        live.player_offsets.qqmusic = 250;
+
+        let mut incoming = base.clone();
+        incoming.ui_theme = UiTheme::Light;
+        incoming.ui_scale = 9.0;
+        incoming.overlay.bg_opacity = 2.5;
+        incoming.animation_fps_limit = 77;
+        incoming.overlay.font_size = 42;
+        // Stale snapshot still has locked=false, visible=true, qqmusic=0
+
+        let merged = merge_settings_patch(&live, Some(&base), &incoming);
+        assert_eq!(merged.ui_theme, UiTheme::Light);
+        assert_eq!(merged.ui_scale, 1.8);
+        assert_eq!(merged.overlay.bg_opacity, 1.0);
+        assert_eq!(merged.animation_fps_limit, live.animation_fps_limit);
+        assert_eq!(merged.overlay.font_size, 42);
+        // Concurrent fields from `live` must survive intact.
+        assert!(merged.overlay.locked);
+        assert!(!merged.overlay.visible);
+        assert_eq!(merged.overlay.window_x, Some(320));
+        assert_eq!(merged.player_offsets.qqmusic, 250);
+    }
+
+    #[test]
+    fn lyrics_dir_validation_rejects_parent_traversal_and_drive_roots() {
+        assert!(validate_lyrics_dir("relative/lyrics").is_err());
+        assert!(validate_lyrics_dir("C:\\").is_err());
+        assert!(validate_lyrics_dir("C:\\foo\\..").is_err());
+    }
 }

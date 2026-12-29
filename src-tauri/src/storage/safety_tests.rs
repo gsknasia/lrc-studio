@@ -291,7 +291,7 @@ fn import_replaces_embedded_offset_without_losing_calibration() {
     for (tag, expected, base) in [
         (Some(175), 175, 175),
         (Some(-50), 50, -50),
-        (None, 50, -50),
+        (None, 100, 0),
         (Some(0), 100, 0),
     ] {
         meta.embedded_offset_ms = tag;
@@ -302,7 +302,7 @@ fn import_replaces_embedded_offset_without_losing_calibration() {
         assert_eq!(loaded.meta.offset_ms, expected);
         assert_eq!(
             parse_lrc(&fs::read_to_string(&path).unwrap()).offset_ms,
-            Some(base)
+            tag.map(|_| base)
         );
         if tag == Some(175) {
             update_song_offset(&dir, 275).unwrap();
@@ -477,4 +477,165 @@ fn theme_and_force_seek_are_opt_in_for_existing_settings() {
         assert_eq!(loaded.ui_theme, settings.ui_theme);
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stale_index_title_and_mixed_case_import_use_the_same_folder() {
+    let root = fixture("renamed");
+    let dir = create_no_lyrics_song(&root, "Before", "Artist", "", 0).unwrap();
+    let path = dir.join(META_FILE);
+    let mut meta = load_song_from_folder(&dir).unwrap().meta;
+    meta.title = "After".into();
+    fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    assert_eq!(find_local_song_folder(&root, "Artist", "After"), Some(dir.clone()));
+    assert_eq!(create_no_lyrics_song(&root, "after", "artist", "", 0).unwrap(), dir);
+    assert_eq!(list_local_songs(&root).len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn migration_preserves_invalid_metadata_and_derives_offset_from_lyrics() {
+    let root = fixture("legacy");
+    let broken = root.join("Credit - Broken");
+    let good = root.join("Credit - Song");
+    for dir in [&good, &broken] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join(LYRIC_FILE), "[offset:-25]\n[00:01.000]line").unwrap();
+    }
+    fs::write(broken.join(META_FILE), "{").unwrap();
+    ensure_numbered_folders(&root);
+    assert_eq!(fs::read_to_string(broken.join(META_FILE)).unwrap(), "{");
+    let songs = list_local_songs(&root);
+    let meta = songs.iter().find(|s| s.title == "Song").unwrap();
+    assert_eq!((meta.offset_ms, meta.embedded_offset_ms), (-25, Some(-25)));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn raw_save_reconciles_external_offset_and_lyric_type() {
+    let root = fixture("raw-calibration");
+    let folder = create_no_lyrics_song(&root, "Song", "Artist", "", 0).unwrap();
+    let file = folder.join(LYRIC_FILE);
+    let original = "[offset:100]\n[00:01.000]a";
+    fs::write(&file, original).unwrap();
+    update_song_offset(&folder, 150).unwrap();
+    let edited = "[offset:500]\n[00:01.000]a";
+    fs::write(&file, edited).unwrap();
+    save_checked(&file, edited, "[offset:500]\n[00:01.000]b").unwrap();
+    let meta = load_song_from_folder(&folder).unwrap().meta;
+    assert_eq!((meta.offset_ms, meta.embedded_offset_ms), (550, Some(500)));
+    let index: BTreeMap<String, LibraryIndexEntry> =
+        serde_json::from_slice(&fs::read(root.join(INDEX_FILE)).unwrap()).unwrap();
+    assert!(matches!(index["00001"].lyric_type, crate::model::LyricType::Line));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn corrupt_settings_survive_repeated_geometry_saves() {
+    let root = fixture("quarantine");
+    let config = load_settings(&root);
+    fs::write(root.join("settings.json"), [0xff, 0x80]).unwrap();
+    for _ in 0..5 { save_settings(&root, &config).unwrap(); }
+    let copy = fs::read_dir(&root).unwrap().flatten().find(|e|
+        e.file_name().to_string_lossy().starts_with("settings.json.corrupt-")).unwrap();
+    assert_eq!(fs::read(copy.path()).unwrap(), [0xff, 0x80]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stale_probe_and_parallel_dictionary_updates() {
+    let root = fixture("dictionary");
+    fs::write(root.join(format!(".lrcstudio_write_probe_{}.tmp", std::process::id())), "hold").unwrap();
+    assert!(dir_is_writable(&root));
+    std::thread::scope(|scope| {
+        for surface in ["花", "月", "風", "桜"] {
+            let root = &root;
+            scope.spawn(move || upsert_custom_reading(root, surface, surface).unwrap());
+        }
+    });
+    let dict = load_custom_readings(&root);
+    for surface in ["花", "月", "風", "桜"] { assert_eq!(dict[surface], surface); }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_import_without_translation_does_not_allocate_a_folder() {
+    let root = fixture("failed-import");
+    let dir = create_no_lyrics_song(&root, "First", "A", "", 0).unwrap();
+    let mut meta = load_song_from_folder(&dir).unwrap().meta;
+    meta.title = "Second".into();
+    assert!(save_bundle(&root, &mut meta, &parse_lrc("[00:01.00]a").lines,
+        SaveMode::Import {trans: true, roma: false}).is_err());
+    assert!(!root.join("00002").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn atomic_ruby_and_roma_rolls_back_when_second_file_is_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = fixture("ruby-roma-atomic");
+    let dir = create_no_lyrics_song(&root, "Song", "Artist", "", 0).unwrap();
+    fs::write(dir.join(LYRIC_FILE), "[00:01.000]漢字\n").unwrap();
+    fs::write(dir.join(RUBY_FILE), "[00:01.000]{漢字|ふるい}\n").unwrap();
+    fs::write(dir.join(ROMA_FILE), "[00:01.000]furui\n").unwrap();
+
+    let mut lines = parse_lrc("[00:01.000]漢字\n").lines;
+    lines[0].rubies.push(crate::model::RubySpan {
+        char_start: 0,
+        char_end: 2,
+        base: "漢字".into(),
+        reading: "かんじ".into(),
+    });
+    lines[0].romaji = Some("kanji".into());
+
+    let hold = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(dir.join(ROMA_FILE))
+        .unwrap();
+    assert!(save_ruby_and_roma_files(&dir, &lines, true, true).is_err());
+    drop(hold);
+    assert_eq!(
+        fs::read_to_string(dir.join(RUBY_FILE)).unwrap(),
+        "[00:01.000]{漢字|ふるい}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(ROMA_FILE)).unwrap(),
+        "[00:01.000]furui\n"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn elrc_roundtrip_strips_header_newlines_and_preserves_word_pauses() {
+    let mut song = parse_lrc("[00:01.000]<00:01.000>A<00:01.300><00:02.000>B<00:02.500>\n");
+    let mut meta = crate::model::SongMeta {
+        title: "Line1\nLine2".into(),
+        artist: "Art\rist".into(),
+        album: "Alb\r\num".into(),
+        duration_ms: 0,
+        source: "local".into(),
+        source_id: None,
+        offset_ms: 0,
+        embedded_offset_ms: None,
+        lyric_type: crate::model::LyricType::Verbatim,
+        folder_name: "00001".into(),
+        song_number: Some(1),
+        updated_at: String::new(),
+        cover_url: None,
+        no_lyrics: false,
+    };
+    let serialized = crate::model::lrc::serialize_elrc(&meta, &song.lines);
+    assert!(serialized.contains("[ti:Line1 Line2]\n"));
+    assert!(serialized.contains("[ar:Art ist]\n"));
+    let reparsed = parse_lrc(&serialized);
+    assert_eq!(reparsed.lines.len(), 1);
+    assert_eq!(reparsed.lines[0].words.len(), 2);
+    assert_eq!(reparsed.lines[0].words[0].duration_ms, 300);
+    assert_eq!(reparsed.lines[0].words[1].start_ms, 2000);
+    assert_eq!(reparsed.lines[0].words[1].duration_ms, 500);
+    meta.title = "ok".into();
+    song.lines.clear();
+    let _ = (meta, song);
 }

@@ -48,8 +48,10 @@ pub fn run() {
         current_song: Mutex::new(None),
         last_loaded_track_key: Mutex::default(),
         fetch_status: Mutex::new("idle".to_string()),
+        settings_update: Default::default(),
+        calibration: Default::default(),
         track_generation: AtomicU64::new(0),
-        last_internal_write_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
+        last_internal_write_at: Mutex::new(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)),
         main_zoom_override: Mutex::new(None),
     };
 
@@ -86,7 +88,15 @@ pub fn run() {
             commands::show_main_window,
             commands::set_main_window_zoom_override,
             commands::resolve_album_cover,
+            commands::search_covers_online,
+            commands::probe_cover_resolutions,
             commands::cover_sample,
+            commands::get_cached_cover,
+            commands::download_best_cover,
+            commands::apply_manual_cover,
+            commands::clear_track_cover_cache,
+            commands::get_cover_cache_stats,
+            commands::clear_cover_cache,
             commands::search_lyrics_online,
             commands::preview_search_candidate,
             commands::apply_search_candidate,
@@ -141,6 +151,8 @@ pub fn run() {
                         }
                     }
                     WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                        if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0)
+                            || window.is_minimized().unwrap_or(false) { return; }
                         app.state::<commands::WindowLifecycle>().geometry_changed();
                         if matches!(event, WindowEvent::Resized(_)) {
                             let state = app.state::<AppState>();
@@ -153,6 +165,19 @@ pub fn run() {
                         }
                     }
                     _ => {}
+                }
+            }
+        })
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                let app = webview.app_handle();
+                if let Some(state) = app.try_state::<AppState>() {
+                    *state.main_zoom_override.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let cfg = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    apply_main_window_zoom(app, &cfg);
+                }
+                if app.state::<commands::WindowLifecycle>().hidden() {
+                    commands::suspend_main_webview(app);
                 }
             }
         })
@@ -177,7 +202,7 @@ pub fn run() {
                 let start_minimized = current_settings.start_minimized_to_tray
                     || std::env::args().any(|a| a == "--minimized");
                 if start_minimized {
-                    commands::suspend_main_webview(&handle);
+                    handle.state::<commands::WindowLifecycle>().set_hidden(true);
                 } else if let Some(main_win) = handle.get_webview_window("main") {
                     let _ = main_win.show();
                     let _ = main_win.set_focus();
@@ -187,46 +212,27 @@ pub fn run() {
             };
 
             // 2. Register global shortcut Ctrl+Shift+L for toggling overlay click-through lock
-            if handle.state::<AppState>().settings.lock().unwrap_or_else(|e| e.into_inner()).global_shortcut_enabled {
-                let _ = app.global_shortcut().register(lock_shortcut);
+            let want_shortcut = handle
+                .state::<AppState>()
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .global_shortcut_enabled;
+            if want_shortcut {
+                if let Err(err) = app.global_shortcut().register(lock_shortcut) {
+                    eprintln!("Startup global shortcut registration failed: {err}");
+                    handle
+                        .state::<AppState>()
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .global_shortcut_enabled = false;
+                }
             }
 
             // 3. Build System Tray (localized to configured or OS UI language)
             let (lbl_show, lbl_overlay, lbl_lock, lbl_dir, lbl_quit, lbl_tip) =
-                match commands::resolve_effective_locale(&init_lang) {
-                    "zh-Hans" => (
-                        "显示主窗口",
-                        "显示 / 隐藏桌面歌词",
-                        "锁定 / 解锁桌面歌词 (Ctrl+Shift+L)",
-                        "打开本地歌词目录",
-                        "退出 LrcStudio",
-                        "LrcStudio",
-                    ),
-                    "zh-Hant" => (
-                        "顯示主視窗",
-                        "顯示 / 隱藏桌面歌詞",
-                        "鎖定 / 解鎖桌面歌詞 (Ctrl+Shift+L)",
-                        "開啟本機歌詞目錄",
-                        "結束 LrcStudio",
-                        "LrcStudio",
-                    ),
-                    "ja" => (
-                        "メイン画面を表示",
-                        "デスクトップ歌詞の表示 / 非表示",
-                        "クリックスルー切替 (Ctrl+Shift+L)",
-                        "歌詞フォルダを開く",
-                        "LrcStudio を終了",
-                        "LrcStudio",
-                    ),
-                    _ => (
-                        "Show Main Window",
-                        "Show / Hide Desktop Lyrics",
-                        "Toggle Click-Through Lock (Ctrl+Shift+L)",
-                        "Open Lyrics Folder",
-                        "Quit LrcStudio",
-                        "LrcStudio",
-                    ),
-                };
+                commands::tray_labels(&init_lang);
             let show_main = MenuItem::with_id(app, "show_main", lbl_show, true, None::<&str>)?;
             let toggle_overlay =
                 MenuItem::with_id(app, "toggle_overlay", lbl_overlay, true, None::<&str>)?;
@@ -238,6 +244,13 @@ pub fn run() {
                 app,
                 &[&show_main, &toggle_overlay, &toggle_lock, &open_dir, &quit],
             )?;
+            app.manage(commands::TrayMenuState {
+                show_main: show_main.clone(),
+                toggle_overlay: toggle_overlay.clone(),
+                toggle_lock: toggle_lock.clone(),
+                open_dir: open_dir.clone(),
+                quit: quit.clone(),
+            });
 
             let mut tray_builder = TrayIconBuilder::with_id("lrc-studio-tray")
                 .tooltip(lbl_tip)
@@ -259,7 +272,7 @@ pub fn run() {
                     "open_dir" => {
                         let state = app.state::<AppState>();
                         let dir = state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone();
-                        let _ = commands::open_path_in_explorer(dir);
+                        let _ = commands::open_path_in_explorer(state, dir);
                     }
                     "quit" => {
                         let state = app.state::<AppState>();

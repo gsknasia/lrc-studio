@@ -48,6 +48,22 @@ pub fn simplify_symbols(input: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Normalize album names for cross-platform matching (Apple Music `- Single` / `- EP`,
+/// zero-width spaces, `(feat. ...)`, punctuation/case), while keeping edition tags such
+/// as `(Deluxe)` distinct so different editions are never conflated.
+pub fn normalize_album_key(album: &str) -> String {
+    static RELEASE_TYPE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\s*[-–—]\s*(?:single|ep)|\s*[\(\[（【]\s*(?:single|ep)\s*[\)\]）】])+\s*$")
+            .unwrap()
+    });
+    let cleaned_zw: String = album
+        .chars()
+        .filter(|c| !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        .collect();
+    let stripped = RELEASE_TYPE_RE.replace(cleaned_zw.trim(), "");
+    normalize_key(&clean_title_for_search(&stripped))
+}
+
 /// Normalize text for fuzzy title/artist/album comparison.
 pub fn normalize_key(s: &str) -> String {
     s.to_lowercase()

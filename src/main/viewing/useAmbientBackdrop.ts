@@ -296,22 +296,44 @@ export function useAmbientBackdrop(
       // Drive the smooth crossfade even if playback is currently paused
       if (hadPrev && !reduceMotion) {
         const stepFade = (ts: number) => {
-          if (cancelled || !prevArtRef.current) return;
+          fadeRaf = 0;
+          if (cancelled || !prevArtRef.current || document.hidden) return;
           paintComposite(ts, motionRef.current, 0.25, false);
           if (ts - startNow < CROSSFADE_MS + 60) {
             fadeRaf = requestAnimationFrame(stepFade);
           }
         };
-        fadeRaf = requestAnimationFrame(stepFade);
+        if (!document.hidden) {
+          fadeRaf = requestAnimationFrame(stepFade);
+        }
       }
     };
+    const onVisibility = () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        if (fadeRaf) {
+          cancelAnimationFrame(fadeRaf);
+          fadeRaf = 0;
+        }
+      } else if (currentArtRef.current) {
+        paintComposite(performance.now(), motionRef.current, 0.25, false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     img.onerror = () => {
-      if (!cancelled && !currentArtRef.current) setBgReady(false);
+      if (cancelled) return;
+      disposeArtwork(currentArtRef.current);
+      currentArtRef.current = null;
+      disposeArtwork(prevArtRef.current);
+      prevArtRef.current = null;
+      fadeStartRef.current = 0;
+      setBgReady(false);
     };
     img.src = coverSrc;
 
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibility);
       if (fadeRaf) cancelAnimationFrame(fadeRaf);
       img.onload = null;
       img.onerror = null;

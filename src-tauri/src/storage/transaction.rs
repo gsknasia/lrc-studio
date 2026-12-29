@@ -5,7 +5,100 @@ use std::{
     sync::Mutex,
 };
 
-pub(super) static WRITER: Mutex<()> = Mutex::new(());
+// Serialize only naming and migration decisions, never configuration writes.
+pub(super) static ALLOCATOR: Mutex<()> = Mutex::new(());
+pub(crate) static WRITER: Mutex<()> = Mutex::new(());
+
+#[cfg(windows)]
+fn is_windows_name_surrogate_reparse_point(path: &Path) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct Win32FindDataW {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        file_size_high: u32,
+        file_size_low: u32,
+        reserved0: u32,
+        reserved1: u32,
+        file_name: [u16; 260],
+        alternate_file_name: [u16; 14],
+    }
+
+    extern "system" {
+        fn FindFirstFileW(file_name: *const u16, find_file_data: *mut Win32FindDataW) -> isize;
+        fn FindClose(handle: isize) -> i32;
+    }
+
+    // `FindFirstFileW` rejects trailing directory separators (except drive roots).
+    let raw = path.as_os_str();
+    let trimmed_str = raw.to_string_lossy();
+    let stripped = trimmed_str.trim_end_matches(['\\', '/']);
+    let query: Vec<u16> = if stripped.is_empty() || stripped.ends_with(':') {
+        return false;
+    } else {
+        OsStr::new(stripped).encode_wide().chain(Some(0)).collect()
+    };
+
+    unsafe {
+        let mut data: Win32FindDataW = std::mem::zeroed();
+        let handle = FindFirstFileW(query.as_ptr(), &mut data);
+        if handle == -1 {
+            return false;
+        }
+        FindClose(handle);
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        (data.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            && matches!(
+                data.reserved0,
+                IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+            )
+    }
+}
+
+fn linked(path: &Path, md: &fs::Metadata) -> bool {
+    if md.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Only reject actual symlinks & NTFS junctions; allow OneDrive Files On-Demand
+        // (`IO_REPARSE_TAG_CLOUD_*`), WOF, and Dedup reparse points.
+        if (md.file_attributes() & 0x400) != 0 {
+            return is_windows_name_surrogate_reparse_point(path);
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub(crate) fn safe_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|md| md.is_dir() && !linked(path, &md))
+}
+
+pub(crate) fn ensure_regular(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.is_file() && !linked(path, &md) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+        _ => Err(format!("Not a regular file: {}", path.display())),
+    }
+}
 
 pub fn atomic_write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
     let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
@@ -31,10 +124,15 @@ impl Drop for Temp {
 
 fn stage(path: &Path, data: &[u8]) -> io::Result<Temp> {
     static ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = sibling(path, &format!(".{}.{id}.tmp", std::process::id()));
-    let mut f = fs::File::create_new(&tmp)?;
-    let guard = Temp(tmp);
+    let (mut f, guard) = loop {
+        let id = ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = sibling(path, &format!(".{}.{id}.tmp", std::process::id()));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (file, Temp(tmp)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
     let result = f.write_all(data).and_then(|_| f.sync_all());
     drop(f);
     result?;
@@ -48,6 +146,7 @@ pub(super) fn has_pending(dir: &Path) -> bool {
 }
 
 fn optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    ensure_regular(path).map_err(io::Error::other)?;
     match fs::read(path) {
         Ok(data) => Ok(Some(data)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -95,7 +194,10 @@ fn song_file(name: &str) -> bool {
 
 // A journal left behind means the bundle never committed. Recovery is idempotent.
 // Never undo an unrelated edit made by another program after a crash.
-pub(super) fn recover(dir: &Path) -> io::Result<()> {
+pub(crate) fn recover(dir: &Path) -> io::Result<()> {
+    if !safe_dir(dir) {
+        return Err(io::Error::other(format!("Unsafe directory: {}", dir.display())));
+    }
     let marker = dir.join(JOURNAL);
     let Some(raw) = optional(&marker)? else {
         return Ok(());
@@ -112,7 +214,7 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
         let path = dir.join(&change.name);
         let current = optional(&path)?;
         let old = if change.existed {
-            Some(fs::read(sibling(&path, ".bak"))?)
+            Some(optional(&sibling(&path, ".bak"))?.ok_or_else(|| io::Error::other("Missing rollback backup"))?)
         } else {
             None
         };
@@ -141,7 +243,7 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
 }
 
 // Caller holds WRITER. A single file needs only an atomic rename.
-pub(super) fn commit(files: &[(PathBuf, &[u8])]) -> io::Result<()> {
+pub(crate) fn commit(files: &[(PathBuf, &[u8])]) -> io::Result<()> {
     let Some((first, _)) = files.first() else {
         return Ok(());
     };
@@ -204,4 +306,22 @@ pub(super) fn commit(files: &[(PathBuf, &[u8])]) -> io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+pub(super) fn clean_abandoned_stages(dir: &Path) {
+    if !safe_dir(dir) || has_pending(dir) { return; }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().and_then(|s| s.strip_suffix(".tmp")) else { continue };
+        let mut parts = name.rsplitn(3, '.');
+        let Some(_id) = parts.next().and_then(|s| s.parse::<u64>().ok()) else { continue };
+        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if pid == std::process::id() || !parts.next().is_some_and(song_file) { continue; }
+        let Ok(md) = fs::symlink_metadata(entry.path()) else { continue };
+        let Some(age) = md.modified().ok().and_then(|v| v.elapsed().ok()) else { continue };
+        if md.is_file() && !linked(&entry.path(), &md) && age.as_secs() > 7 * 86400 {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }

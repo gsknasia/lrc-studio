@@ -123,8 +123,11 @@ pub fn parse_inline_ruby_expr(expr: &str) -> Result<(String, Vec<RubySpan>), Str
 /// Parse `[mm:ss.xxx]...` pairs for `ruby.lrc` WITHOUT trimming leading/trailing spaces of the lyric body
 /// (preserving exact Unicode character positions for verbatim lines).
 fn parse_ruby_companion_lrc(input: &str) -> Vec<(u64, String)> {
+    static TS_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\](.*)$").unwrap()
+    });
     let input = input.trim_start_matches('\u{feff}');
-    let ts_re = Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\](.*)$").unwrap();
+    let ts_re = &*TS_RE;
     let mut pairs = Vec::new();
     for raw in input.lines() {
         let line = raw.trim_end_matches('\r');
@@ -175,13 +178,12 @@ pub fn apply_ruby_lrc_strict(lines: &mut [LyricLine], ruby_lrc_content: &str) {
                     let line_chars: Vec<char> = line.text.chars().collect();
                     let mut ok = true;
                     for r in &mut rubies {
-                        let new_start =
-                            (r.char_start as isize - lead_rec as isize + lead_line as isize)
-                                as usize;
-                        let new_end =
-                            (r.char_end as isize - lead_rec as isize + lead_line as isize) as usize;
-                        if new_end <= line_chars.len()
-                            && line_chars[new_start..new_end].iter().collect::<String>() == r.base
+                        let shift = |i: usize| i.checked_add(lead_line)?.checked_sub(lead_rec);
+                        let (Some(new_start), Some(new_end)) = (shift(r.char_start), shift(r.char_end)) else {
+                            ok = false;
+                            break;
+                        };
+                        if line_chars.get(new_start..new_end).is_some_and(|span| span.iter().copied().eq(r.base.chars()))
                         {
                             r.char_start = new_start;
                             r.char_end = new_end;
@@ -220,5 +222,15 @@ pub fn apply_ruby_lrc_strict(lines: &mut [LyricLine], ruby_lrc_content: &str) {
                 };
             }
         }
+    }
+}
+
+#[test]
+fn ruby_over_trimmed_whitespace_is_a_mismatch() {
+    for raw in ["{ 漢字|かんじ}", "{ 漢|かん}字"] {
+        let mut lines = crate::model::lrc::parse_lrc("[00:01.000]漢字").lines;
+        apply_ruby_lrc_strict(&mut lines, &format!("[00:01.000]{raw}"));
+        assert!(matches!(lines[0].ruby_status, RubyValidationStatus::Mismatch { .. }));
+        assert!(lines[0].rubies.is_empty());
     }
 }

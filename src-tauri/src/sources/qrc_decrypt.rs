@@ -318,22 +318,41 @@ pub fn qmc1_decrypt(data: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+const MAX_QRC_BYTES: usize = 4 * 1024 * 1024;
+const MAX_XML_BYTES: u64 = 16 * 1024 * 1024;
+
+fn bounded_xml(input: impl Read, limit: u64) -> Option<String> {
+    let mut xml = String::new();
+    let size = input.take(limit + 1).read_to_string(&mut xml).ok()?;
+    if size == 0 || size as u64 > limit { return None; }
+    Some(xml)
+}
+
+#[test]
+fn reject_expanded_lyrics_over_budget() {
+    assert_eq!(bounded_xml(&b"abc"[..], 3).as_deref(), Some("abc"));
+    assert!(bounded_xml(std::io::repeat(b'a'), 8).is_none());
+}
+
 fn try_3des_zlib(data: &[u8]) -> Option<String> {
     let aligned_len = (data.len() / 8) * 8;
     if aligned_len < 8 {
         return None;
     }
-    let decrypted = tripledes_decrypt_blocks(&data[..aligned_len]);
-    let mut decoder = ZlibDecoder::new(decrypted.as_slice());
-    let mut xml = String::new();
-    if decoder.read_to_string(&mut xml).is_ok() && !xml.is_empty() {
-        return Some(xml.trim_start_matches('\u{feff}').to_string());
+    // Check the RFC 1950 header before spending CPU on a full invalid stream.
+    let header = tripledes_decrypt_blocks(&data[..8]);
+    if header[0] & 15 != 8 || header[0] >> 4 > 7
+        || u16::from_be_bytes([header[0], header[1]]) % 31 != 0 {
+        return None;
     }
-    None
+    let decrypted = tripledes_decrypt_blocks(&data[..aligned_len]);
+    let xml = bounded_xml(ZlibDecoder::new(decrypted.as_slice()), MAX_XML_BYTES)?;
+    Some(xml.trim_start_matches('\u{feff}').to_string())
 }
 
 /// Decrypt a hex-encoded QRC payload from QQ Music API (`lyric`, `trans`, or `roma` fields).
 pub fn decrypt_qrc_hex(hex_str: &str) -> Result<String, String> {
+    if hex_str.len() > 2 * MAX_QRC_BYTES { return Err("QRC too large".into()); }
     let cleaned = hex_str.trim();
     if cleaned.is_empty() {
         return Ok(String::new());
@@ -351,6 +370,7 @@ pub fn decrypt_qrc_hex(hex_str: &str) -> Result<String, String> {
 /// 3. QQ Music PC local cache `.qrc` (`QMC1 static XOR` -> 11-byte `[offset:0]\n` header -> `3DES` -> `Zlib`)
 /// 4. Raw `3DES + Zlib` bytes (with or without an 11-byte header)
 pub fn decrypt_qrc_bytes(raw: &[u8]) -> Result<String, String> {
+    if raw.len() > MAX_QRC_BYTES { return Err("QRC too large".into()); }
     if raw.is_empty() {
         return Ok(String::new());
     }

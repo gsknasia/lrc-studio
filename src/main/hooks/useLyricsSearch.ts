@@ -16,13 +16,14 @@ interface Options {
   t: Messages;
   player: PlayerSnapshot | null;
   setEditingSong: React.Dispatch<React.SetStateAction<LoadedSong | null>>;
+  setManualPlayingOverride: (value: boolean) => void;
   selectionId: React.MutableRefObject<number>;
   setTab: (tab: TabId) => void;
   showToast: (message: string) => void;
 }
 
 export function useLyricsSearch({
-  t, player, setEditingSong, selectionId, setTab, showToast,
+  t, player, setEditingSong, setManualPlayingOverride, selectionId, setTab, showToast,
 }: Options) {
   // Search tab state
   const [searchQuery, setSearchQuery] = useState("");
@@ -120,6 +121,7 @@ export function useLyricsSearch({
       });
       if (request !== selectionId.current) return;
       setEditingSong(null);
+      setManualPlayingOverride(false);
       showToast(fmt(t.toastSwitchedSource, { source: cand.source }));
       setTab("lyrics");
     } catch (e) {

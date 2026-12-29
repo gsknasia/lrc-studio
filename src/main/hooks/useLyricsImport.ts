@@ -43,9 +43,11 @@ export function useLyricsImport({
       showToast(t.toastPasteLrcFirst);
       return;
     }
+    const activeTitle = player?.connected ? player.title : "";
+    const activeArtist = player?.connected ? player.artist : "";
     const title =
-      importTitle.trim() || player?.title || t.manualImportDefaultTitle;
-    const artist = importArtist.trim() || player?.artist || "";
+      importTitle.trim() || activeTitle || t.manualImportDefaultTitle;
+    const artist = importArtist.trim() || activeArtist || "";
     const request = ++selectionId.current;
     importing.current = true;
     setImportBusy(true);
@@ -67,16 +69,17 @@ export function useLyricsImport({
         }
         if (!message.startsWith("PARTIAL:")) throw err;
         if (!await confirmImport(fmt(t.partialImport, { rows: message.slice(8) }), { kind: "warning" })) return;
+        if (request !== selectionId.current) return;
         await invoke("import_local_lrc", { ...args, allowPartial: true });
       }
+      if (request !== selectionId.current) return;
       setImportText("");
       setImportRoma("");
       setImportTrans("");
       setImportSlot("lyric");
-      if (request === selectionId.current) {
-        setEditingSong(null);
-        setTab("lyrics");
-      }
+      setEditingSong(null);
+      setManualPlayingOverride(Boolean(player?.connected && player.title && !matchesPlayingTrack(player, { title, artist })));
+      setTab("lyrics");
       showToast(t.toastImported);
     } catch (e) {
       showToast(fmt(t.toastImportFailed, { err: String(e) }));
@@ -92,6 +95,7 @@ export function useLyricsImport({
     if (picked.length === 0) return;
 
     if (importing.current) return;
+    importing.current = true;
     setImportBusy(true);
     const request = ++uploadId.current;
     const staged = new Map<ImportSlotKind, string>();
@@ -186,14 +190,19 @@ export function useLyricsImport({
     } catch (err) {
       if (request === uploadId.current) showToast(fmt(t.toastImportFailed, { err: String(err) }));
     } finally {
+      importing.current = false;
       if (request === uploadId.current) setImportBusy(false);
     }
   };
 
   const handleMarkImportNoLyrics = async () => {
-    const title = (importTitle.trim() || player?.title || "").trim();
-    const artist = (importArtist.trim() || player?.artist || "").trim();
-    if (!title) return;
+    const activeTitle = player?.connected ? player.title : "";
+    const activeArtist = player?.connected ? player.artist : "";
+    const title = (importTitle.trim() || activeTitle || "").trim();
+    const artist = (importArtist.trim() || activeArtist || "").trim();
+    if (!title || importing.current) return;
+    importing.current = true;
+    setImportBusy(true);
     const request = ++selectionId.current;
     try {
       const reloaded = await invoke<LoadedSong>("set_song_no_lyrics", {
@@ -203,7 +212,7 @@ export function useLyricsImport({
         artist,
       });
       if (request !== selectionId.current) return;
-      if (matchesPlayingTrack(player, { title, artist })) {
+      if (player?.connected && matchesPlayingTrack(player, { title, artist })) {
         setEditingSong(null);
         setManualPlayingOverride(false);
       } else {
@@ -212,15 +221,18 @@ export function useLyricsImport({
       showToast(t.toastMarkedNoLyrics);
       setTab("lyrics");
     } catch (e) {
-      showToast(fmt(t.toastNoLyricsFailed, { err: String(e) }));
+      if (request === selectionId.current) showToast(fmt(t.toastNoLyricsFailed, { err: String(e) }));
+    } finally {
+      importing.current = false;
+      setImportBusy(false);
     }
   };
 
   useEffect(() => {
-    if (!player?.title || importText || importTrans || importRoma || importBusy) return;
+    if (!player?.connected || !player.title || importText || importTrans || importRoma || importBusy) return;
     setImportTitle(player.title);
     setImportArtist(player.artist);
-  }, [player?.title, player?.artist]);
+  }, [player?.connected, player?.title, player?.artist]);
 
   return {
     importSlot, setImportSlot, importText, setImportText, importRoma, setImportRoma,

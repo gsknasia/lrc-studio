@@ -120,6 +120,7 @@ export const OverlayAppearanceSections: React.FC<
               <span className="toggle-card-desc">{t.toggleRubyDesc}</span>
             </div>
             <ToggleSwitch
+              label={t.toggleRubyTitle}
               checked={settings.overlay.show_ruby}
               onChange={(v) =>
                 onSaveSettings({
@@ -135,6 +136,7 @@ export const OverlayAppearanceSections: React.FC<
               <span className="toggle-card-desc">{t.toggleRomajiDesc}</span>
             </div>
             <ToggleSwitch
+              label={t.toggleRomajiTitle}
               checked={settings.overlay.show_romaji}
               onChange={(v) =>
                 onSaveSettings({
@@ -150,6 +152,7 @@ export const OverlayAppearanceSections: React.FC<
               <span className="toggle-card-desc">{t.toggleTransDesc}</span>
             </div>
             <ToggleSwitch
+              label={t.toggleTransTitle}
               checked={settings.overlay.show_translation}
               onChange={(v) =>
                 onSaveSettings({
@@ -165,6 +168,7 @@ export const OverlayAppearanceSections: React.FC<
               <span className="toggle-card-desc">{t.toggleDualDesc}</span>
             </div>
             <ToggleSwitch
+              label={t.toggleDualTitle}
               checked={settings.overlay.dual_line}
               onChange={(v) =>
                 onSaveSettings({

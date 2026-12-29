@@ -1,4 +1,5 @@
-mod transaction;
+pub(crate) mod transaction;
+pub(crate) use transaction::ensure_regular;
 pub use transaction::atomic_write;
 mod settings;
 pub use settings::*;
@@ -10,6 +11,8 @@ mod song;
 pub use song::*;
 mod calibration;
 pub use calibration::*;
+mod cover_cache;
+pub use cover_cache::*;
 mod export;
 pub use export::*;
 mod search_log;

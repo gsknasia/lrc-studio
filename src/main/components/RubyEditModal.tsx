@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect } from "react";
 
 import { fmt, type Messages } from "../../shared/i18n";
 import type { EditingRubyState } from "./LyricsTab";
@@ -18,6 +18,16 @@ export const RubyEditModal: React.FC<RubyEditModalProps> = ({
   onSave,
   t,
 }) => {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
@@ -43,7 +53,7 @@ export const RubyEditModal: React.FC<RubyEditModalProps> = ({
             onChange={(e) =>
               onChange({ ...editingRuby, newReading: e.target.value })
             }
-            onKeyDown={(e) => e.key === "Enter" && onSave()}
+            onKeyDown={(e) => !e.nativeEvent.isComposing && e.keyCode !== 229 && e.key === "Enter" && onSave()}
           />
         </div>
         <label

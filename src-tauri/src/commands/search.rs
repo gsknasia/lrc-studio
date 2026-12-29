@@ -3,11 +3,11 @@ use std::sync::atomic::Ordering;
 
 use chrono::Utc;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::annotator::{annotate_song_lines, detect_song_language, DetectedLanguage};
 use crate::commands::{
-    broadcast_library_and_song, broadcast_song_only, mark_internal_write, AppState,
+    publish_selection, refresh_library, mark_internal_write, AppState,
 };
 use crate::model::lrc::{
     classify_lyric_quality, extract_lrc_offset_ms, merge_companion_lines, parse_companion_lrc,
@@ -25,174 +25,25 @@ use crate::storage::{
     sanitize_folder_name, save_bundle, SaveMode,
 };
 
-// Some CDN responses are displayable in WebView2 but cannot be read by canvas.
-// Only accept the two catalog thumbnail formats, never arbitrary image URLs.
-fn sample_url(raw: &str) -> Option<reqwest::Url> {
-    let url = reqwest::Url::parse(raw).ok()?;
-    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty()
-        || url.password().is_some() || url.fragment().is_some()
-    {
-        return None;
-    }
-    let host = url.host_str()?;
-    if host == "y.gtimg.cn" {
-        let id = url.path().strip_prefix("/music/photo_new/T002R300x300M000")?
-            .strip_suffix(".jpg")?;
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) || url.query().is_some() {
-            return None;
-        }
-    } else {
-        let server = host.strip_suffix(".music.126.net")?.strip_prefix('p')?;
-        if server.is_empty() || !server.bytes().all(|b| b.is_ascii_digit())
-            || !url.path().ends_with(".jpg") || url.query() != Some("param=64y64")
-        {
-            return None;
-        }
-    }
-    Some(url)
-}
-
-#[tauri::command]
-pub async fn cover_sample(url: String) -> Option<String> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use reqwest::Client;
-    use std::{sync::OnceLock, time::Duration};
-    static HTTP: OnceLock<Option<Client>> = OnceLock::new();
-    const LIMIT: usize = 512 * 1024;
-    let url = sample_url(&url)?;
-    let http = HTTP.get_or_init(|| Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(4))
-        .build().ok()).as_ref()?;
-    let mut response = http.get(url).send().await.ok()?;
-    if !response.status().is_success() || response.content_length().unwrap_or(0) > LIMIT as u64 {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if bytes.len() + chunk.len() > LIMIT { return None; }
-        bytes.extend_from_slice(&chunk);
-    }
-    if !bytes.starts_with(&[0xff, 0xd8, 0xff]) { return None; }
-    Some(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)))
-}
-
-#[test]
-fn only_catalog_thumbnails_can_be_sampled() {
-    assert!(sample_url("https://p2.music.126.net/abc/123.jpg?param=64y64").is_some());
-    assert!(sample_url("https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg").is_some());
-    for bad in [
-        "https://example.org/abc.jpg?param=64y64",
-        "https://p2.music.126.net/abc.jpg?param=1600y1600",
-        "https://p2.music.126.net.example.org/abc.jpg?param=64y64",
-        "http://p2.music.126.net/abc.jpg?param=64y64",
-        "https://y.gtimg.cn/other.jpg",
-    ] {
-        assert!(sample_url(bad).is_none());
-    }
-}
-
-#[tauri::command]
-pub async fn resolve_album_cover(
-    state: State<'_, AppState>,
-    source: String,
-    title: String,
-    artist: String,
-    album: String,
-    app_id: String,
-    has_thumbnail: Option<bool>,
-) -> Result<Vec<String>, String> {
-    let snap = state.player.snapshot_light();
-    let clean_album = album.trim();
-    if !snap.connected
-        || snap.app_id != app_id
-        || snap.title != title
-        || snap.artist != artist
-        || title.trim().is_empty()
-        || artist.trim().is_empty()
-    {
-        return Ok(Vec::new());
-    }
-    // Lyric metadata can change when the user switches providers. Only the
-    // player identifies the release. Never derive it from a manual lyric edit.
-    if snap.album != album {
-        return Ok(Vec::new());
-    }
-    let mut queries = vec![format!("{title} {artist}")];
-    // Lyrics already handle featured artists and translated titles. Use the
-    // same cleaned queries when the literal SMTC credits return no artwork.
-    for q in sources::build_smart_queries(&title, &artist, clean_album) {
-        if !queries.contains(&q) { queries.push(q); }
-        if queries.len() == 3 { break; }
-    }
-    let order: [&str; 2] = match source.as_str() {
-        "qqmusic" => ["qqmusic", "netease"],
-        "netease" => ["netease", "qqmusic"],
-        _ => return Ok(Vec::new()),
-    };
-    let effective_dur = snap.duration_ms;
-    for catalog in order {
-        for query in &queries {
-            let results = match catalog {
-                "qqmusic" => sources::qqmusic::search(
-                    &state.http, query, &title, &artist, clean_album, effective_dur,
-                ).await,
-                "netease" => sources::netease::search(
-                    &state.http, query, &title, &artist, clean_album, effective_dur,
-                ).await,
-                _ => continue,
-            };
-            // Starting a lyric load advances the generation for the same song.
-            // Validate the actual recording before returning or trying another source.
-            if !state.player.still_playing_track(&app_id, &title, &artist, &snap.album) {
-                return Ok(Vec::new());
-            }
-            let Ok(list) = &results else { break };
-            let covers = if !clean_album.is_empty() {
-                crate::matching::decision::album_cover(
-                    list, catalog, &title, &artist, clean_album, effective_dur,
-                )
-                .into_iter()
-                .collect()
-            } else if !has_thumbnail.unwrap_or(false) {
-                crate::matching::decision::track_cover_without_album(
-                    list, catalog, &title, &artist, effective_dur,
-                ).into_iter().collect()
-            } else {
-                // SMTC omitted AlbumTitle (common on NetEase): return all matching release covers
-                // so the frontend can pick the exact release visually matching the SMTC thumbnail.
-                crate::matching::decision::track_cover_candidates_without_album(
-                    list, catalog, &title, &artist, effective_dur,
-                )
-            };
-            if !covers.is_empty() {
-                return Ok(covers);
-            }
-        }
-    }
-    Ok(Vec::new())
-}
-
 #[tauri::command]
 pub async fn search_lyrics_online(
     state: State<'_, AppState>,
     query: String,
 ) -> Result<Vec<SearchCandidate>, String> {
     let snap = state.player.snapshot_light();
-    let expected_title = if !snap.title.is_empty() {
-        snap.title
-    } else {
-        query.clone()
-    };
-    let expected_artist = snap.artist;
-    let expected_album = snap.album;
+    let (expected_title, expected_artist, expected_album, expected_duration_ms) =
+        if snap.connected && !snap.title.trim().is_empty() {
+            (snap.title, snap.artist, snap.album, snap.duration_ms)
+        } else {
+            (query.clone(), String::new(), String::new(), 0)
+        };
     let candidates = sources::search_all(
         &state.http,
         &query,
         &expected_title,
         &expected_artist,
         &expected_album,
-        snap.duration_ms,
+        expected_duration_ms,
     )
     .await;
     Ok(candidates)
@@ -318,21 +169,14 @@ pub async fn apply_search_candidate(
             )
         };
 
-    if settings.auto_generate_ruby
+    if (settings.auto_generate_ruby || settings.auto_generate_romaji)
         && detect_song_language(&fetched.lines) == DetectedLanguage::Japanese
     {
         crate::annotator::init_annotator_async().await;
     }
 
-    let custom_readings = load_custom_readings(&lyrics_dir);
-    let _ = annotate_song_lines(
-        &mut fetched.lines,
-        &custom_readings,
-        false,
-        settings.auto_generate_ruby,
-        settings.auto_generate_romaji,
-        false,
-    );
+    fetched.lines = annotate_off_thread(fetched.lines, lyrics_dir.clone(), settings.auto_generate_ruby,
+        settings.auto_generate_romaji).await?;
 
     let folder_name = sanitize_folder_name(&target_artist, &target_title);
     let mut meta = SongMeta {
@@ -369,10 +213,11 @@ pub async fn apply_search_candidate(
     )?;
     mark_internal_write(&state);
     let loaded = load_song_from_folder(&folder)?;
+    refresh_library(&app);
     if !current() {
         return Err("Track changed".into());
     }
-    broadcast_library_and_song(&app, &state, Some(loaded.clone()));
+    publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true)?;
     Ok(loaded)
 }
 
@@ -388,7 +233,7 @@ pub struct DecryptedQrcPayload {
 
 /// Decrypt a local `.qrc` file (supports QQ Music PC local cache QMC1 + 11B header + 3DES + Zlib,
 /// raw 3DES + Zlib, hex-encoded QRC, or plaintext QRC/XML) and extract clean QRC text & metadata.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn decrypt_local_qrc(bytes: Vec<u8>) -> Result<DecryptedQrcPayload, String> {
     if bytes.len() > 4 * 1024 * 1024 {
         return Err("File exceeds 4 MiB".into());
@@ -497,6 +342,7 @@ pub async fn import_local_lrc(
     raw_trans: Option<String>,
     allow_partial: Option<bool>,
 ) -> Result<LoadedSong, String> {
+    let generation = state.track_generation.load(Ordering::SeqCst);
     if raw_content.len() > 4 * 1024 * 1024 {
         return Err("File exceeds 4 MiB".into());
     }
@@ -556,37 +402,24 @@ pub async fn import_local_lrc(
         allow_partial.unwrap_or(false),
     )?;
 
-    if settings.auto_generate_ruby && detect_song_language(&lines) == DetectedLanguage::Japanese {
+    if (settings.auto_generate_ruby || settings.auto_generate_romaji) && detect_song_language(&lines) == DetectedLanguage::Japanese {
         crate::annotator::init_annotator_async().await;
     }
 
-    let custom_readings = load_custom_readings(&lyrics_dir);
-    let _ = annotate_song_lines(
-        &mut lines,
-        &custom_readings,
-        false,
-        settings.auto_generate_ruby,
-        settings.auto_generate_romaji && !roma,
-        false,
-    );
+    lines = annotate_off_thread(lines, lyrics_dir.clone(), settings.auto_generate_ruby,
+        settings.auto_generate_romaji && !roma).await?;
 
-    let final_title = if title.trim().is_empty() {
-        snap.title.clone()
-    } else {
-        title.trim().to_string()
-    };
-    let final_artist = if artist.trim().is_empty() {
-        snap.artist.clone()
-    } else {
-        artist.trim().to_string()
-    };
-
+    let final_title = if title.trim().is_empty() && snap.connected { snap.title.clone() } else { title.trim().to_owned() };
+    if final_title.trim().is_empty() { return Err("Missing title".into()); }
+    let same_title = snap.connected && final_title.trim().eq_ignore_ascii_case(snap.title.trim());
+    let final_artist = if artist.trim().is_empty() && same_title { snap.artist.clone() } else { artist.trim().to_owned() };
+    let same = same_title && final_artist.trim().eq_ignore_ascii_case(snap.artist.trim());
     let folder_name = sanitize_folder_name(&final_artist, &final_title);
     let mut meta = SongMeta {
         title: final_title,
         artist: final_artist,
-        album: snap.album,
-        duration_ms: snap.duration_ms,
+        album: if same { snap.album.clone() } else { String::new() },
+        duration_ms: if same { snap.duration_ms } else { 0 },
         source: source_name,
         source_id: None,
         offset_ms: imported_offset_ms.unwrap_or_default(),
@@ -599,6 +432,11 @@ pub async fn import_local_lrc(
         no_lyrics: false,
     };
 
+    if state.track_generation.load(Ordering::SeqCst) != generation
+        || state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir != settings.lyrics_dir
+        || (same && !state.player.still_playing_track(&snap.app_id, &snap.title, &snap.artist, &snap.album)) {
+        return Err("Track or library changed".into());
+    }
     mark_internal_write(&state);
     let folder = save_bundle(
         &lyrics_dir,
@@ -608,7 +446,8 @@ pub async fn import_local_lrc(
     )?;
     mark_internal_write(&state);
     let loaded = load_song_from_folder(&folder)?;
-    broadcast_library_and_song(&app, &state, Some(loaded.clone()));
+    refresh_library(&app);
+    publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true)?;
     Ok(loaded)
 }
 
@@ -653,9 +492,7 @@ pub async fn handle_track_changed(
     }
     match local {
         Ok(Some(loaded)) => {
-            *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "ready".into();
-            let _ = app.emit("song-status", "ready");
-            broadcast_song_only(app, &state, Some(loaded));
+            let _ = publish_selection(app, &state, generation, "ready", Some(loaded), false);
             return;
         }
         Err(err) => {
@@ -663,20 +500,14 @@ pub async fn handle_track_changed(
                 &state.data_root,
                 &format!("Local match rejected: {artist:?} / {title:?}: {err}"),
             );
-            broadcast_song_only(app, &state, None);
-            let msg = format!("error: {err}");
-            *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = msg.clone();
-            let _ = app.emit("song-status", msg);
+            let _ = publish_selection(app, &state, generation, &format!("error: {err}"), None, false);
             return;
         }
         Ok(None) => {}
     }
 
     // 2. Clear previous song's lyrics immediately so old lyrics NEVER keep playing on the new track!
-    *state.current_song.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let _ = app.emit("song-loaded", &Option::<LoadedSong>::None);
-    *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "loading".to_string();
-    let _ = app.emit("song-status", "loading");
+    if publish_selection(app, &state, generation, "loading", None, false).is_err() { return; }
 
     let outcome = sources::auto_fetch_best_with_options(
         &state.http,
@@ -698,16 +529,24 @@ pub async fn handle_track_changed(
         Ok(mut fetched) => {
             // Only automatic results carry the original catalog album here.
             // A manual import can relabel a different release with playback metadata.
-            if is_current() && !album.trim().is_empty()
-                && fetched.album.trim().eq_ignore_ascii_case(album.trim())
-                && fetched.title.trim().eq_ignore_ascii_case(title.trim())
+            let album_norm = crate::matching::normalize::normalize_album_key(&album);
+            let title_norm = crate::matching::normalize::normalize_key(
+                &crate::matching::normalize::clean_title_for_search(&title),
+            );
+            if is_current()
+                && !album_norm.is_empty()
+                && !title_norm.is_empty()
+                && crate::matching::normalize::normalize_album_key(&fetched.album) == album_norm
+                && crate::matching::normalize::normalize_key(
+                    &crate::matching::normalize::clean_title_for_search(&fetched.title),
+                ) == title_norm
                 && crate::matching::artist::same_artist(&artist, &fetched.artist)
             {
                 if let Some(url) = fetched.cover_url.as_deref().filter(|url| !url.is_empty()) {
-                    let _ = app.emit_to("main", "auto-cover", (&source_app_id, &title, &artist, &album, url));
+                    super::emit_main(app, "auto-cover", (&source_app_id, &title, &artist, &album, url));
                 }
             }
-            if settings.auto_generate_ruby
+            if (settings.auto_generate_ruby || settings.auto_generate_romaji)
                 && detect_song_language(&fetched.lines) == DetectedLanguage::Japanese
             {
                 crate::annotator::init_annotator_async().await;
@@ -735,8 +574,7 @@ pub async fn handle_track_changed(
                 Err(err) => {
                     if is_current() {
                         let msg = format!("error: annotation failed: {err}");
-                        *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = msg.clone();
-                        let _ = app.emit("song-status", msg);
+                        let _ = publish_selection(app, &state, generation, &msg, None, false);
                     }
                     return;
                 }
@@ -787,23 +625,17 @@ pub async fn handle_track_changed(
 
             match saved {
                 Ok(loaded) => {
-                    *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) =
-                        "ready".to_string();
-                    let _ = app.emit("song-status", "ready");
-                    broadcast_library_and_song(app, &state, Some(loaded));
+                    if publish_selection(app, &state, generation, "ready", Some(loaded), false).is_ok() {
+                        refresh_library(app);
+                    }
                 }
                 Err(err) => {
-                    let msg = format!("error: {err}");
-                    *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = msg.clone();
-                    let _ = app.emit("song-status", msg);
-                    broadcast_song_only(app, &state, None);
+                    let _ = publish_selection(app, &state, generation, &format!("error: {err}"), None, false);
                 }
             }
         }
         Err(_) => {
-            *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "not_found".to_string();
-            let _ = app.emit("song-status", "not_found");
-            broadcast_song_only(app, &state, None);
+            let _ = publish_selection(app, &state, generation, "not_found", None, false);
         }
     }
 }
@@ -836,4 +668,14 @@ mod import_tests {
             }
         }
     }
+}
+
+async fn annotate_off_thread(
+    mut lines: Vec<crate::model::LyricLine>, dir: PathBuf, ruby: bool, roma: bool,
+) -> Result<Vec<crate::model::LyricLine>, String> {
+    tokio::task::spawn_blocking(move || {
+        let readings = load_custom_readings(&dir);
+        let _ = annotate_song_lines(&mut lines, &readings, false, ruby, roma, false);
+        lines
+    }).await.map_err(|e| e.to_string())
 }

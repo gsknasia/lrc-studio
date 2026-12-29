@@ -1,9 +1,17 @@
 use super::{
-    artist::same_artist,
-    normalize::{clean_title_for_search, normalize_key},
+    artist::{extract_title_featured_artists, same_artist_with_aliases},
+    normalize::{clean_title_for_search, normalize_album_key, normalize_key},
     versions_agree,
 };
 use crate::model::SearchCandidate;
+
+fn with_title_feat(artist: &str, title: &str) -> Option<String> {
+    let feats = extract_title_featured_artists(title);
+    if feats.is_empty() {
+        return None;
+    }
+    Some(format!("{} / {}", artist, feats.join(" / ")))
+}
 
 fn same_recording(a: &SearchCandidate, b: &SearchCandidate) -> bool {
     if !versions_agree(&a.title, &b.title, a.duration_ms, b.duration_ms) {
@@ -16,13 +24,14 @@ fn same_recording(a: &SearchCandidate, b: &SearchCandidate) -> bool {
                 .chain(&b.title_aliases)
                 .any(|u| key == normalize_key(&clean_title_for_search(u)))
     });
-    let artist_match = same_artist(&a.artist, &b.artist)
-        || a.artist_aliases
-            .iter()
-            .any(|alias| same_artist(alias, &b.artist))
-        || b.artist_aliases
-            .iter()
-            .any(|alias| same_artist(alias, &a.artist));
+    let artist_match =
+        same_artist_with_aliases(&a.artist, &a.artist_aliases, &b.artist, &b.artist_aliases)
+            || with_title_feat(&a.artist, &a.title).is_some_and(|af| {
+                same_artist_with_aliases(&af, &a.artist_aliases, &b.artist, &b.artist_aliases)
+            })
+            || with_title_feat(&b.artist, &b.title).is_some_and(|bf| {
+                same_artist_with_aliases(&a.artist, &a.artist_aliases, &bf, &b.artist_aliases)
+            });
     title_match
         && artist_match
         && (a.duration_ms == 0
@@ -39,7 +48,7 @@ pub(crate) fn select_recording<'a>(
     };
     let mut group = vec![best];
     for &other in others {
-        if same_recording(best, other) {
+        if group.iter().all(|prior| same_recording(prior, other)) {
             group.push(other)
         } else if best.score - other.score <= 5. {
             return None;
@@ -68,19 +77,20 @@ pub(crate) fn album_cover(
     album: &str,
     duration_ms: u64,
 ) -> Option<String> {
-    use super::{artist::lead_agreement, gate::passes_auto_match_gate};
+    use super::gate::passes_auto_match_gate;
     let expected_album_key = clean_album_key(album);
+    let expected_norm_album = normalize_album_key(album);
     if expected_album_key.is_empty() || title.trim().is_empty() || artist.trim().is_empty() {
         return None;
     }
     let titles = [title.to_owned()];
     let pairs = [(artist.to_owned(), title.to_owned())];
     let mut matches: Vec<_> = results.iter().filter(|item| {
+        let album_ok = clean_album_key(&item.album) == expected_album_key
+            || (!expected_norm_album.is_empty()
+                && normalize_album_key(&item.album) == expected_norm_album);
         item.source == source
-            && (clean_album_key(&item.album) == expected_album_key
-                || (source == "qqmusic" && !normalize_key(album).is_empty()
-                    && normalize_key(&item.album) == normalize_key(album)))
-            && lead_agreement(artist, &item.artist, &item.artist_aliases) == Some(true)
+            && album_ok
             && passes_auto_match_gate(item, &titles, &pairs, album, duration_ms)
     }).collect();
     matches.sort_by(|a, b| b.score.total_cmp(&a.score));

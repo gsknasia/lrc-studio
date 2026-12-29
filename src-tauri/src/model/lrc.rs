@@ -141,10 +141,17 @@ pub fn extract_lrc_offset_ms(input: &str) -> Option<i64> {
 }
 
 pub fn parse_lrc(input: &str) -> ParsedLrc {
+    static TS_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap());
+    static WORD_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"<(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)>").unwrap());
+    static TAG_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)^\[(ti|ar|al|by|offset)\s*:(.*)\]$").unwrap()
+    });
     let input = input.trim_start_matches('\u{feff}');
-    let ts_re = Regex::new(r"\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap();
-    let word_re = Regex::new(r"<(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)>").unwrap();
-    let tag_re = Regex::new(r"(?i)^\[(ti|ar|al|by|offset)\s*:(.*)\]$").unwrap();
+    let ts_re = &*TS_RE;
+    let word_re = &*WORD_RE;
+    let tag_re = &*TAG_RE;
 
     let mut result = ParsedLrc::default();
     let mut raw_entries: Vec<(u64, String, Vec<WordSpan>)> = Vec::new();
@@ -198,18 +205,19 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
         }
 
         let body = &line[content_start..];
-        let (plain_text, words) = parse_elrc_body(body, &word_re);
+        let (plain_text, words) = parse_elrc_body(body, &word_re, timestamps[0]);
         if !words.is_empty() {
             any_verbatim = true;
         }
 
+        let origin = timestamps[0];
         for ts in timestamps {
             let shifted_words = if words.is_empty() {
                 Vec::new()
             } else {
                 // If the line had multiple leading timestamps, shift relative word timings
-                let base_shift = ts as i64 - words[0].start_ms as i64;
-                if base_shift.abs() > 2000 {
+                let base_shift = ts as i64 - origin as i64;
+                if base_shift != 0 {
                     words
                         .iter()
                         .map(|w| WordSpan {
@@ -253,7 +261,7 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
     let mut lines: Vec<LyricLine> = Vec::new();
     for (ts, text, words) in raw_entries {
         if let Some(prev) = lines.last_mut() {
-            if prev.start_ms == ts
+            if prev.start_ms == ts && ts != 0
                 && prev.translation.is_none()
                 && !prev.text.is_empty()
                 && !text.is_empty()
@@ -299,6 +307,10 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
                 }
             }
         }
+        if let Some(last) = lines[i].words.last() {
+            let end = last.start_ms.saturating_add(last.duration_ms);
+            lines[i].duration_ms = Some(end.saturating_sub(lines[i].start_ms));
+        }
     }
 
     result.lyric_type = Some(if any_verbatim {
@@ -310,7 +322,7 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
     result
 }
 
-fn parse_elrc_body(body: &str, word_re: &Regex) -> (String, Vec<WordSpan>) {
+fn parse_elrc_body(body: &str, word_re: &Regex, line_ms: u64) -> (String, Vec<WordSpan>) {
     let matches: Vec<_> = word_re.find_iter(body).collect();
     if matches.is_empty() {
         return (body.trim().to_string(), Vec::new());
@@ -325,6 +337,12 @@ fn parse_elrc_body(body: &str, word_re: &Regex) -> (String, Vec<WordSpan>) {
         let prefix = &body[..matches[0].start()];
         if !prefix.is_empty() {
             let count = prefix.chars().count();
+            let first = matches[0];
+            let until = parse_timestamp_str(&body[first.start()+1..first.end()-1]).unwrap_or(line_ms);
+            words.push(WordSpan {
+                start_ms: line_ms, duration_ms: until.saturating_sub(line_ms),
+                text: prefix.to_string(), char_start: 0, char_end: count,
+            });
             plain.push_str(prefix);
             char_cursor += count;
         }
@@ -468,18 +486,19 @@ pub fn is_instrumental_placeholder(lines: &[LyricLine]) -> bool {
 
 /// Serialize `LyricLine`s into standard LRC or Enhanced LRC (when word spans exist).
 pub fn serialize_elrc(meta: &SongMeta, lines: &[LyricLine]) -> String {
+    let sanitize_tag = |s: &str| s.replace(['\r', '\n'], " ");
     let mut out = String::new();
     if !meta.title.is_empty() {
-        out.push_str(&format!("[ti:{}]\n", meta.title));
+        out.push_str(&format!("[ti:{}]\n", sanitize_tag(&meta.title)));
     }
     if !meta.artist.is_empty() {
-        out.push_str(&format!("[ar:{}]\n", meta.artist));
+        out.push_str(&format!("[ar:{}]\n", sanitize_tag(&meta.artist)));
     }
     if !meta.album.is_empty() {
-        out.push_str(&format!("[al:{}]\n", meta.album));
+        out.push_str(&format!("[al:{}]\n", sanitize_tag(&meta.album)));
     }
     if !meta.source.is_empty() {
-        out.push_str(&format!("[by:{}]\n", meta.source));
+        out.push_str(&format!("[by:{}]\n", sanitize_tag(&meta.source)));
     }
     if let Some(offset) = meta.embedded_offset_ms {
         out.push_str(&format!("[offset:{offset}]\n"));
@@ -495,7 +514,14 @@ pub fn serialize_elrc(meta: &SongMeta, lines: &[LyricLine]) -> String {
         out.push_str(&format_timestamp_ms(line.start_ms));
         out.push(']');
         if !line.words.is_empty() {
-            for w in &line.words {
+            for (i,w) in line.words.iter().enumerate() {
+                if i > 0 {
+                    let prev = &line.words[i-1];
+                    let end = prev.start_ms.saturating_add(prev.duration_ms);
+                    if end < w.start_ms {
+                        out.push_str(&format!("<{}>",format_timestamp_ms(end)));
+                    }
+                }
                 out.push('<');
                 out.push_str(&format_timestamp_ms(w.start_ms));
                 out.push('>');
@@ -547,21 +573,25 @@ where
 
 /// Parse a simple `[mm:ss.xx]text` companion file into `(timestamp_ms, text)` pairs.
 pub fn parse_companion_lrc(input: &str) -> Vec<(u64, String)> {
+    static TS_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap());
     let input = input.trim_start_matches('\u{feff}');
-    let ts_re = Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\](.*)$").unwrap();
+    let ts_re = &*TS_RE;
     let mut pairs = Vec::new();
     for raw in input.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || is_netease_json_meta_line(line) {
             continue;
         }
-        if let Some(caps) = ts_re.captures(line) {
-            if let Some(ms) = parse_timestamp_str(&caps[1]) {
-                let text = caps[2].trim();
-                if !text.is_empty() {
-                    pairs.push((ms, text.to_string()));
-                }
-            }
+        let mut rest = line;
+        let mut times = Vec::new();
+        while let Some(caps) = ts_re.captures(rest) {
+            if let Some(ms) = parse_timestamp_str(&caps[1]) { times.push(ms); }
+            rest = &rest[caps.get(0).unwrap().end()..];
+        }
+        let text = rest.trim();
+        if !text.is_empty() {
+            pairs.extend(times.into_iter().map(|ms| (ms, text.to_owned())));
         }
     }
     pairs
@@ -645,3 +675,13 @@ pub use lrc_ruby::*;
 #[cfg(test)]
 #[path = "lrc_tests.rs"]
 mod tests;
+
+#[test]
+fn repeated_companions_and_elrc_boundaries() {
+    assert_eq!(parse_companion_lrc("[00:01][00:03]word"), vec![(1000,"word".into()),(3000,"word".into())]);
+    let lines = parse_lrc("[00:00]one\n[00:00]two\n[00:01]前<00:02>後<00:03>\n[00:04]<00:07>tail").lines;
+    assert_eq!(lines.len(),4);
+    assert_eq!(lines[2].words[0].text,"前");
+    assert_eq!(lines[3].words[0].start_ms,7000);
+    assert_eq!(lines[3].duration_ms,Some(3500));
+}

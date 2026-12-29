@@ -260,3 +260,148 @@ fn cover_title_and_artist_without_album_or_duration() {
         );
     }
 }
+
+#[test]
+fn mixed_script_artist_boundaries_and_aliases() {
+    for (a, b) in [
+        ("AIKA", "Maika翻唱"),
+        ("AIKA", "Maikaé"),
+        ("周杰伦", "小周杰伦"),
+        ("小林", "小林幸子"),
+    ] {
+        assert_eq!(lead_agreement(a, b, &[]), Some(false));
+    }
+    assert!(super::artist::same_artist("YOASOBI", "YOASOBI (ヨアソビ)"));
+    assert!(super::artist::same_artist("Aimer", "Aimer (エメ / エメー)"));
+    assert!(!super::artist::same_artist("YOASOBI", "YOASOBI / Alice"));
+    assert!(!super::artist::same_artist("A / A", "A / B"));
+    assert!(!super::artist::same_artist("A / B", "A / A"));
+    assert!(!super::artist::same_artist("A / B", "A (B) / C"));
+    assert!(!super::artist::same_artist("A (B) / C", "A / B"));
+    assert_eq!(lead_agreement("ヨアソビ (YOASOBI)", "YOASOBI", &[]), Some(true));
+    assert_eq!(lead_agreement("米津玄師feat. 菅田将暉", "米津玄師", &[]), Some(true));
+    assert!(super::artist::same_artist_with_aliases(
+        "米津玄師",
+        &["Kenshi Yonezu".into()],
+        "Kenshi Yonezu",
+        &[]
+    ));
+    assert!(!super::artist::same_artist_with_aliases(
+        "米津玄師 / 宇多田ヒカル",
+        &["Kenshi Yonezu".into()],
+        "Kenshi Yonezu",
+        &[]
+    ));
+}
+
+#[test]
+fn version_combinations_and_unknown_duration_bridge() {
+    for variant in [
+        "Night (feat. Miku) picco Remix",
+        "Night (English Ver.)",
+        "Night (Japanese Ver.)",
+        "Night (英語版)",
+        "Night (國語版)",
+        "Night (Piano)",
+        "Night (Game Size)",
+        "Night (Orchestral)",
+        "Night (Extended)",
+    ] {
+        assert!(!versions_agree("Night", variant, 0, 0), "{variant}");
+    }
+    assert!(!versions_agree("Song (Live) Instrumental", "Song Instrumental", 0, 0));
+    assert!(versions_agree("The Piano", "The Piano (feat. Alice)", 0, 0));
+    // Bare remix on a title containing "Live" must not emit a bogus "live" version tag.
+    assert!(!versions_agree(
+        "Live and Learn picco Remix",
+        "Live and Learn (Live) picco Remix",
+        0,
+        0
+    ));
+    let mut a = result("Night", "Artist", 100.);
+    let b = a.clone();
+    let mut c = b.clone();
+    a.duration_ms = 0;
+    c.duration_ms += 80000;
+    assert!(select_recording(&[&a, &b, &c]).is_none());
+    assert_eq!(super::scoring::album_match_status("One", "Alone", "Night"), Some(false));
+
+    // Multi-album check preserves both original SMTC album and cross-region resolved album.
+    let mut cand = result("アイドル", "YOASOBI", 105.);
+    cand.album = "THE BOOK 3".into();
+    cand.duration_ms = 190_000;
+    assert!(super::gate::check_match_with_albums(
+        &cand,
+        &["Idol".into(), "アイドル".into()],
+        &[("YOASOBI".into(), "Idol".into())],
+        &["THE BOOK 3".into(), "ザ・ブック 3".into()],
+        180_000,
+    )
+    .is_ok());
+}
+
+#[test]
+fn cross_source_feat_and_release_suffix_matching() {
+    // Album normalization strips streaming `- Single` / `- EP` suffixes while keeping editions distinct.
+    assert_eq!(
+        super::normalize::normalize_album_key("Show - Single"),
+        super::normalize::normalize_album_key("Show")
+    );
+    assert_eq!(
+        super::normalize::normalize_album_key("THE BOOK (EP)"),
+        super::normalize::normalize_album_key("THE BOOK")
+    );
+    assert_ne!(
+        super::normalize::normalize_album_key("Echo"),
+        super::normalize::normalize_album_key("Echo (Deluxe)")
+    );
+
+    // Same recording across QQ (`title (feat. B)` + `A`) and NetEase (`title` + `A / B`)
+    // must unify instead of triggering false ambiguity.
+    let mut qq = result("Raving In The Simulation (feat. 陽)", "Genick", 108.);
+    qq.source = "qqmusic".into();
+    qq.duration_ms = 212_000;
+    let mut ncm = result("Raving In The Simulation", "Genick / 陽", 105.);
+    ncm.source = "netease".into();
+    ncm.duration_ms = 212_000;
+    let group = select_recording(&[&qq, &ncm]).expect("feat in title vs artist should unify");
+    assert_eq!(group.len(), 2);
+
+    // Circle/producer split credit on exact album + tight duration passes, while unrelated
+    // guest overlap without matching album still fails.
+    let mut ncm_circle = result("md (ay) ²", "purini / 花隈千冬", 106.);
+    ncm_circle.source = "netease".into();
+    ncm_circle.album = "NX WIRED".into();
+    ncm_circle.duration_ms = 155_343;
+    assert!(super::gate::check_match_with_albums(
+        &ncm_circle,
+        &["md (ay) ² (feat. 花隈千冬)".into()],
+        &[("NEXTLIGHT / purini".into(), "md (ay) ² (feat. 花隈千冬)".into())],
+        &["NX WIRED".into()],
+        155_343,
+    )
+    .is_ok());
+
+    let mut wrong_lead = result("Echo", "Delta / Eve", 100.);
+    wrong_lead.album = "Other".into();
+    wrong_lead.duration_ms = 180_000;
+    assert!(super::gate::check_match_with_albums(
+        &wrong_lead,
+        &["Echo".into()],
+        &[("Alpha / Eve".into(), "Echo".into())],
+        &["Same".into()],
+        180_000,
+    )
+    .is_err());
+
+    // `album_cover` matches `- Single` on NetEase too.
+    let mut ncm_single = result("Show", "Ado", 105.);
+    ncm_single.source = "netease".into();
+    ncm_single.album = "Show".into();
+    ncm_single.cover_url = Some("https://p2.music.126.net/show/1.jpg?param=300y300".into());
+    assert_eq!(
+        super::decision::album_cover(&[ncm_single], "netease", "Show", "Ado", "Show - Single", 189_000)
+            .as_deref(),
+        Some("https://p2.music.126.net/show/1.jpg?param=300y300")
+    );
+}

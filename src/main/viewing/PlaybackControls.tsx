@@ -13,18 +13,22 @@ export function PlaybackControls({ player, t, showToast }: {
 }) {
   const appId = player?.connected ? player.app_id : "";
   const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false);
   const revision = useRef(0);
   useLayoutEffect(() => {
+    inFlight.current = false;
     setBusy(false);
     return () => { revision.current++; };
   }, [appId]);
 
   const send = async (action: Action) => {
-    if (!appId || busy) return;
+    if (!appId || inFlight.current) return;
+    inFlight.current = true;
     const id = ++revision.current;
     setBusy(true);
     const ok = await invoke<boolean>("control_playback", { appId, action }).catch(() => false);
     if (id !== revision.current) return;
+    inFlight.current = false;
     setBusy(false);
     if (!ok) showToast(t.transportFailed);
   };

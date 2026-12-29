@@ -117,6 +117,30 @@ export interface Messages {
 
   // Tab 2: Multi-source Search
   searchCardTitle: string;
+  coverSearchCardTitle: string;
+  searchTabLyrics: string;
+  searchTabCover: string;
+  coverSearchPlaceholder: string;
+  coverSearchAlbumChip: string;
+  coverCurrentTitle: string;
+  coverNoArt: string;
+  coverSourceSmtc: string;
+  coverBadgeCached: string;
+  coverBadgeManual: string;
+  coverBadgeAlbum: string;
+  coverUseBtn: string;
+  coverCancelUseBtn: string;
+  coverZoomHint: string;
+  coverClosePreview: string;
+  coverApplyingBtn: string;
+  coverRematchBtn: string;
+  coverNeedPlayingTrack: string;
+  coverSearchEmptyHint: string;
+  toastCoverNoResults: string;
+  toastCoverApplied: string;
+  toastCoverApplyFailed: string;
+  toastCoverCanceled: string;
+  toastCoverRematching: string;
   searchOverwrite: string;
   replaceTrans: string;
   replaceRoma: string;
@@ -290,6 +314,11 @@ export interface Messages {
   resetLibraryDesc: string;
   resetLibraryBtn: string;
   resetLibraryResult: string;
+  coverCacheTitle: string;
+  coverCacheDesc: string;
+  coverCacheClearBtn: string;
+  coverCacheCleared: string;
+  coverCacheClearFailed: string;
   globalOffsetTitle: string;
   globalOffsetDesc: string;
   autoRubyTitle: string;

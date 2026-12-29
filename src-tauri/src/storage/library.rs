@@ -55,13 +55,16 @@ pub fn sanitize_folder_name(artist: &str, title: &str) -> String {
 /// Write `data/lyrics/index.json` mapping every 5-digit folder ID (`00001`, `00002`, ...) to its
 /// song metadata and companion-file availability so AI tools and fast lookups can read one file.
 pub fn write_library_index(lyrics_dir: &Path) {
+    static INDEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _index = INDEX.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(entries) = fs::read_dir(lyrics_dir) else {
         return;
     };
     let mut index: BTreeMap<String, LibraryIndexEntry> = BTreeMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() || !path.join(LYRIC_FILE).exists() {
+        let _read = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        if !readable_folder(&path) || transaction::has_pending(&path) {
             continue;
         }
         let folder_name = path
@@ -92,7 +95,7 @@ pub fn write_library_index(lyrics_dir: &Path) {
                 String::new(),
             ),
         };
-        let has_trans = fs::read_to_string(path.join(TRANS_FILE))
+        let has_trans = super::ensure_regular(&path.join(TRANS_FILE)).is_ok() && fs::read_to_string(path.join(TRANS_FILE))
             .map(|s| !parse_companion_lrc(&s).is_empty())
             .unwrap_or(false);
         let has_ruby = path.join(RUBY_FILE).exists();
@@ -140,15 +143,17 @@ pub(super) fn exact_folder(
     title: &str,
 ) -> Result<Option<PathBuf>, String> {
     let mut found = None;
-    let matches = |a: &str, t: &str| a.trim() == artist.trim() && t.trim() == title.trim();
+    let matches = |a: &str, t: &str| a.trim().eq_ignore_ascii_case(artist.trim()) && t.trim().eq_ignore_ascii_case(title.trim());
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
             continue;
         }
         let dir = entry.path();
+        let _read = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        if !transaction::safe_dir(&dir) { continue; }
         let recovery = transaction::recover(&dir);
-        if !dir.join(LYRIC_FILE).is_file() {
+        if !readable_folder(&dir) {
             continue;
         }
         let same = match read_optional(&dir.join(META_FILE)) {
@@ -219,7 +224,8 @@ pub(crate) fn find_local_recording(
     let mut ambiguous = false;
     let mut conflict = false;
     let mut consider = |path: PathBuf| {
-        if !path.join(LYRIC_FILE).is_file() {
+        let _read = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        if !readable_folder(&path) {
             return;
         }
         let meta = match fs::read_to_string(path.join(META_FILE)) {
@@ -230,7 +236,7 @@ pub(crate) fn find_local_recording(
                 meta
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let Ok(song) = super::load_song_from_folder(&path) else {
+                let Ok(song) = super::load_song_locked(&path) else {
                     return;
                 };
                 song.meta
@@ -256,15 +262,14 @@ pub(crate) fn find_local_recording(
         }
     };
     let mut seen = std::collections::HashSet::new();
-    if let Some(index) = fs::read_to_string(root.join(INDEX_FILE))
-        .ok()
+    if let Some(index) = read_optional(&root.join(INDEX_FILE)).ok().flatten()
         .and_then(|s| serde_json::from_str::<BTreeMap<String, LibraryIndexEntry>>(&s).ok())
     {
         for (id, item) in index {
             if is_pure_numeric_folder(&id) {
                 let path = root.join(id);
-                seen.insert(path.clone());
                 if matches_title(&item.title) {
+                    seen.insert(path.clone());
                     consider(path);
                 }
             }
@@ -293,7 +298,8 @@ pub fn list_local_songs(lyrics_dir: &Path) -> Vec<SongMeta> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() || !path.join(LYRIC_FILE).exists() {
+        let _read = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        if !readable_folder(&path) || transaction::has_pending(&path) {
             continue;
         }
         let folder_name = path
@@ -334,4 +340,11 @@ pub fn list_local_songs(lyrics_dir: &Path) -> Vec<SongMeta> {
             .then_with(|| a.folder_name.cmp(&b.folder_name))
     });
     list
+}
+
+fn readable_folder(path: &Path) -> bool {
+    transaction::safe_dir(path)
+        && super::ensure_regular(&path.join(META_FILE)).is_ok()
+        && super::ensure_regular(&path.join(LYRIC_FILE)).is_ok()
+        && path.join(LYRIC_FILE).is_file()
 }

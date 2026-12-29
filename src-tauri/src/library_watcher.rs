@@ -1,21 +1,21 @@
-use crate::{commands::AppState, storage, storage::load_song_from_folder};
+use crate::{commands::{emit_main, emit_ui, refresh_library, AppState}, storage, storage::load_song_from_folder};
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use tauri::{Emitter, Manager};
+use tauri::Manager;
+
+fn target_dir(state: &AppState) -> PathBuf {
+    let root = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
+    std::path::absolute(&root).unwrap_or(root)
+}
 
 fn same_dir(state: &AppState, target: &Path) -> bool {
-    Path::new(
-        &state
-            .settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lyrics_dir,
-    ) == target
+    target_dir(state) == target
 }
+
 fn collect_changes(root: &Path, event: notify::Event, folders: &mut BTreeSet<PathBuf>) {
     if !matches!(
         event.kind,
@@ -28,16 +28,19 @@ fn collect_changes(root: &Path, event: notify::Event, folders: &mut BTreeSet<Pat
             continue;
         }
         if let Some(parent) = path.parent() {
-            if parent == root && path.extension().is_none() {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+            if parent == root {
+                if matches!(event.kind, EventKind::Modify(kind) if !matches!(kind, notify::event::ModifyKind::Name(_))) {
+                    continue;
+                }
+                if name.starts_with('.') || name.ends_with(".tmp")
+                    || name.starts_with(storage::INDEX_FILE)
+                    || name.starts_with(storage::CUSTOM_READINGS_FILE)
+                    || path.is_file() { continue; }
                 folders.insert(path);
-            } else if path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ["lrc", "json", "toml"]
-                        .iter()
-                        .any(|e| ext.eq_ignore_ascii_case(e))
-                })
+            } else if parent.parent() == Some(root)
+                && [storage::LYRIC_FILE, storage::META_FILE, storage::RUBY_FILE, storage::TRANS_FILE, storage::ROMA_FILE]
+                    .iter().any(|file| name.eq_ignore_ascii_case(file))
             {
                 folders.insert(parent.to_owned());
             }
@@ -56,30 +59,31 @@ pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
             }) else {
                 return;
             };
-            let mut watched: Option<PathBuf> = None;
+            let mut watched: Option<(PathBuf, Option<std::time::SystemTime>)> = None;
             loop {
                 let state = watch_handle.state::<AppState>();
-                let target = PathBuf::from(
-                    &state
-                        .settings
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .lyrics_dir,
-                );
-                if watched.as_ref() != Some(&target) {
-                    if let Some(old) = watched.take() {
+                let target = target_dir(&state);
+                let identity = std::fs::metadata(&target).ok().map(|m| m.created().ok());
+                if watched.as_ref().map(|(path, created)| (path, *created)) != identity.map(|id| (&target, id)) {
+                    if let Some((old, _)) = watched.take() {
                         let _ = watcher.unwatch(&old);
                     }
+                    let Some(created) = identity else { continue };
                     if let Err(err) = watcher.watch(&target, RecursiveMode::Recursive) {
                         eprintln!("Cannot watch {}: {err}", target.display());
                         std::thread::sleep(Duration::from_secs(2));
                         continue;
                     }
-                    watched = Some(target.clone());
+                    watched = Some((target.clone(), created));
+                    refresh_library(&watch_handle);
                 }
                 let ev = match rx.recv_timeout(Duration::from_millis(500)) {
                     Ok(Ok(ev)) => ev,
-                    Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Ok(Err(_)) => {
+                        if let Some((old, _)) = watched.take() { let _ = watcher.unwatch(&old); }
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 let mut folders = BTreeSet::new();
@@ -99,6 +103,7 @@ pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
                     let delay = Duration::from_millis(450).saturating_sub(last.elapsed());
                     drop(last);
                     std::thread::sleep(delay);
+                    for ev in rx.try_iter().take(4096).flatten() { collect_changes(&target, ev, &mut folders); }
                 }
                 if !same_dir(&state, &target) {
                     continue;
@@ -113,30 +118,34 @@ pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
                 // Notify main window about any changed song folder so detached editing hot-reloads too
                 for parent in &folders {
                     if parent.join("lyric.lrc").exists() {
-                        let _ = watch_handle.emit_to(
-                            "main",
+                        emit_main(
+                            &watch_handle,
                             "local-song-file-changed",
                             parent.to_string_lossy(),
                         );
                     }
                 }
-                if let Some(folder) = current_folder.filter(|p| folders.contains(p)) {
-                    if let Ok(song) = load_song_from_folder(&folder) {
-                        let mut current =
-                            state.current_song.lock().unwrap_or_else(|e| e.into_inner());
-                        if current
-                            .as_ref()
-                            .is_some_and(|s| Path::new(&s.folder_path) == folder)
-                        {
-                            *current = Some(song.clone());
-                            drop(current);
-                            let _ = watch_handle.emit("song-loaded", song);
+                if let Some(folder) = current_folder {
+                    let absolute = std::path::absolute(&folder).unwrap_or_else(|_| folder.clone());
+                    if folders.contains(&absolute) && absolute.parent() == Some(target.as_path()) {
+                        let next = match load_song_from_folder(&folder) {
+                            Ok(song) => Some(Some(song)),
+                            Err(_) if matches!(folder.join(storage::LYRIC_FILE).try_exists(), Ok(false)) => Some(None),
+                            Err(_) => None, // Preserve current state on transient sharing errors.
+                        };
+                        if let Some(next) = next.filter(|_| same_dir(&state, &target)) {
+                            let mut current = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
+                            if current.as_ref().is_some_and(|s| Path::new(&s.folder_path) == folder) {
+                                *current = next.clone();
+                                drop(current);
+                                emit_ui(&watch_handle, "song-loaded", next);
+                            }
                         }
                     }
                 }
-                let lib = storage::list_local_songs(&target);
                 if same_dir(&state, &target) {
-                    let _ = watch_handle.emit_to("main", "library-updated", &lib);
+                    storage::write_library_index(&target);
+                    refresh_library(&watch_handle);
                 }
             }
         })
@@ -160,4 +169,13 @@ fn batch_tracks_all_changed_folders() {
         );
     }
     assert_eq!(folders, BTreeSet::from(["lib/a".into(), "lib/b".into()]));
+}
+
+#[test]
+fn dotted_folders_are_tracked_but_root_housekeeping_is_ignored() {
+    let mut folders = BTreeSet::new();
+    for p in ["lib/Mrs. GREEN APPLE", "lib/index.json", "lib/index.json.bak", "lib/custom_readings.toml", "lib/.lrcstudio-pending.json", "lib/a/unused.lrc"] {
+        collect_changes(Path::new("lib"), notify::Event::new(EventKind::Remove(notify::event::RemoveKind::Any)).add_path(p.into()), &mut folders);
+    }
+    assert_eq!(folders, BTreeSet::from(["lib/Mrs. GREEN APPLE".into()]));
 }

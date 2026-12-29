@@ -17,6 +17,8 @@ import type { LoadedSong, PlayerSnapshot, RubySpan } from "../../shared/types";
 import type { TabId } from "./Sidebar";
 
 export interface EditingRubyState {
+  folderPath: string;
+  lineText: string;
   lineIndex: number;
   ruby: RubySpan;
   newReading: string;
@@ -228,6 +230,8 @@ export const LyricsTab: React.FC<LyricsTabProps> = ({
                         title={t.clickToEditRubyTitle}
                         onClick={() =>
                           onEditRuby({
+                            folderPath: song.folder_path,
+                            lineText: line.text,
                             lineIndex: line.index,
                             ruby: seg.ruby,
                             newReading: seg.reading,

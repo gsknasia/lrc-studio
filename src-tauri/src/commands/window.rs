@@ -38,57 +38,43 @@ pub(crate) fn save_window_settings(
     edit(&mut next)?;
     crate::storage::save_settings(&state.data_root, &next)?;
     *live = next.clone();
+    drop(live);
+    if let Some(lifecycle) = app.try_state::<super::WindowLifecycle>() {
+        lifecycle.clear_pending_geometry();
+    }
     Ok(next)
 }
 
 pub fn restore_overlay_geometry(app: &AppHandle, settings: &AppSettings) {
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        if let (Some(w), Some(h)) = (
-            settings.overlay.window_width,
-            settings.overlay.window_height,
-        ) {
-            if w >= 300 && h >= 80 {
-                let _ = overlay.set_size(tauri::PhysicalSize::new(w, h));
-            }
+    let Some(overlay) = app.get_webview_window("overlay") else { return };
+    let cfg = &settings.overlay;
+    // Let Windows switch DPI before restoring the saved physical size.
+    if let (Some(x), Some(y)) = (cfg.window_x, cfg.window_y) {
+        let visible = overlay.available_monitors().unwrap_or_default().iter().any(|m| {
+            let work = m.work_area();
+            let dx = i64::from(x) - i64::from(work.position.x);
+            let dy = i64::from(y) - i64::from(work.position.y);
+            dx > -i64::from(cfg.window_width.unwrap_or(300)) + 60
+                && dx < i64::from(work.size.width) - 60
+                && dy > -40 && dy < i64::from(work.size.height) - 40
+        });
+        if visible {
+            let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
+        } else if let Ok(Some(m)) = overlay.primary_monitor() {
+            let p = m.work_area().position;
+            let _ = overlay.set_position(tauri::PhysicalPosition::new(p.x + 20, p.y + 20));
         }
-
-        match settings.overlay.position_mode.as_str() {
-            "bottom_center" | "top_center" => {
-                apply_pinned_position(
-                    &overlay,
-                    &settings.overlay.position_mode,
-                    settings.overlay.bottom_margin,
-                );
-            }
-            _ => {
-                if let (Some(x), Some(y)) = (settings.overlay.window_x, settings.overlay.window_y)
-                {
-                    let valid_on_monitor = overlay
-                        .available_monitors()
-                        .map(|monitors| {
-                            if monitors.is_empty() {
-                                return true;
-                            }
-                            monitors.iter().any(|m| {
-                                let mp = m.position();
-                                let ms = m.size();
-                                x >= mp.x - 400
-                                    && x <= mp.x + ms.width as i32 - 60
-                                    && y >= mp.y - 60
-                                    && y <= mp.y + ms.height as i32 - 40
-                            })
-                        })
-                        .unwrap_or(true);
-                    if valid_on_monitor {
-                        let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
-                    }
-                }
-            }
-        }
+    }
+    if let (Some(w @ 300..=8000), Some(h @ 80..=4000)) = (cfg.window_width, cfg.window_height) {
+        let _ = overlay.set_size(tauri::PhysicalSize::new(w, h));
+    }
+    if matches!(cfg.position_mode.as_str(), "bottom_center" | "top_center") {
+        apply_pinned_position(&overlay, &cfg.position_mode, cfg.bottom_margin);
     }
 }
 
 pub fn apply_pinned_position(overlay: &tauri::WebviewWindow, mode: &str, margin_px: i32) {
+    if overlay.is_minimized().unwrap_or(false) { return; }
     let monitor = overlay
         .current_monitor()
         .ok()
@@ -102,7 +88,7 @@ pub fn apply_pinned_position(overlay: &tauri::WebviewWindow, mode: &str, margin_
     let win_size = overlay
         .outer_size()
         .unwrap_or_else(|_| tauri::PhysicalSize::new(960, 220));
-    let margin_phys = (margin_px as f64 * scale).round() as i32;
+    let margin_phys = (margin_px.clamp(0, 10000) as f64 * scale).round().min(work.size.height.saturating_sub(win_size.height) as f64) as i32;
 
     let x = work.position.x + ((work.size.width as i32 - win_size.width as i32) / 2);
     let y = if mode == "top_center" {
@@ -162,7 +148,7 @@ pub fn apply_auto_start(enabled: bool) -> Result<(), String> {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
         use windows::Win32::System::Registry::{
-            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
             KEY_SET_VALUE, REG_SZ,
         };
 
@@ -176,21 +162,31 @@ pub fn apply_auto_start(enabled: bool) -> Result<(), String> {
         let value_name = to_wide(OsStr::new("LrcStudio"));
 
         unsafe {
+            let exe = if enabled {
+                Some(std::env::current_exe().map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
             let mut hkey = HKEY::default();
-            let open_res = RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                Some(0),
-                KEY_SET_VALUE,
-                &mut hkey,
-            );
+            let open_res = if enabled {
+                RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut hkey)
+            } else {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(subkey.as_ptr()),
+                    Some(0),
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                )
+            };
+            if !enabled && open_res == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
             if open_res.is_err() {
                 return Err(format!("无法打开开机自启注册表项: {:?}", open_res));
             }
 
-            let op_res = if enabled {
-                let exe = std::env::current_exe()
-                    .map_err(|e| format!("获取程序路径失败: {e}"))?;
+            let op_res = if let Some(exe) = exe {
                 let cmd = format!("\"{}\" --autostart", exe.display());
                 let data_w = to_wide(OsStr::new(&cmd));
                 let byte_slice = std::slice::from_raw_parts(
@@ -329,6 +325,7 @@ pub fn suspend_main_webview(app: &AppHandle) {
 
 fn set_main_active(app: &AppHandle, active: bool) {
     let lifecycle = app.state::<super::WindowLifecycle>().inner().clone();
+    lifecycle.set_hidden(!active);
     let id = lifecycle.transition();
     #[cfg(windows)]
     if let Some(win) = app.get_webview_window("main") {
@@ -359,8 +356,11 @@ fn set_main_active(app: &AppHandle, active: bool) {
                 return;
             }
             if let Ok(c) = core {
+                let resume = c.clone();
                 let handler = TrySuspendCompletedHandler::create(Box::new(move |status, ok| {
-                    if lifecycle.current(id) {
+                    if status.is_ok() && ok && !lifecycle.hidden() {
+                        resume.Resume()?;
+                    } else if lifecycle.current(id) {
                         if status.is_ok() && ok {
                             trim_process_working_set();
                         } else {
@@ -388,28 +388,57 @@ pub fn show_main_window(app: AppHandle) {
         let _ = win.unminimize();
         let _ = win.set_focus();
     }
-    // Resync latest track metadata, loaded song & library in case changes happened while suspended
-    if let Some(state) = app.try_state::<AppState>() {
-        let song = state
-            .current_song
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let snap = state.player.snapshot();
-        let settings = state
-            .settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let status = state
-            .fetch_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let _ = app.emit_to("main", "settings-updated", &settings);
-        let _ = app.emit_to("main", "song-status", &status);
-        let _ = app.emit_to("main", "player-meta-updated", &snap);
-        let _ = app.emit_to("main", "song-loaded", &song);
-        let _ = app.emit_to("main", "library-refresh-requested", ());
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if app
+            .try_state::<super::WindowLifecycle>()
+            .is_some_and(|lc| lc.hidden())
+        {
+            return;
+        }
+        // Resync latest track metadata, loaded song & library in case changes happened while suspended
+        if let Some(state) = app.try_state::<AppState>() {
+            let song = state
+                .current_song
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut snap = state.player.snapshot();
+            if snap.connected && snap.duration_ms == 0 {
+                if let Some(ref s) = song {
+                    if s.meta.duration_ms > 0
+                        && crate::matching::gate::local_match(
+                            &snap.title,
+                            &snap.artist,
+                            &snap.album,
+                            0,
+                            &s.meta,
+                        )
+                    {
+                        snap.duration_ms = s.meta.duration_ms;
+                    }
+                }
+            }
+            let settings = state
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let status = state
+                .fetch_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if app
+                .try_state::<super::WindowLifecycle>()
+                .is_some_and(|lc| lc.hidden())
+            {
+                return;
+            }
+            let _ = app.emit_to("main", "settings-updated", &settings);
+            let _ = app.emit_to("main", "song-status", &status);
+            let _ = app.emit_to("main", "player-meta-updated", &snap);
+            let _ = app.emit_to("main", "song-loaded", &song);
+            let _ = app.emit_to("main", "library-refresh-requested", ());
+        }
+    });
 }

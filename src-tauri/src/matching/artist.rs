@@ -38,17 +38,48 @@ pub fn is_generic_artist_placeholder(token: &str) -> bool {
     )
 }
 
+fn strip_guest_suffix(artist: &str) -> &str {
+    static GUEST: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?i)(?:feat(?:uring)?|ft|prod)\.?\s+").unwrap());
+    for m in GUEST.find_iter(artist) {
+        let prev = artist[..m.start()].chars().next_back();
+        if prev.is_none_or(|c| !c.is_ascii_alphanumeric()) {
+            return &artist[..m.start()];
+        }
+    }
+    artist
+}
+
+fn split_outside_parens(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' | '[' | '（' | '【' => depth += 1,
+            ')' | ']' | '）' | '】' => depth = depth.saturating_sub(1),
+            '/' | '、' | '&' | ',' | ';' | '×' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
 /// Extract clean individual artist tokens from a multi-artist SMTC string and optional `(feat. ...)` in title,
 /// automatically excluding generic compilation placeholders (`Various Artists`, `群星`, `V.A.`, etc.).
 pub fn extract_artist_tokens(artist: &str, title: &str) -> Vec<String> {
     static PAREN_RE: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"[\(\[（【][^)\]）】]*[\)\]）】]").unwrap());
     static FEAT_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?i)(?:feat\.?|ft\.?|featuring|prod\.?)\s*([^)\]）】]+)").unwrap()
+        Regex::new(r"(?i)(?:feat\.?|ft\.?|featuring|prod\.?)\s+([^)\]）】]+)").unwrap()
     });
 
     let mut raw_parts: Vec<String> = Vec::new();
-    for part in artist.split(['/', '、', '&', ',', ';', '×']) {
+    for part in split_outside_parens(artist) {
         let stripped = PAREN_RE.replace_all(part, "");
         let t = stripped.trim();
         if !t.is_empty() && !is_generic_artist_placeholder(t) {
@@ -63,12 +94,22 @@ pub fn extract_artist_tokens(artist: &str, title: &str) -> Vec<String> {
                 && !inner.to_ascii_lowercase().starts_with("cv")
                 && !is_generic_artist_placeholder(inner)
             {
-                raw_parts.push(inner.to_string());
+                for alias in inner.split(['/', '、', ';']) {
+                    let alias = alias.trim();
+                    if !alias.is_empty() && !is_generic_artist_placeholder(alias) {
+                        raw_parts.push(alias.to_string());
+                    }
+                }
             }
         }
     }
 
     for cap in FEAT_RE.captures_iter(title) {
+        let full = cap.get(0).unwrap();
+        let prev = title[..full.start()].chars().next_back();
+        if prev.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
         let inner = cap[1].trim();
         for sub in inner.split(['/', '、', '&', ',']) {
             let cleaned = PAREN_RE.replace_all(sub, "");
@@ -145,13 +186,8 @@ pub fn artist_token_matches(expected: &str, cand: &str) -> bool {
             && is_word_subsequence(shorter, longer);
     }
 
-    // At least one side contains CJK/Kana/Hangul: allow containment only when the shorter side
-    // is >= 2 chars and covers at least half the longer side.
-    let min_chars = ek.chars().count().min(ck.chars().count());
-    let max_chars = ek.chars().count().max(ck.chars().count());
-    min_chars >= 2
-        && (min_chars as f64) / (max_chars as f64) >= 0.50
-        && (ck.contains(&ek) || ek.contains(&ck))
+    // Non-ASCII aliases must match an entire normalized token.
+    false
 }
 
 /// Compute artist match coverage in `[0.0, 1.0]`.
@@ -196,49 +232,188 @@ pub fn artist_match_ratio(
 
 /// Guest credits in the title or after "feat." are not evidence of a matching lead.
 fn leads(artist: &str) -> Vec<String> {
-    static GUEST: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"(?i)\b(?:feat(?:uring)?|ft|prod)\.?\s+").unwrap());
-    let primary = GUEST.split(artist).next().unwrap_or("");
+    let primary = strip_guest_suffix(artist);
     extract_artist_tokens(primary.trim_end_matches([' ', '(', '（']), "")
 }
 
+/// Split lead artists into collaborator groups where parenthesized aliases belong
+/// to the same collaborator, deduplicating repeated collaborator groups.
+fn lead_groups(artist: &str) -> Vec<Vec<String>> {
+    let primary = strip_guest_suffix(artist).trim_end_matches([' ', '(', '（']);
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for part in split_outside_parens(primary) {
+        let tokens = extract_artist_tokens(part.trim_end_matches([' ', '(', '（']), "");
+        if tokens.is_empty() {
+            continue;
+        }
+        let dup = groups.iter().any(|existing| {
+            existing.len() == tokens.len()
+                && existing
+                    .iter()
+                    .all(|x| tokens.iter().any(|y| normalize_key(x) == normalize_key(y)))
+        });
+        if !dup {
+            groups.push(tokens);
+        }
+    }
+    groups
+}
+
+fn exact_group_matches(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|x| {
+        b.iter().any(|y| {
+            normalize_key(x) == normalize_key(y)
+                || (x.is_ascii()
+                    && y.is_ascii()
+                    && ascii_words(x).len() == ascii_words(y).len()
+                    && artist_token_matches(x, y))
+        })
+    })
+}
+
+fn bijective_groups_match(left: &[Vec<String>], right: &[Vec<String>]) -> bool {
+    if left.is_empty() || left.len() != right.len() {
+        return false;
+    }
+    let n = left.len();
+    // Quick bidirectional necessity check
+    if !left
+        .iter()
+        .all(|a| right.iter().any(|b| exact_group_matches(a, b)))
+        || !right
+            .iter()
+            .all(|b| left.iter().any(|a| exact_group_matches(a, b)))
+    {
+        return false;
+    }
+    if n <= 1 {
+        return true;
+    }
+    // Exact 1-to-1 bipartite matching (small collaborator count; cap recursion cleanly)
+    if n > 8 {
+        return true;
+    }
+    fn assign(
+        idx: usize,
+        left: &[Vec<String>],
+        right: &[Vec<String>],
+        used: &mut [bool],
+    ) -> bool {
+        if idx == left.len() {
+            return true;
+        }
+        for j in 0..right.len() {
+            if !used[j] && exact_group_matches(&left[idx], &right[j]) {
+                used[j] = true;
+                if assign(idx + 1, left, right, used) {
+                    return true;
+                }
+                used[j] = false;
+            }
+        }
+        false
+    }
+    let mut used = vec![false; n];
+    assign(0, left, right, &mut used)
+}
+
 pub(crate) fn lead_agreement(expected: &str, actual: &str, aliases: &[String]) -> Option<bool> {
-    let expected = leads(expected);
-    if expected.is_empty() {
+    let exp_groups = lead_groups(expected);
+    if exp_groups.is_empty() {
         return None;
     }
-    let actual = leads(actual);
+    let act_groups = lead_groups(actual);
+    let alias_tokens: Vec<String> = aliases
+        .iter()
+        .flat_map(|alias| leads(alias))
+        .collect();
     // Aliases are not extra artists. Never infer a match from a title credit.
-    let primary = expected.first()?;
-    let primary_hit = actual.iter().any(|b| artist_token_matches(primary, b))
-        || aliases
+    let primary_group = exp_groups.first()?;
+    let primary_hit = act_groups
+        .iter()
+        .any(|g| g.iter().any(|b| primary_group.iter().any(|p| artist_token_matches(p, b))))
+        || alias_tokens
             .iter()
-            .flat_map(|alias| leads(alias))
-            .any(|b| artist_token_matches(primary, &b));
+            .any(|b| primary_group.iter().any(|p| artist_token_matches(p, b)));
     // A shared secondary credit alone cannot identify a collaboration.
     Some(
         primary_hit
-            && (expected.len() == 1
-                || actual.len() <= 1
-                || expected.iter().any(|a| artist_token_matches(a, &actual[0]))
-                || aliases
+            && (exp_groups.len() == 1
+                || act_groups.len() <= 1
+                || exp_groups.iter().any(|g| {
+                    g.iter()
+                        .any(|a| act_groups[0].iter().any(|b| artist_token_matches(a, b)))
+                })
+                || alias_tokens
                     .iter()
-                    .any(|alias| artist_token_matches(primary, alias))),
+                    .any(|b| primary_group.iter().any(|p| artist_token_matches(p, b)))),
     )
 }
 
 pub(crate) fn same_artist(a: &str, b: &str) -> bool {
-    let left = leads(a);
-    let right = leads(b);
-    !left.is_empty()
-        && left.len() == right.len()
-        && left.iter().all(|a| {
-            right.iter().any(|b| {
-                normalize_key(a) == normalize_key(b)
-                    || (a.is_ascii()
-                        && b.is_ascii()
-                        && ascii_words(a).len() == ascii_words(b).len()
-                        && artist_token_matches(a, b))
-            })
+    let left = lead_groups(a);
+    let right = lead_groups(b);
+    bijective_groups_match(&left, &right)
+}
+
+/// Extract featured artists embedded in a title like `"Song (feat. Artist B)"`.
+pub(crate) fn extract_title_featured_artists(title: &str) -> Vec<String> {
+    extract_artist_tokens("", title)
+}
+
+/// Check whether `actual`'s primary (`[0]`) lead artist matches one of `expected`'s
+/// lead collaborators (used only when album + duration strictly corroborate a
+/// multi-collaborator track where one platform omits a circle/label credit).
+pub(crate) fn primary_actual_matches_any_expected_lead(
+    expected: &str,
+    actual: &str,
+    aliases: &[String],
+) -> bool {
+    let exp_groups = lead_groups(expected);
+    let act_groups = lead_groups(actual);
+    if exp_groups.len() < 2 {
+        return false;
+    }
+    let Some(act_primary) = act_groups.first() else {
+        return false;
+    };
+    let alias_tokens: Vec<String> = aliases.iter().flat_map(|a| leads(a)).collect();
+    exp_groups.iter().any(|eg| {
+        eg.iter().any(|e| {
+            act_primary.iter().any(|a| artist_token_matches(e, a))
+                || alias_tokens.iter().any(|a| artist_token_matches(e, a))
         })
+    })
+}
+
+/// Compare two artist credits where `a_aliases` / `b_aliases` hold localized aliases
+/// for each credit's primary (`[0]`) lead artist only—so a multi-artist duet can never
+/// collapse into a solo track via its primary artist's alias.
+pub(crate) fn same_artist_with_aliases(
+    a: &str,
+    a_aliases: &[String],
+    b: &str,
+    b_aliases: &[String],
+) -> bool {
+    let mut left = lead_groups(a);
+    let mut right = lead_groups(b);
+    if let Some(first) = left.first_mut() {
+        for alias in a_aliases {
+            for tok in leads(alias) {
+                if !first.iter().any(|x| normalize_key(x) == normalize_key(&tok)) {
+                    first.push(tok);
+                }
+            }
+        }
+    }
+    if let Some(first) = right.first_mut() {
+        for alias in b_aliases {
+            for tok in leads(alias) {
+                if !first.iter().any(|x| normalize_key(x) == normalize_key(&tok)) {
+                    first.push(tok);
+                }
+            }
+        }
+    }
+    bijective_groups_match(&left, &right)
 }

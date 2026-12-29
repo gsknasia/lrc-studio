@@ -1,5 +1,5 @@
 import React from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invokeAction } from "../invokeAction";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
@@ -46,11 +46,6 @@ export const MainTopbar: React.FC<MainTopbarProps> = ({
     <header
       className="topbar"
       data-tauri-drag-region
-      onDoubleClick={(e) => {
-        if ((e.target as HTMLElement).closest("button, input") === null) {
-          getCurrentWindow().toggleMaximize().catch(() => {});
-        }
-      }}
     >
       <div className="topbar-left" data-tauri-drag-region>
         <span className="topbar-title" data-tauri-drag-region>
@@ -74,6 +69,7 @@ export const MainTopbar: React.FC<MainTopbarProps> = ({
         {/* Collapsible floating toolbar anchor (opens as a sleek glass overlay to the left of [<]) */}
         <div ref={topbarToolsRef} className="topbar-tools-anchor">
           <div
+            inert={!topbarToolsOpen}
             className={`topbar-floating-drawer ${topbarToolsOpen ? "open" : ""}`}
           >
             {song && (
@@ -82,7 +78,7 @@ export const MainTopbar: React.FC<MainTopbarProps> = ({
                 className="topbar-icon-btn"
                 title={t.openSongFolderTitle}
                 onClick={() =>
-                  invoke("open_path_in_explorer", { path: song.folder_path })
+                  invokeAction("open_path_in_explorer", { path: song.folder_path })
                 }
               >
                 <FolderOpen size={14} />
@@ -128,7 +124,7 @@ export const MainTopbar: React.FC<MainTopbarProps> = ({
                   type="button"
                   className={`topbar-icon-btn ${settings.overlay.visible ? "active" : ""}`}
                   title={`${t.overlayBtn} — ${t.overlayToggleTitle}`}
-                  onClick={() => invoke("toggle_overlay_visible")}
+                  onClick={() => invokeAction("toggle_overlay_visible")}
                 >
                   {settings.overlay.visible ? (
                     <Eye size={14} />
@@ -140,7 +136,7 @@ export const MainTopbar: React.FC<MainTopbarProps> = ({
                   type="button"
                   className={`topbar-icon-btn ${settings.overlay.locked ? "active" : ""}`}
                   title={`${settings.overlay.locked ? t.lockedBtn : t.lockBtn} — ${t.overlayLockTitle}`}
-                  onClick={() => invoke("toggle_overlay_lock")}
+                  onClick={() => invokeAction("toggle_overlay_lock")}
                 >
                   {settings.overlay.locked ? (
                     <Lock size={14} />

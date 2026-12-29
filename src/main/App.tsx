@@ -1,6 +1,6 @@
 import { coverSource } from "./hooks/coverSelection";
 import { playbackPosition } from "../shared/player";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 import { fmt } from "../shared/i18n";
@@ -31,36 +31,36 @@ export default function App() {
     viewModeRef.current = viewMode;
   }, [viewMode]);
 
-  // Two-phase choreographed mode transition:
-  // 1) Animate out current view cleanly at its current WebView zoom
-  // 2) Switch WebView zoom (120% <-> 100%) behind a brief dark veil so zero zoom snap is visible
-  // 3) Mount & animate in target view already settled at its exact zoom!
-  const handleEnterViewingMode = async () => {
-    if (viewModeRef.current === "viewing" || modeTransition !== "idle") return;
-    setModeTransition("exiting-edit");
-    await new Promise((r) => window.setTimeout(r, 155));
-    setModeTransition("switching-zoom");
-    await invoke("set_main_window_zoom_override", { zoom: 1.0 }).catch(() => {});
-    await new Promise((r) => window.setTimeout(r, 40));
-    viewModeRef.current = "viewing";
-    setViewMode("viewing");
-    setModeTransition("idle");
+  const transitionLock = useRef(false);
+  useEffect(() => {
+    // Reloading WebView2 mounts the editor even if the old renderer died in viewing mode.
+    void invoke("set_main_window_zoom_override", { zoom: null }).catch(console.error);
+  }, []);
+  const switchMode = async (target: "edit" | "viewing") => {
+    if (transitionLock.current || viewModeRef.current === target) return;
+    transitionLock.current = true;
+    const entering = target === "viewing";
+    try {
+      setModeTransition(entering ? "exiting-edit" : "exiting-viewing");
+      await new Promise(resolve => window.setTimeout(resolve, entering ? 155 : 185));
+      setModeTransition("switching-zoom");
+      await invoke("set_main_window_zoom_override", { zoom: entering ? 1 : null });
+      await new Promise(resolve => window.setTimeout(resolve, 45));
+      if (!entering) {
+        const c = clockRef.current;
+        setDisplayPosMs(Math.round(playbackPosition(c, performance.now()) + c.effectiveOffsetMs));
+      }
+      viewModeRef.current = target;
+      setViewMode(target);
+    } catch (error) {
+      showToast(String(error));
+    } finally {
+      transitionLock.current = false;
+      setModeTransition("idle");
+    }
   };
-
-  const handleExitViewingMode = async () => {
-    if (viewModeRef.current === "edit" || modeTransition !== "idle") return;
-    setModeTransition("exiting-viewing");
-    await new Promise((r) => window.setTimeout(r, 185));
-    setModeTransition("switching-zoom");
-    await invoke("set_main_window_zoom_override", { zoom: null }).catch(() => {});
-    await new Promise((r) => window.setTimeout(r, 45));
-    viewModeRef.current = "edit";
-    const c = clockRef.current;
-    const rawPos = playbackPosition(c, performance.now());
-    setDisplayPosMs(Math.max(0, Math.round(rawPos + c.effectiveOffsetMs)));
-    setViewMode("edit");
-    setModeTransition("idle");
-  };
+  const handleEnterViewingMode = () => switchMode("viewing");
+  const handleExitViewingMode = () => switchMode("edit");
 
   const [tab, setTab] = useState<TabId>("lyrics");
   const [topbarToolsOpen, setTopbarToolsOpen] = useState(false);
@@ -94,14 +94,24 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   };
 
+  useEffect(() => {
+    const failed = (event: Event) => showToast((event as CustomEvent<string>).detail);
+    window.addEventListener("studio-action-failed", failed);
+    return () => {
+      window.removeEventListener("studio-action-failed", failed);
+      if (toastTimer.current) window.clearTimeout(toastTimer.current);
+      if (flashTimer.current) window.clearTimeout(flashTimer.current);
+    };
+  }, []);
+
   const {
-    settings, setSettings, systemFonts, t, saveSettings, setUiScalePct,
+    settings, setSettings, systemFonts, t, saveSettings, flushSettings, setUiScalePct,
   } = useAppSettings({
     viewModeRef, tab, showToast,
   });
 
   const {
-    player, playingSong, setPlayingSong, setEditingSong,
+    player, playingSong, setEditingSong,
     manualPlayingOverride, setManualPlayingOverride, selectionId, localSongs,
     setLocalSongs, fetchStatus, displayPosMs, setDisplayPosMs, clockRef, song,
     isDetachedEditing, canReturnToPlaying, playingSongRef, viewingWakeRef,
@@ -116,7 +126,7 @@ export default function App() {
     displayedGlobalOffset, resettingLibrary, resetLibrary, handleOffsetChange,
     handlePlayerGlobalOffsetChange,
   } = useCalibration({
-    settings, setSettings, t, player, playingSong, setPlayingSong, setEditingSong,
+    settings, t, player, playingSong, setEditingSong,
     setLocalSongs, showToast,
   });
 
@@ -144,12 +154,20 @@ export default function App() {
     expandedPreviewKey, previewLoadingKey, previewCache, handleSearch,
     handleTogglePreview, handleApplyCandidate,
   } = useLyricsSearch({
-    t, player, setEditingSong, selectionId, setTab, showToast,
+    t, player, setEditingSong, setManualPlayingOverride, selectionId, setTab, showToast,
   });
 
-  const { coverSrc, coverFailed, coverNote, onCoverError } = useCoverArt(
+  const activeCoverSource = coverSource(activePlayerKey, settings?.preferred_lyric_source);
+  const {
+    coverSrc,
+    coverInfo,
+    coverFailed,
+    applyManualCover,
+    resetTrackCover,
+    onCoverError,
+  } = useCoverArt(
     player,
-    coverSource(activePlayerKey, settings?.preferred_lyric_source),
+    activeCoverSource,
     !player?.connected ? playingSong?.meta.cover_url ?? "" : "",
   );
 
@@ -177,6 +195,10 @@ export default function App() {
   );
 
   // Silky damped ease-out auto-scroll for LyricsTab (cancels cleanly if user scrolls manually)
+  useLayoutEffect(() => {
+    userScrolledUntilRef.current = 0;
+    if (contentScrollRef.current) contentScrollRef.current.scrollTop = 0;
+  }, [tab, song?.folder_path, viewMode]);
   const smoothScrollRafRef = useRef<number>(0);
   const userScrolledUntilRef = useRef<number>(0);
   useEffect(() => {
@@ -235,7 +257,7 @@ export default function App() {
     const duration = Math.min(560, Math.max(320, Math.abs(delta) * 0.65));
 
     const step = (now: number) => {
-      const tNorm = Math.min(1, (now - startTime) / duration);
+      const tNorm = Math.max(0, Math.min(1, (now - startTime) / duration));
       // Quintic ease-out: silky fast glide, ultra-gentle landing
       const eased = 1 - Math.pow(1 - tNorm, 4);
       container.scrollTop = startTop + delta * eased;
@@ -253,7 +275,7 @@ export default function App() {
         smoothScrollRafRef.current = 0;
       }
     };
-  }, [activeIdx, tab, isDetachedEditing]);
+  }, [activeIdx, tab, isDetachedEditing, song?.folder_path, viewMode]);
 
   const activePlayerDisplayName =
     activePlayerKey === "applemusic"
@@ -264,9 +286,10 @@ export default function App() {
           ? t.smtcNetEase
           : t.playerOtherLabel;
 
+  const rawPosition = playbackPosition(clockRef.current, performance.now());
   const progressPct =
     player && player.duration_ms > 0
-      ? Math.min(100, (displayPosMs / player.duration_ms) * 100)
+      ? Math.min(100, (rawPosition / player.duration_ms) * 100)
       : 0;
 
   if (modeTransition === "switching-zoom") {
@@ -282,7 +305,6 @@ export default function App() {
           player={player}
           settings={settings}
           coverSrc={coverSrc}
-          coverNote={coverNote ? t[coverNote] : ""}
           coverFailed={coverFailed}
           onCoverError={onCoverError}
           clockRef={clockRef}
@@ -290,7 +312,7 @@ export default function App() {
           t={t}
           exiting={modeTransition === "exiting-viewing"}
           onExitViewing={handleExitViewingMode}
-          onToggleOverlayVisible={() => invoke("toggle_overlay_visible")}
+          onToggleOverlayVisible={() => invoke("toggle_overlay_visible").catch(error => showToast(String(error)))}
         />
         {toast && <div className="toast">{toast}</div>}
       </>
@@ -309,10 +331,9 @@ export default function App() {
         song={song}
         playingSong={playingSong}
         localSongs={localSongs}
-        displayPosMs={displayPosMs}
+        displayPosMs={rawPosition}
         progressPct={progressPct}
         coverSrc={coverSrc}
-        coverNote={coverNote ? t[coverNote] : ""}
         coverFailed={coverFailed}
         onCoverError={onCoverError}
         displayedSongOffset={displayedSongOffset}
@@ -396,6 +417,14 @@ export default function App() {
               previewCache={previewCache}
               onTogglePreview={handleTogglePreview}
               onApplyCandidate={handleApplyCandidate}
+              player={player}
+              coverInfo={coverInfo}
+              canBindCover={Boolean(
+                player?.connected && activeCoverSource && player.title?.trim() && player.artist?.trim(),
+              )}
+              onApplyManualCover={applyManualCover}
+              onResetTrackCover={resetTrackCover}
+              onShowToast={showToast}
               t={t}
             />
           )}
@@ -440,6 +469,7 @@ export default function App() {
               player={player}
               systemFonts={systemFonts}
               onSaveSettings={saveSettings}
+              onFlushSettings={flushSettings}
               offsetMs={displayedGlobalOffset}
               offsetLabel={activePlayerDisplayName + " · " + t.globalOffsetTitle}
               onOffsetChange={handlePlayerGlobalOffsetChange}

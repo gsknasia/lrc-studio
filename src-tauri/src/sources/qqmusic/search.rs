@@ -1,0 +1,617 @@
+use reqwest::Client;
+use serde_json::{json, Value};
+
+use crate::model::SearchCandidate;
+
+use super::UA;
+use crate::sources::{response_json, score_candidate, title_similarity};
+
+#[derive(Debug, Clone)]
+pub(crate) struct SmartboxAlbumHit {
+    pub name: String,
+    pub artist: String,
+    pub cover_url: String,
+}
+
+fn valid_qq_art_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn album_art(item: &Value) -> Option<String> {
+    let id = ["/album/pmid", "/album/mid"]
+        .into_iter()
+        .filter_map(|path| item.pointer(path)?.as_str())
+        .find(|id| valid_qq_art_id(id))?;
+    Some(format!(
+        "https://y.gtimg.cn/music/photo_new/T002R300x300M000{id}.jpg"
+    ))
+}
+
+fn art_id_from_smartbox_pic(pic: &str) -> Option<String> {
+    let filename = pic.rsplit('/').next()?.strip_suffix(".jpg")?;
+    let (_, id) = filename.split_once("M000")?;
+    valid_qq_art_id(id).then(|| id.to_string())
+}
+
+fn rank_for_details(results: &mut [SearchCandidate], artist: &str) {
+    let matches = |item: &SearchCandidate| {
+        crate::matching::artist::lead_agreement(artist, &item.artist, &item.artist_aliases)
+            == Some(true)
+    };
+    results.sort_by(|a, b| matches(b).cmp(&matches(a)).then_with(|| b.score.total_cmp(&a.score)));
+}
+
+/// Fetches raw album entries from QQ Music's `smartbox_new.fcg` endpoint.
+/// Used for both strict album cover lookup and permissive manual/visual cover search.
+pub(crate) async fn search_album_covers_via_smartbox(
+    client: &Client,
+    query: &str,
+) -> Vec<SmartboxAlbumHit> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let Ok(resp) = client
+        .get("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg")
+        .header("Referer", "https://y.qq.com/")
+        .header("User-Agent", UA)
+        .query(&[("key", q), ("format", "json")])
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(val) = response_json::<Value>(resp).await else {
+        return Vec::new();
+    };
+    let list = val
+        .pointer("/data/album/itemlist")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut hits = Vec::new();
+    for item in list {
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let artist = item
+            .get("singer")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let art_id = item
+            .get("pic")
+            .and_then(|v| v.as_str())
+            .and_then(art_id_from_smartbox_pic)
+            .or_else(|| {
+                item.get("mid")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| valid_qq_art_id(id))
+                    .map(str::to_string)
+            });
+        if let Some(id) = art_id {
+            let cover_url = format!("https://y.gtimg.cn/music/photo_new/T002R300x300M000{id}.jpg");
+            if !hits.iter().any(|h: &SmartboxAlbumHit| h.cover_url == cover_url) {
+                hits.push(SmartboxAlbumHit {
+                    name,
+                    artist,
+                    cover_url,
+                });
+            }
+        }
+    }
+    hits
+}
+
+pub(crate) async fn search_album_cover_via_smartbox(
+    client: &Client,
+    album: &str,
+    artist: &str,
+) -> Option<String> {
+    let clean_al = album.trim();
+    if clean_al.is_empty() || artist.trim().is_empty() {
+        return None;
+    }
+    let expected_key = crate::matching::normalize::normalize_album_key(clean_al);
+    if expected_key.is_empty() {
+        return None;
+    }
+    let mut queries = vec![clean_al.to_string()];
+    let stripped = crate::matching::normalize::strip_trailing_paren(
+        &crate::matching::normalize::clean_title_for_search(clean_al),
+    );
+    if !stripped.is_empty() && !queries.iter().any(|q| q.eq_ignore_ascii_case(&stripped)) {
+        queries.push(stripped);
+    }
+
+    for q in queries {
+        let hits = search_album_covers_via_smartbox(client, &q).await;
+        let mut urls: Vec<String> = Vec::new();
+        for hit in hits {
+            if crate::matching::normalize::normalize_album_key(&hit.name) != expected_key {
+                continue;
+            }
+            if crate::matching::artist::lead_agreement(artist, &hit.artist, &[]) != Some(true) {
+                continue;
+            }
+            if !urls.contains(&hit.cover_url) {
+                urls.push(hit.cover_url);
+            }
+        }
+        if urls.len() == 1 {
+            return urls.into_iter().next();
+        }
+    }
+    None
+}
+
+fn has_promising_qq_hit(
+    results: &[SearchCandidate],
+    expected_title: &str,
+    expected_artist: &str,
+) -> bool {
+    results.iter().any(|c| {
+        title_similarity(expected_title, &c.title) >= 0.72
+            && crate::matching::artist::lead_agreement(
+                expected_artist,
+                &c.artist,
+                &c.artist_aliases,
+            ) != Some(false)
+    })
+}
+
+pub async fn search(
+    client: &Client,
+    query: &str,
+    expected_title: &str,
+    expected_artist: &str,
+    expected_album: &str,
+    expected_duration_ms: u64,
+) -> Result<Vec<SearchCandidate>, String> {
+    let mut results = search_via_smartbox(
+        client,
+        query,
+        expected_title,
+        expected_artist,
+        expected_album,
+        expected_duration_ms,
+    )
+    .await
+    .unwrap_or_default();
+
+    // QQ Music `smartbox_new.fcg` is a title-centric prefix/substring lookup:
+    // - Adding an artist or album name after the title frequently returns 0 hits (e.g. `地球儀 米津玄師`).
+    // - Tracks whose QQ title embeds `(feat. ...)` often need the literal title WITH `(feat. ...)`,
+    //   while bilingual tracks need the core title WITHOUT trailing parenthesized translations.
+    if !has_promising_qq_hit(&results, expected_title, expected_artist) {
+        let raw_t = expected_title.trim();
+        let clean_t = crate::sources::clean_title_for_search(raw_t);
+        let noparen_t = crate::matching::normalize::strip_trailing_paren(&clean_t);
+        let mut fallback_queries: Vec<String> = Vec::new();
+        for candidate_q in [raw_t, noparen_t.as_str(), clean_t.as_str()] {
+            let trimmed = candidate_q.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case(query.trim())
+                && !fallback_queries
+                    .iter()
+                    .any(|q| q.eq_ignore_ascii_case(trimmed))
+            {
+                fallback_queries.push(trimmed.to_string());
+            }
+        }
+        let mut futs = Vec::new();
+        for fq in fallback_queries.into_iter().take(3) {
+            let c = client.clone();
+            let et = expected_title.to_string();
+            let ea = expected_artist.to_string();
+            let eal = expected_album.to_string();
+            futs.push(tokio::spawn(async move {
+                search_via_smartbox(&c, &fq, &et, &ea, &eal, expected_duration_ms)
+                    .await
+                    .unwrap_or_default()
+            }));
+        }
+        for h in futs {
+            if let Ok(extra) = h.await {
+                results.extend(extra);
+            }
+        }
+    }
+
+    if results.is_empty() {
+        if let Ok(extra) = search_via_musicu(
+            client,
+            query,
+            expected_title,
+            expected_artist,
+            expected_album,
+            expected_duration_ms,
+        )
+        .await
+        {
+            results.extend(extra);
+        }
+    }
+
+    // Deduplicate before enriching
+    let mut seen = std::collections::HashSet::new();
+    results.retain(|c| seen.insert(c.source_id.clone()));
+
+    rank_for_details(&mut results, expected_artist);
+    // Only enrich candidates that have genuine title similarity (skip unrelated pinyin hits)
+    // so search stays super fast (~150ms) while still verifying album & duration!
+    let mut enrich_indices: Vec<usize> = Vec::new();
+    for (idx, cand) in results.iter().enumerate() {
+        if enrich_indices.len() >= 4 {
+            break;
+        }
+        if (cand.cover_url.is_none() || cand.album.is_empty() || cand.duration_ms == 0)
+            && title_similarity(expected_title, &cand.title) >= 0.45
+        {
+            enrich_indices.push(idx);
+        }
+    }
+
+    let mut handles = Vec::with_capacity(enrich_indices.len());
+    for &idx in &enrich_indices {
+        let c = client.clone();
+        let sid = results[idx].source_id.clone();
+        handles.push((
+            idx,
+            tokio::spawn(async move { fetch_song_detail(&c, &sid).await }),
+        ));
+    }
+
+    for (idx, h) in handles {
+        if let Ok(Ok((al, dur, singers, cover_url))) = h.await {
+            if let Some(cand) = results.get_mut(idx) {
+                if !al.is_empty() {
+                    cand.album = al;
+                }
+                if dur > 0 {
+                    cand.duration_ms = dur;
+                }
+                if !singers.is_empty() {
+                    cand.artist = singers;
+                }
+                if cover_url.is_some() {
+                    cand.cover_url = cover_url;
+                }
+                cand.score = score_candidate(
+                    expected_title,
+                    expected_artist,
+                    expected_album,
+                    expected_duration_ms,
+                    &cand.title,
+                    &cand.artist,
+                    &cand.album,
+                    cand.duration_ms,
+                    true,
+                );
+            }
+        }
+    }
+
+    results.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(results)
+}
+
+async fn fetch_song_detail(
+    client: &Client,
+    source_id: &str,
+) -> Result<(String, u64, String, Option<String>), String> {
+    let (song_id, song_mid) = source_id.split_once(':').unwrap_or((source_id, ""));
+    let song_id_num = song_id.parse::<u64>().unwrap_or(0);
+    let payload = json!({
+        "comm": { "ct": 11, "cv": 13020508, "format": "json" },
+        "req": {
+            "module": "music.pf_song_detail_svr",
+            "method": "get_song_detail_yqq",
+            "param": {
+                "song_id": song_id_num,
+                "song_mid": song_mid
+            }
+        }
+    });
+
+    let resp = client
+        .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
+        .timeout(std::time::Duration::from_millis(1800))
+        .header("Referer", "https://y.qq.com/")
+        .header("User-Agent", UA)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let val: Value = response_json(resp).await.map_err(|e| e.to_string())?;
+    let ti = val
+        .pointer("/req/data/track_info")
+        .ok_or_else(|| "no track_info".to_string())?;
+
+    let album = ti
+        .pointer("/album/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let cover_url = album_art(ti);
+    let duration_ms = ti
+        .get("interval")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .saturating_mul(1000);
+    let singers = ti
+        .get("singer")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.get("name").and_then(|n| n.as_str()))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        })
+        .unwrap_or_default();
+
+    Ok((album, duration_ms, singers, cover_url))
+}
+
+async fn search_via_smartbox(
+    client: &Client,
+    query: &str,
+    expected_title: &str,
+    expected_artist: &str,
+    expected_album: &str,
+    expected_duration_ms: u64,
+) -> Result<Vec<SearchCandidate>, String> {
+    let resp = client
+        .get("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg")
+        .header("Referer", "https://y.qq.com/")
+        .header("User-Agent", UA)
+        .query(&[("key", query), ("format", "json")])
+        .send()
+        .await
+        .map_err(|e| format!("QQ音乐 smartbox 搜索失败: {e}"))?;
+
+    let val: Value = response_json(resp)
+        .await
+        .map_err(|e| format!("QQ音乐 smartbox JSON 解析失败: {e}"))?;
+
+    let list = val
+        .pointer("/data/song/itemlist")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut results = Vec::new();
+    for item in list {
+        let id = item
+            .get("id")
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            })
+            .unwrap_or(0);
+        let mid = item
+            .get("mid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if id == 0 && mid.is_empty() {
+            continue;
+        }
+        let title = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let artist = item
+            .get("singer")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let score = score_candidate(
+            expected_title,
+            expected_artist,
+            expected_album,
+            expected_duration_ms,
+            &title,
+            &artist,
+            "",
+            0,
+            true,
+        );
+
+        results.push(SearchCandidate {
+            source: "qqmusic".to_string(),
+            source_id: format!("{}:{}", id, mid),
+            title,
+            artist,
+            album: String::new(),
+            duration_ms: 0,
+            has_verbatim_hint: true,
+            score,
+            cover_url: None,
+            title_aliases: Vec::new(),
+            artist_aliases: Vec::new(),
+        });
+    }
+    Ok(results)
+}
+
+pub(crate) async fn search_via_musicu(
+    client: &Client,
+    query: &str,
+    expected_title: &str,
+    expected_artist: &str,
+    expected_album: &str,
+    expected_duration_ms: u64,
+) -> Result<Vec<SearchCandidate>, String> {
+    let payload = json!({
+        "comm": {
+            "ct": 11,
+            "cv": 13020508,
+            "v": 13020508,
+            "tmeAppID": "qqmusic",
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+            "uid": "3931641530"
+        },
+        "req": {
+            "module": "music.search.SearchCgiService",
+            "method": "DoSearchForQQMusicDesktop",
+            "param": {
+                "query": query,
+                "search_type": 0,
+                "num_per_page": 12,
+                "page_num": 1,
+                "remoteplace": "txt.qqmusic.top"
+            }
+        }
+    });
+
+    let resp = client
+        .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
+        .header("Referer", "https://y.qq.com/")
+        .header("Origin", "https://y.qq.com")
+        .header("User-Agent", UA)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("QQ音乐搜索请求失败: {e}"))?;
+
+    let val: Value = response_json(resp)
+        .await
+        .map_err(|e| format!("QQ音乐搜索 JSON 解析失败: {e}"))?;
+
+    let list = val
+        .pointer("/req/data/body/song/list")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut results = Vec::new();
+    for item in list {
+        let id = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mid = item
+            .get("mid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if id == 0 && mid.is_empty() {
+            continue;
+        }
+        let title = item
+            .get("name")
+            .or_else(|| item.get("title"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let artist = item
+            .get("singer")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.get("name").and_then(|n| n.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+            .unwrap_or_default();
+        let album = item
+            .pointer("/album/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let duration_ms = item
+            .get("interval")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .saturating_mul(1000);
+
+        let score = score_candidate(
+            expected_title,
+            expected_artist,
+            expected_album,
+            expected_duration_ms,
+            &title,
+            &artist,
+            &album,
+            duration_ms,
+            true,
+        );
+
+        let cover_url = album_art(&item);
+        results.push(SearchCandidate {
+            source: "qqmusic".to_string(),
+            source_id: format!("{}:{}", id, mid),
+            title,
+            artist,
+            album,
+            duration_ms,
+            has_verbatim_hint: true,
+            score,
+            cover_url,
+            title_aliases: Vec::new(),
+            artist_aliases: Vec::new(),
+        });
+    }
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artwork_prefers_picture_id_and_falls_back_to_album_id() {
+        let song = json!({"album": {"mid": "album1", "pmid": "picture2"}});
+        assert!(album_art(&song).unwrap().ends_with("M000picture2.jpg"));
+        let suffixed = json!({"album": {"mid": "002k2G8Z0j3wcO", "pmid": "002k2G8Z0j3wcO_1"}});
+        assert!(album_art(&suffixed)
+            .unwrap()
+            .ends_with("M000002k2G8Z0j3wcO_1.jpg"));
+        let old = json!({"album": {"mid": "album1", "pmid": ""}});
+        assert!(album_art(&old).unwrap().ends_with("M000album1.jpg"));
+        assert!(album_art(&json!({"mid": "track1"})).is_none());
+        assert_eq!(
+            art_id_from_smartbox_pic(
+                "http://y.gtimg.cn/music/photo_new/T002R180x180M000000ogWqe3MoI5y_1.jpg"
+            )
+            .as_deref(),
+            Some("000ogWqe3MoI5y_1")
+        );
+    }
+
+    #[test]
+    fn correct_artist_beyond_the_first_three_gets_details() {
+        let mut hits: Vec<_> = ["Bob", "Carl", "Dana", "Alice"]
+            .into_iter()
+            .map(|artist| SearchCandidate {
+                source: "qqmusic".into(),
+                source_id: artist.into(),
+                title: "Echo".into(),
+                artist: artist.into(),
+                album: String::new(),
+                duration_ms: 0,
+                has_verbatim_hint: true,
+                score: 90.,
+                cover_url: None,
+                title_aliases: vec![],
+                artist_aliases: vec![],
+            })
+            .collect();
+        rank_for_details(&mut hits, "Alice");
+        assert_eq!(hits[0].artist, "Alice");
+    }
+}

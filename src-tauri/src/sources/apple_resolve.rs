@@ -59,6 +59,8 @@ pub fn extract_cjk_core(title: &str) -> String {
     let trimmed = title.trim();
     for sep in [" - ", " / ", " – ", " — "] {
         if let Some((left, right)) = trimmed.split_once(sep) {
+            let versioned = format!("{} - {}", left.trim(),right.trim());
+            if !versions_agree(left.trim(), &versioned, 0, 0) { return trimmed.to_owned(); }
             let l = left.trim();
             let r = right.trim();
             if has_non_ascii_script(l) && !has_non_ascii_script(r) && l.chars().count() >= 1 {
@@ -137,7 +139,7 @@ async fn itunes_search(client: &Client, term: &str, country: &str) -> Vec<Itunes
     let Ok(resp) = res else {
         return Vec::new();
     };
-    let Ok(val) = resp.json::<Value>().await else {
+    let Ok(val) = super::response_json::<Value>(resp).await else {
         return Vec::new();
     };
     parse_itunes_results(&val)
@@ -154,7 +156,7 @@ async fn itunes_lookup(client: &Client, track_id: u64, country: &str) -> Option<
     let Ok(resp) = res else {
         return None;
     };
-    let Ok(val) = resp.json::<Value>().await else {
+    let Ok(val) = super::response_json::<Value>(resp).await else {
         return None;
     };
     parse_itunes_results(&val).into_iter().next()
@@ -171,6 +173,12 @@ fn catalog_match(title: &str, artist: &str, ms: u64, t: &ItunesTrack) -> bool {
             Some(false) => false,
             None => tight && sim >= 0.80,
         }
+}
+
+fn rank_track(title: &str, ms: u64, a: &ItunesTrack, b: &ItunesTrack) -> std::cmp::Ordering {
+    let delta = |t: &ItunesTrack| if ms > 0 && t.duration_ms > 0 { ms.abs_diff(t.duration_ms) } else { u64::MAX };
+    title_similarity(title, &b.title).total_cmp(&title_similarity(title, &a.title))
+        .then_with(|| delta(a).cmp(&delta(b)))
 }
 
 fn duration_compatible(expected_ms: u64, cand_ms: u64) -> bool {
@@ -193,22 +201,18 @@ fn is_meaningful_resolution(
 }
 
 fn is_unwanted_cover_or_alt(input_title: &str, cand_title: &str) -> bool {
-    let lc = cand_title.to_lowercase();
-    let le = input_title.to_lowercase();
-    for bad in [
-        "karaoke",
-        "instrumental",
-        "piano version",
-        "music box",
-        "オルゴール",
-        "cover",
-        "lullaby",
-        "8-bit",
-        "remix",
-        "live",
-        "tribute",
-    ] {
-        if lc.contains(bad) && !le.contains(bad) {
+    static BAD_ALT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:karaoke|instrumental|piano\s+version|music\s+box|cover|lullaby|8-bit|remix|live|tribute)\b|オルゴール",
+        )
+        .unwrap()
+    });
+    for m in BAD_ALT_RE.find_iter(cand_title) {
+        let token = m.as_str().to_lowercase();
+        let matched_in_input = BAD_ALT_RE
+            .find_iter(input_title)
+            .any(|im| im.as_str().to_lowercase() == token);
+        if !matched_in_input {
             return true;
         }
     }
@@ -252,13 +256,7 @@ pub async fn resolve_original_metadata(
         .filter(|t| {
             catalog_match(title, artist, duration_ms, t)
         })
-        .min_by_key(|t| {
-            if duration_ms > 0 && t.duration_ms > 0 {
-                duration_ms.abs_diff(t.duration_ms)
-            } else {
-                u64::MAX
-            }
-        })
+        .min_by(|a,b| rank_track(title, duration_ms, a, b))
         .map(|t| t.track_id);
 
     if let Some(tid) = matched_us_id {
@@ -296,13 +294,7 @@ pub async fn resolve_original_metadata(
         .filter(|t| {
             catalog_match(title, artist, duration_ms, t) && is_meaningful_resolution(title,artist,t)
         })
-        .min_by_key(|t| {
-            if duration_ms > 0 && t.duration_ms > 0 {
-                duration_ms.abs_diff(t.duration_ms)
-            } else {
-                u64::MAX
-            }
-        });
+        .min_by(|a,b| rank_track(title, duration_ms, a, b));
 
     if let Some(t) = best_jp {
         let cjk_core = extract_cjk_core(&t.title);
@@ -332,6 +324,10 @@ mod tests {
         assert_eq!(extract_cjk_core("地球儀 - Spinning Globe"), "地球儀");
         assert_eq!(extract_cjk_core("Gurenge / 紅蓮華"), "紅蓮華");
         assert_eq!(extract_cjk_core("アイドル"), "アイドル");
+        assert_eq!(extract_cjk_core("夜に駆ける - Instrumental"), "夜に駆ける - Instrumental");
+        assert!(!is_unwanted_cover_or_alt("A", "Alive"));
+        assert!(!is_unwanted_cover_or_alt("A", "Discover"));
+        assert!(is_unwanted_cover_or_alt("A", "A (Live)"));
     }
 }
 

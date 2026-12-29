@@ -4,16 +4,24 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::annotator::korean::{contains_hangul, hangul_to_romaji};
+use crate::annotator::romaji::contains_kanji;
 use crate::annotator::{
     annotate_line, annotate_song_lines_with_options, detect_song_language, generate_line_romaji,
     DetectedLanguage,
 };
-use crate::commands::{load_target_song, mark_internal_write, reload_after_edit, AppState};
+use crate::commands::{
+    load_target_song, mark_internal_write, reload_after_edit, verify_folder_within_library,
+    AppState,
+};
 use crate::model::{LoadedSong, RubySpan, RubyValidationStatus};
 use crate::storage::{
-    export_ai_translation_template, load_custom_readings, save_roma_file, save_ruby_file,
-    upsert_custom_reading,
+    export_ai_translation_template, load_custom_readings, load_song_from_folder, read_optional,
+    save_roma_file, save_ruby_and_roma_files, save_ruby_file, upsert_custom_reading, LYRIC_FILE,
 };
+
+fn contains_ruby_syntax_chars(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '{' | '}' | '|' | '\r' | '\n'))
+}
 
 #[tauri::command]
 pub async fn regenerate_ruby(
@@ -22,57 +30,106 @@ pub async fn regenerate_ruby(
     force_japanese: bool,
     folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
-    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
-    let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
-
-    let detected = detect_song_language(&song.lines);
+    let (initial_song, target_folder) = load_target_song(&state, folder_path.as_deref())?;
+    let detected = detect_song_language(&initial_song.lines);
     if !force_japanese && matches!(detected, DetectedLanguage::Chinese | DetectedLanguage::Other) {
         return Err("当前歌曲识别为中文或非日语歌曲，已跳过注音以防误标".to_string());
     }
 
-    let custom_readings = load_custom_readings(&lyrics_dir);
     if !force_japanese && detected == DetectedLanguage::Korean {
-        // Korean songs only generate clean romaji (no top ruby)
-        annotate_song_lines_with_options(
-            &mut song.lines,
-            &custom_readings,
-            false,
-            false,
-            false,
-            true,
-            true,
-        )?;
-        save_roma_file(&folder, &song.lines)?;
+        let lyrics_dir = PathBuf::from(
+            &state
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lyrics_dir,
+        );
+        let folder = verify_folder_within_library(&lyrics_dir, &target_folder)?;
+        let raw_lyric_before = read_optional(&folder.join(LYRIC_FILE))?;
+        let mut song = load_song_from_folder(&folder)?;
+        let custom_readings = load_custom_readings(&lyrics_dir);
+        let lines = tokio::task::spawn_blocking(move || {
+            annotate_song_lines_with_options(
+                &mut song.lines,
+                &custom_readings,
+                false,
+                false,
+                false,
+                true,
+                true,
+            )?;
+            Ok::<_, String>(song.lines)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let live_dir = PathBuf::from(
+            &state
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lyrics_dir,
+        );
+        let folder = verify_folder_within_library(&live_dir, &folder)?;
+        if read_optional(&folder.join(LYRIC_FILE))? != raw_lyric_before {
+            return Err("原歌词文件已变更，请重试注音刷新".to_string());
+        }
+        mark_internal_write(&state);
+        save_roma_file(&folder, &lines)?;
         return reload_after_edit(&app, &state, &folder);
     }
 
     crate::annotator::init_annotator_async().await;
 
+    let settings = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
+    let folder = verify_folder_within_library(&lyrics_dir, &target_folder)?;
+    let raw_lyric_before = read_optional(&folder.join(LYRIC_FILE))?;
+    let mut song = load_song_from_folder(&folder)?;
+    let custom_readings = load_custom_readings(&lyrics_dir);
+
     let sync_roma = settings.auto_generate_romaji
         || song.lines.iter().any(|l| {
             l.romaji
                 .as_deref()
-                .map(crate::annotator::romaji::contains_kanji)
+                .map(contains_kanji)
                 .unwrap_or(false)
         });
 
-    // Explicit user refresh/calibration overwrites ruby with latest dictionary & custom readings
-    annotate_song_lines_with_options(
-        &mut song.lines,
-        &custom_readings,
-        force_japanese,
-        true,
-        true,
-        sync_roma,
-        sync_roma,
-    )?;
+    let lines = tokio::task::spawn_blocking(move || {
+        // Explicit user refresh/calibration overwrites ruby with latest dictionary & custom readings
+        annotate_song_lines_with_options(
+            &mut song.lines,
+            &custom_readings,
+            force_japanese,
+            true,
+            true,
+            sync_roma,
+            sync_roma,
+        )?;
+        Ok::<_, String>(song.lines)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let live_dir = PathBuf::from(
+        &state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lyrics_dir,
+    );
+    let folder = verify_folder_within_library(&live_dir, &folder)?;
+    if read_optional(&folder.join(LYRIC_FILE))? != raw_lyric_before {
+        return Err("原歌词文件已变更，请重试注音刷新".to_string());
+    }
 
     mark_internal_write(&state);
-    save_ruby_file(&folder, &song.lines)?;
-    if sync_roma {
-        save_roma_file(&folder, &song.lines)?;
-    }
+    save_ruby_and_roma_files(&folder, &lines, true, sync_roma)?;
     reload_after_edit(&app, &state, &folder)
 }
 
@@ -83,18 +140,47 @@ pub async fn regenerate_single_line_ruby(
     line_index: usize,
     folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
-    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
-    let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
-
+    let (_, target_folder) = load_target_song(&state, folder_path.as_deref())?;
     crate::annotator::init_annotator_async().await;
 
+    let lyrics_dir = PathBuf::from(
+        &state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lyrics_dir,
+    );
+    let folder = verify_folder_within_library(&lyrics_dir, &target_folder)?;
+    let song = load_song_from_folder(&folder)?;
+    let line_text = song
+        .lines
+        .get(line_index)
+        .ok_or_else(|| "行号越界".to_string())?
+        .text
+        .clone();
     let custom_readings = load_custom_readings(&lyrics_dir);
-    let line = song
+
+    let line_for_worker = line_text.clone();
+    let rubies = tokio::task::spawn_blocking(move || annotate_line(&line_for_worker, &custom_readings))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    let live_dir = PathBuf::from(
+        &state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lyrics_dir,
+    );
+    let folder = verify_folder_within_library(&live_dir, &folder)?;
+    let mut fresh = load_song_from_folder(&folder)?;
+    let line = fresh
         .lines
         .get_mut(line_index)
         .ok_or_else(|| "行号越界".to_string())?;
-    let rubies = annotate_line(&line.text, &custom_readings)?;
+    if line.text != line_text {
+        return Err("原歌词行已变更，请重试单行修复".to_string());
+    }
     line.rubies = rubies;
     line.ruby_status = if line.rubies.is_empty() {
         RubyValidationStatus::None
@@ -103,54 +189,112 @@ pub async fn regenerate_single_line_ruby(
     };
 
     mark_internal_write(&state);
-    save_ruby_file(&folder, &song.lines)?;
+    save_ruby_file(&folder, &fresh.lines)?;
     reload_after_edit(&app, &state, &folder)
 }
 
 #[tauri::command]
-pub fn regenerate_romaji(
+pub async fn regenerate_romaji(
     app: AppHandle,
     state: State<'_, AppState>,
     folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
-    let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
+    let (initial_song, target_folder) = load_target_song(&state, folder_path.as_deref())?;
 
-    let lang = detect_song_language(&song.lines);
-    let has_ruby = song.lines.iter().any(|l| !l.rubies.is_empty());
+    let lang = detect_song_language(&initial_song.lines);
+    let has_ruby = initial_song.lines.iter().any(|l| !l.rubies.is_empty());
+    if !matches!(lang, DetectedLanguage::Korean | DetectedLanguage::Japanese) && !has_ruby {
+        return Err("当前歌曲识别为中文或非日/韩语歌曲，无需生成罗马音".to_string());
+    }
 
-    match lang {
-        DetectedLanguage::Korean => {
-            for line in &mut song.lines {
-                if !line.text.trim().is_empty() && contains_hangul(&line.text) {
-                    line.romaji = Some(hangul_to_romaji(&line.text));
+    let needs_transient_ruby = lang == DetectedLanguage::Japanese
+        && initial_song.lines.iter().any(|l| {
+            !l.text.trim().is_empty()
+                && contains_kanji(&l.text)
+                && (l.rubies.is_empty()
+                    || !matches!(l.ruby_status, RubyValidationStatus::Verified))
+        });
+
+    if needs_transient_ruby {
+        crate::annotator::init_annotator_async().await;
+    }
+
+    let lyrics_dir = PathBuf::from(
+        &state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lyrics_dir,
+    );
+    let folder = verify_folder_within_library(&lyrics_dir, &target_folder)?;
+    let raw_lyric_before = read_optional(&folder.join(LYRIC_FILE))?;
+    let mut song = load_song_from_folder(&folder)?;
+    let custom_readings = if needs_transient_ruby {
+        load_custom_readings(&lyrics_dir)
+    } else {
+        Default::default()
+    };
+
+    let lines = tokio::task::spawn_blocking(move || -> Result<Vec<_>, String> {
+        let lang = detect_song_language(&song.lines);
+        let has_ruby = song.lines.iter().any(|l| !l.rubies.is_empty());
+        match lang {
+            DetectedLanguage::Korean => {
+                for line in &mut song.lines {
+                    if !line.text.trim().is_empty() && contains_hangul(&line.text) {
+                        line.romaji = Some(hangul_to_romaji(&line.text));
+                    }
                 }
             }
-        }
-        DetectedLanguage::Japanese => {
-            for line in &mut song.lines {
-                if !line.text.trim().is_empty() {
-                    line.romaji = Some(generate_line_romaji(&line.text, &line.rubies));
+            DetectedLanguage::Japanese => {
+                for line in &mut song.lines {
+                    if line.text.trim().is_empty() {
+                        continue;
+                    }
+                    let has_verified_ruby = !line.rubies.is_empty()
+                        && matches!(line.ruby_status, RubyValidationStatus::Verified);
+                    let rubies = if !has_verified_ruby && contains_kanji(&line.text) {
+                        annotate_line(&line.text, &custom_readings)?
+                    } else {
+                        line.rubies.clone()
+                    };
+                    line.romaji = Some(generate_line_romaji(&line.text, &rubies));
                 }
             }
-        }
-        _ if has_ruby => {
-            for line in &mut song.lines {
-                if !line.text.trim().is_empty() {
-                    line.romaji = Some(generate_line_romaji(&line.text, &line.rubies));
+            _ if has_ruby => {
+                for line in &mut song.lines {
+                    if !line.text.trim().is_empty() {
+                        line.romaji = Some(generate_line_romaji(&line.text, &line.rubies));
+                    }
                 }
             }
+            _ => {
+                return Err("当前歌曲识别为中文或非日/韩语歌曲，无需生成罗马音".to_string());
+            }
         }
-        _ => {
-            return Err("当前歌曲识别为中文或非日/韩语歌曲，无需生成罗马音".to_string());
-        }
+        Ok(song.lines)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let live_dir = PathBuf::from(
+        &state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lyrics_dir,
+    );
+    let folder = verify_folder_within_library(&live_dir, &folder)?;
+    if read_optional(&folder.join(LYRIC_FILE))? != raw_lyric_before {
+        return Err("原歌词文件已变更，请重试生成罗马音".to_string());
     }
 
     mark_internal_write(&state);
-    save_roma_file(&folder, &song.lines)?;
+    save_roma_file(&folder, &lines)?;
     reload_after_edit(&app, &state, &folder)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_ruby_span(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -161,6 +305,11 @@ pub fn update_ruby_span(
     save_to_global_dict: bool,
     folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
+    let trimmed_reading = new_reading.trim();
+    if contains_ruby_syntax_chars(trimmed_reading) {
+        return Err("注音读音不能包含 {、}、| 或换行符".to_string());
+    }
+
     let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
     let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
@@ -175,26 +324,29 @@ pub fn update_ruby_span(
         return Err("注音字符索引越界".to_string());
     }
     let base: String = chars[char_start..char_end].iter().collect();
+    if contains_ruby_syntax_chars(&base) {
+        return Err("所选歌词片段包含无法注音的特殊符号 {、}、| 或换行符".to_string());
+    }
 
     // Remove overlapping spans in this range
     line.rubies
         .retain(|r| r.char_end <= char_start || r.char_start >= char_end);
 
-    if !new_reading.trim().is_empty() {
+    if !trimmed_reading.is_empty() {
         line.rubies.push(RubySpan {
             char_start,
             char_end,
             base: base.clone(),
-            reading: new_reading.trim().to_string(),
+            reading: trimmed_reading.to_string(),
         });
         line.rubies.sort_by_key(|r| r.char_start);
-        if save_to_global_dict {
-            upsert_custom_reading(&lyrics_dir, &base, new_reading.trim())?;
-        }
     }
 
     mark_internal_write(&state);
     save_ruby_file(&folder, &song.lines)?;
+    if !trimmed_reading.is_empty() && save_to_global_dict {
+        upsert_custom_reading(&lyrics_dir, &base, trimmed_reading)?;
+    }
     reload_after_edit(&app, &state, &folder)
 }
 
@@ -205,7 +357,7 @@ pub struct ExportTemplateResult {
     pub song: Option<LoadedSong>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_translation_template(
     app: AppHandle,
     state: State<'_, AppState>,

@@ -2,6 +2,7 @@ mod transport;
 pub use transport::TransportAction;
 mod cover;
 use cover::{Cover, Refresh};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -110,6 +111,7 @@ pub struct LightPlayerSnapshot {
 
 pub struct PlayerMonitor {
     anchor: Arc<Mutex<ClockAnchor>>,
+    seek_seq: AtomicU64,
 }
 
 impl PlayerMonitor {
@@ -128,7 +130,10 @@ impl PlayerMonitor {
             })
             .expect("failed to spawn smtc-monitor thread");
 
-        Self { anchor }
+        Self {
+            anchor,
+            seek_seq: AtomicU64::new(0),
+        }
     }
 
     pub fn set_preferences(&self, filter: String, force_seek: bool) {
@@ -212,10 +217,15 @@ impl PlayerMonitor {
 
     /// Manual fallback seek (useful if a player version fails to report SMTC timeline).
     pub fn manual_sync_position(&self, position_ms: u64) {
-        if let Ok(mut guard) = self.anchor.lock() {
-            guard.base_position_ms = position_ms;
-            guard.anchor_instant = Instant::now();
-        }
+        let mut guard = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
+        let clamped = if guard.duration_ms > 0 {
+            position_ms.min(guard.duration_ms)
+        } else {
+            position_ms.min(i64::MAX as u64)
+        };
+        guard.base_position_ms = clamped;
+        guard.awaiting_zero_reset = false;
+        guard.anchor_instant = Instant::now();
     }
 }
 
@@ -249,6 +259,10 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                 if let Ok(mut g) = anchor.lock() {
                     g.session = None;
                     g.connected = false;
+                    g.is_playing = false;
+                    g.awaiting_zero_reset = false;
+                    g.smtc_sessions.clear();
+                    g.update_cover(true, None);
                 }
                 std::thread::sleep(Duration::from_millis(1000));
                 continue;
@@ -351,7 +365,8 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                         g.base_position_ms
                     };
                     let prev_updated_ticks = g.last_smtc_updated_ticks;
-                    let track_changed = g.title != title || g.artist != artist || g.app_id != app_id;
+                    let same_session = g.connected && g.app_id == app_id;
+                    let track_changed = !same_session || g.title != title || g.artist != artist || g.app_id != app_id;
                     let play_state_changed = g.is_playing != is_playing;
                     let smtc_timeline_updated = smtc_pos_ms != g.last_smtc_position_ms
                         || updated_ticks != g.last_smtc_updated_ticks;
@@ -385,10 +400,8 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                         // position (> 3500ms) right on track change (especially matching/near the
                         // previous song's tail or with an un-updated timestamp), gate at 0:00 until
                         // SMTC resets to 0:00!
-                        let looks_stale_tail = extrapolated > 3_500
-                            && (updated_ticks == prev_updated_ticks
-                                || prev_local_pos > 3_500
-                                || (end_ms > 0 && extrapolated + 2_000 >= end_ms));
+                        let looks_stale_tail = stale_tail(same_session, extrapolated, prev_local_pos,
+                            updated_ticks, prev_updated_ticks);
                         if looks_stale_tail {
                             g.awaiting_zero_reset = true;
                             g.base_position_ms = 0;
@@ -408,10 +421,21 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                             end_ms,
                         );
                         let reset_to_start = extrapolated <= 3_500;
+                        let fresh_tick = updated_ticks > prev_updated_ticks && smtc_timeline_updated;
                         let timed_out = g.track_changed_at.elapsed() >= Duration::from_millis(2600);
-                        if reset_to_start || timed_out {
+                        if reset_to_start || fresh_tick {
                             g.awaiting_zero_reset = false;
-                            g.base_position_ms = if reset_to_start { extrapolated } else { 0 };
+                            g.base_position_ms = extrapolated;
+                            g.anchor_instant = now_inst;
+                        } else if timed_out {
+                            g.awaiting_zero_reset = false;
+                            let elapsed = if is_playing {
+                                let ms = g.track_changed_at.elapsed().as_millis() as u64;
+                                if end_ms > 0 { ms.min(end_ms) } else { ms }
+                            } else {
+                                0
+                            };
+                            g.base_position_ms = elapsed;
                             g.anchor_instant = now_inst;
                         }
                         g.last_smtc_position_ms = smtc_pos_ms;
@@ -444,12 +468,16 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                         // - Gently blend small 65..450ms drift (35% step) to avoid visible stutter
                         // - Snap immediately on real seeks (> 450ms) or paused state
                         let smoothed = if is_playing {
-                            let diff = extrapolated as i64 - prev_local_pos as i64;
-                            let abs_diff = diff.abs();
+                            let abs_diff = extrapolated.abs_diff(prev_local_pos);
                             if abs_diff <= 65 {
                                 prev_local_pos
                             } else if abs_diff <= 450 {
-                                ((prev_local_pos as i64) + (diff * 35 / 100)).max(0) as u64
+                                let step = abs_diff * 35 / 100;
+                                if extrapolated >= prev_local_pos {
+                                    prev_local_pos.saturating_add(step)
+                                } else {
+                                    prev_local_pos.saturating_sub(step)
+                                }
                             } else {
                                 extrapolated
                             }
@@ -497,6 +525,19 @@ fn confirmed_zero_seek(previous_ms: u64, previous_ticks: i64, ticks: i64) -> boo
     previous_ms > 0 && previous_ticks > 0 && ticks > previous_ticks
 }
 
+fn stale_tail(same_session: bool, pos: u64, previous: u64, ticks: i64, previous_ticks: i64) -> bool {
+    same_session && pos > 3500 && previous > 3500
+        && ticks <= previous_ticks && pos.abs_diff(previous) < 3000
+}
+
+#[test]
+fn switching_sessions_does_not_drop_mid_track_position() {
+    assert!(!stale_tail(false, 75000, 75000, 1, 1));
+    assert!(!stale_tail(true, 75000, 90000, 1, 1));
+    assert!(!stale_tail(true, 75000, 75000, 2, 1));
+    assert!(stale_tail(true, 75000, 75100, 1, 1));
+}
+
 fn extrapolate_from_ticks(
     smtc_pos_ms: u64,
     updated_ticks: i64,
@@ -525,7 +566,10 @@ mod timeline_tests {
 
     #[test]
     fn track_guard_distinguishes_releases_players_and_disconnects() {
-        let monitor = super::PlayerMonitor { anchor: Default::default() };
+        let monitor = super::PlayerMonitor {
+            anchor: Default::default(),
+            seek_seq: Default::default(),
+        };
         {
             let mut live = monitor.anchor.lock().unwrap();
             live.connected = true;

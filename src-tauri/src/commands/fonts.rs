@@ -1,4 +1,4 @@
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_system_fonts() -> Vec<String> {
     let mut fonts = std::collections::BTreeSet::new();
 

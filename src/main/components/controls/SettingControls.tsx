@@ -30,7 +30,12 @@ export function FontSizeControl({
     setDraft(String(value));
   }, [value]);
 
+  const cancel = useRef(false);
   const commitDraft = () => {
+    if (cancel.current) {
+      cancel.current = false;
+      return;
+    }
     const parsed = Math.round(Number(draft));
     if (!Number.isFinite(parsed) || draft.trim() === "") {
       setDraft(String(value));
@@ -54,10 +59,13 @@ export function FontSizeControl({
         title={inputTitle ?? `${min}~${max}`}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === "Enter") {
-            commitDraft();
+            e.preventDefault();
             (e.currentTarget as HTMLInputElement).blur();
           } else if (e.key === "Escape") {
+            e.preventDefault();
+            cancel.current = true;
             setDraft(String(value));
             (e.currentTarget as HTMLInputElement).blur();
           }
@@ -190,6 +198,7 @@ export function FontPicker({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter" && query.trim()) {
                 const pick = filtered[0] ?? query.trim();
                 onChange(pick);

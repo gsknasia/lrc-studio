@@ -21,6 +21,15 @@ import {
 } from "../utils/playerHelpers";
 import type { LiveClockRef } from "../../shared/player";
 
+function normalizeFolderPath(p?: string | null): string {
+  return (p ?? "").trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+
+function sameFolderPath(a?: string | null, b?: string | null): boolean {
+  const na = normalizeFolderPath(a);
+  return Boolean(na) && na === normalizeFolderPath(b);
+}
+
 interface Options {
   settings: AppSettings | null;
   setSettings: (value: AppSettings | null) => void;
@@ -65,7 +74,7 @@ export function usePlayerSync({
   const song = editingSong ?? playingSong;
   const isDetachedEditing = Boolean(
     editingSong &&
-      (!playingSong || editingSong.folder_path !== playingSong.folder_path),
+      (!playingSong || !sameFolderPath(editingSong.folder_path, playingSong.folder_path)),
   );
   const canReturnToPlaying = isDetachedEditing || manualPlayingOverride;
   const editingSongRef = useRef<LoadedSong | null>(null);
@@ -102,7 +111,7 @@ export function usePlayerSync({
   };
 
   const syncAfterEdit = (reloaded: LoadedSong) => {
-    setEditingSong(current => current?.folder_path === reloaded.folder_path ? reloaded : current);
+    setEditingSong(current => (current && sameFolderPath(current.folder_path, reloaded.folder_path) ? reloaded : current));
   };
 
   useEffect(() => {
@@ -146,9 +155,9 @@ export function usePlayerSync({
           effectiveOffsetMs: effOff,
           durationMs: init.player.duration_ms,
         };
-        setDisplayPosMs(Math.max(0, init.player.position_ms + effOff));
+        setDisplayPosMs(init.player.position_ms + effOff);
       })
-      .catch((e) => { if (!disposed) showToast(`初始化失败: ${e}`); });
+      .catch((e) => { if (!disposed) showToast(fmt(t.toastLoadSongFailed, { err: String(e) })); });
 
     let lastUiSec = -1;
     let lastUiLineIdx = -2;
@@ -207,8 +216,8 @@ export function usePlayerSync({
         return;
       }
 
-      const effPos = Math.max(0, p.position_ms + p.effective_offset_ms);
-      const secNow = Math.floor(effPos / 1000);
+      const effPos = p.position_ms + p.effective_offset_ms;
+      const secNow = Math.floor(p.position_ms / 1000);
       const lineIdxNow = findActiveLineIndex(
         playingSongRef.current?.lines ?? [],
         effPos,
@@ -226,6 +235,7 @@ export function usePlayerSync({
       setPlayer(ev.payload);
       const trackKey = playerTrackKey(ev.payload);
       if (trackKey !== lastMetaTrackRef.current) {
+        if (lastMetaTrackRef.current) selectionId.current++;
         lastMetaTrackRef.current = trackKey;
         setManualPlayingOverride(false);
       }
@@ -238,7 +248,7 @@ export function usePlayerSync({
       if (
         ev.payload &&
         editingSongRef.current &&
-        editingSongRef.current.folder_path === ev.payload.folder_path
+        sameFolderPath(editingSongRef.current.folder_path, ev.payload.folder_path)
       ) {
         fileReload++;
         setEditingSong(ev.payload);
@@ -251,7 +261,7 @@ export function usePlayerSync({
         if (disposed) return;
         const changedFolder = ev.payload;
         const curEdit = editingSongRef.current;
-        if (curEdit && curEdit.folder_path === changedFolder) {
+        if (curEdit && sameFolderPath(curEdit.folder_path, changedFolder)) {
           const reload = ++fileReload;
           const request = selectionId.current;
           invoke<LoadedSong>("inspect_local_song", {
@@ -296,8 +306,11 @@ export function usePlayerSync({
     invoke<LoadedSong>("inspect_local_song", { folderName })
       .then((loaded) => {
         if (request !== selectionId.current) return;
+        if (sameFolderPath(loaded.folder_path, playingSongRef.current?.folder_path) && matchesPlayingTrack(player, loaded.meta)) {
+          setManualPlayingOverride(false);
+        }
         setEditingSong(
-          loaded.folder_path === playingSongRef.current?.folder_path
+          sameFolderPath(loaded.folder_path, playingSongRef.current?.folder_path)
             ? null
             : loaded,
         );

@@ -182,17 +182,28 @@ fn lookup_kana(chars: &[char], idx: usize) -> Option<(&'static str, usize)> {
             ('ふ', 'ぃ') => Some("fi"),
             ('ふ', 'ぇ') => Some("fe"),
             ('ふ', 'ぉ') => Some("fo"),
+            ('ふ', 'ゅ') => Some("fyu"),
             ('て', 'ぃ') => Some("ti"),
+            ('て', 'ゅ') => Some("tyu"),
             ('で', 'ぃ') => Some("di"),
+            ('で', 'ゅ') => Some("dyu"),
             ('と', 'ぅ') => Some("tu"),
             ('ど', 'ぅ') => Some("du"),
             ('う', 'ぃ') => Some("wi"),
             ('う', 'ぇ') => Some("we"),
             ('う', 'ぉ') => Some("wo"),
+            ('い', 'ぇ') => Some("ye"),
             ('ゔ', 'ぁ') => Some("va"),
             ('ゔ', 'ぃ') => Some("vi"),
             ('ゔ', 'ぇ') => Some("ve"),
             ('ゔ', 'ぉ') => Some("vo"),
+            ('ゔ', 'ゅ') => Some("vyu"),
+            ('く', 'ぁ') => Some("kwa"),
+            ('く', 'ぃ') => Some("kwi"),
+            ('く', 'ぇ') => Some("kwe"),
+            ('く', 'ぉ') => Some("kwo"),
+            ('す', 'ぃ') => Some("si"),
+            ('ず', 'ぃ') => Some("zi"),
             ('つ', 'ぁ') => Some("tsa"),
             ('つ', 'ぃ') => Some("tsi"),
             ('つ', 'ぇ') => Some("tse"),
@@ -210,10 +221,10 @@ fn lookup_kana(chars: &[char], idx: usize) -> Option<(&'static str, usize)> {
         'う' | 'ぅ' => Some("u"),
         'え' | 'ぇ' => Some("e"),
         'お' | 'ぉ' => Some("o"),
-        'か' => Some("ka"),
+        'か' | 'ゕ' => Some("ka"),
         'き' => Some("ki"),
         'く' => Some("ku"),
-        'け' => Some("ke"),
+        'け' | 'ゖ' => Some("ke"),
         'こ' => Some("ko"),
         'さ' => Some("sa"),
         'し' => Some("shi"),
@@ -293,5 +304,8 @@ mod tests {
         assert_eq!(kana_to_romaji("ちょっとまって"), "chottomatte");
         assert_eq!(kana_to_romaji("しんあい"), "shin'ai");
         assert_eq!(kana_to_romaji("パーティー"), "paatii");
+        assert_eq!(kana_to_romaji("デュエット"), "dyuetto");
+        assert_eq!(kana_to_romaji("イェーイ"), "yeei");
+        assert_eq!(kana_to_romaji("一ヶ月"), "一ke月");
     }
 }

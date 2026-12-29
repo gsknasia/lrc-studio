@@ -17,7 +17,7 @@ pub fn start(tick_handle: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut last_meta_sig = String::new();
         let mut last_tick_state_sig = String::new();
-        let mut last_emit_at = Instant::now() - Duration::from_secs(5);
+        let mut last_emit_at = Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now);
         let mut last_trim_check_at = Instant::now();
         let mut last_emit_pos_ms: u64 = 0;
         let mut last_emit_playing = false;
@@ -100,7 +100,7 @@ pub fn start(tick_handle: tauri::AppHandle) {
             } else {
                 last_emit_pos_ms
             };
-            let pos_drift = (snap.position_ms as i64 - expected_pos as i64).abs();
+            let pos_drift = snap.position_ms.abs_diff(expected_pos);
             let state_changed = state_sig != last_tick_state_sig;
             let seek_detected = pos_drift > 120;
             let due_interval = if snap.connected && snap.is_playing {
@@ -225,6 +225,18 @@ pub fn start(tick_handle: tauri::AppHandle) {
                 }
             } else {
                 pending_track = None;
+                let reset_loading = {
+                    let mut st = state.fetch_status.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.as_str() == "loading" {
+                        *st = "idle".to_string();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if reset_loading {
+                    commands::emit_ui(&tick_handle, "song-status", "idle");
+                }
             }
         }
     });

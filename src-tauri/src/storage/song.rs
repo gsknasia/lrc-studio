@@ -41,9 +41,7 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
         if !parsed.lines.iter().any(|line| !line.text.trim().is_empty()) {
             return Err("No valid lyric lines".into());
         }
-        if parsed.offset_ms != orig_parsed.offset_ms {
-            updated_offset = Some((orig_parsed.offset_ms, parsed.offset_ms));
-        }
+        updated_offset = Some((orig_parsed.offset_ms, parsed.offset_ms, parsed.lyric_type));
     } else {
         let pairs = parse_companion_lrc(content);
         if pairs.is_empty() {
@@ -64,25 +62,39 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
     if read_optional(path)?.unwrap_or_default() != original {
         return Err("File changed on disk. Copy your draft and reload before saving.".into());
     }
-    if let (Some((old_tag, new_tag)), Some(parent)) = (updated_offset, path.parent()) {
+    if let (Some((disk_tag, new_tag, lyric_type)), Some(parent)) = (updated_offset, path.parent()) {
         let meta_path = parent.join(META_FILE);
-        if let Some(meta_text) = read_optional(&meta_path)? {
-            let mut meta: SongMeta =
-                serde_json::from_str(&meta_text).map_err(|e| format!("meta.json: {e}"))?;
-            replace_embedded_offset(&mut meta, old_tag, new_tag);
-            meta.updated_at = Utc::now().to_rfc3339();
-            let meta_json = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
-            return transaction::commit(&[
-                (path.to_owned(), content.as_bytes()),
-                (meta_path, &meta_json),
-            ])
-            .map_err(|e| e.to_string());
+        let mut raw = match read_optional(&meta_path)? {
+            Some(text) => serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|e| format!("meta.json: {e}"))?,
+            None => serde_json::to_value(load_song_locked(parent)?.meta).map_err(|e| e.to_string())?,
+        };
+        let mut meta: SongMeta = serde_json::from_value(raw.clone())
+            .map_err(|e| format!("meta.json: {e}"))?;
+        // The saved total and saved embedded offset form a pair. Only legacy
+        // records without the field need the old LRC to reconstruct that pair.
+        let old_tag = if raw.get("embedded_offset_ms").is_some() { meta.embedded_offset_ms } else { disk_tag };
+        replace_embedded_offset(&mut meta, old_tag, new_tag);
+        raw["offset_ms"] = meta.offset_ms.into();
+        raw["embedded_offset_ms"] = new_tag.into();
+        raw["lyric_type"] = serde_json::to_value(lyric_type.unwrap_or(meta.lyric_type)).map_err(|e| e.to_string())?;
+        raw["updated_at"] = Utc::now().to_rfc3339().into();
+        let meta_json = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
+        transaction::commit(&[
+            (path.to_owned(), content.as_bytes()),
+            (meta_path, &meta_json),
+        ]).map_err(|e| e.to_string())?;
+        drop(_guard);
+        if let Some(root) = parent.parent().filter(|root| root.join(super::INDEX_FILE).is_file()) {
+            write_library_index(root);
         }
+        return Ok(());
     }
     transaction::commit(&[(path.to_owned(), content.as_bytes())]).map_err(|e| e.to_string())
 }
 
 pub fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    super::ensure_regular(path)?;
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -99,7 +111,10 @@ pub fn load_song_from_folder(folder: &Path) -> Result<LoadedSong, String> {
     load_song_locked(folder)
 }
 
-pub(super) fn load_song_locked(folder: &Path) -> Result<LoadedSong, String> {
+pub(crate) fn load_song_locked(folder: &Path) -> Result<LoadedSong, String> {
+    if !transaction::safe_dir(folder) { return Err("Invalid song directory".into()); }
+    super::ensure_regular(&folder.join(META_FILE))?;
+    super::ensure_regular(&folder.join(LYRIC_FILE))?;
     let lyric_path = folder.join(LYRIC_FILE);
     let raw_lyric = fs::read_to_string(&lyric_path)
         .map_err(|e| format!("读取 {} 失败: {e}", lyric_path.display()))?;
@@ -212,9 +227,7 @@ pub fn save_bundle(
     if lines.is_empty() {
         return Err("No lyric lines".into());
     }
-    let guard = transaction::WRITER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let allocation = transaction::ALLOCATOR.lock().unwrap_or_else(|e| e.into_inner());
     if let SaveMode::Auto(current) | SaveMode::Search { current, .. } = mode {
         if !current() {
             return Err("Track changed".into());
@@ -222,8 +235,12 @@ pub fn save_bundle(
     }
 
     // Reuse existing numbered folder if this song is already in the local library!
+    let existing = exact_folder(lyrics_dir, &meta.artist, &meta.title)?;
+    let new_folder = existing.is_none();
+    let next = if new_folder { next_song_number(lyrics_dir)? } else { 0 };
+    let guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let (folder_name, song_num) =
-        if let Some(existing) = exact_folder(lyrics_dir, &meta.artist, &meta.title)? {
+        if let Some(existing) = existing {
             if matches!(mode, SaveMode::Auto(_)) {
                 let saved = load_song_locked(&existing)?;
                 if !crate::matching::gate::local_match(&meta.title, &meta.artist, &meta.album, meta.duration_ms, &saved.meta) {
@@ -238,7 +255,7 @@ pub fn save_bundle(
             let num = parse_folder_number(&fname);
             (fname, num)
         } else {
-            let num = next_song_number(lyrics_dir)?;
+            let num = next;
             (format_numbered_folder(num), Some(num))
         };
 
@@ -246,13 +263,14 @@ pub fn save_bundle(
     if let Some(json) = read_optional(&previous)? {
         let old: SongMeta = serde_json::from_str(&json).map_err(|e| format!("meta.json: {e}"))?;
         // Legacy metadata stored only the total. Recover its base from the original LRC.
-        let old_tag = match old.embedded_offset_ms {
-            Some(value) => Some(value),
-            None => read_optional(&lyrics_dir.join(&folder_name).join(LYRIC_FILE))?
+        let legacy = serde_json::from_str::<serde_json::Value>(&json).map_err(|e| e.to_string())?
+            .get("embedded_offset_ms").is_none();
+        let old_tag = if legacy {
+            read_optional(&lyrics_dir.join(&folder_name).join(LYRIC_FILE))?
                 .as_deref()
-                .and_then(crate::model::lrc::extract_lrc_offset_ms),
-        };
-        let incoming = meta.embedded_offset_ms.or(old_tag);
+                .and_then(crate::model::lrc::extract_lrc_offset_ms)
+        } else { old.embedded_offset_ms };
+        let incoming = meta.embedded_offset_ms;
         meta.offset_ms = old.offset_ms;
         replace_embedded_offset(meta, old_tag, incoming);
     }
@@ -261,7 +279,7 @@ pub fn save_bundle(
     meta.updated_at = Utc::now().to_rfc3339();
 
     let folder = lyrics_dir.join(&folder_name);
-    fs::create_dir_all(&folder).map_err(|e| format!("创建歌曲目录失败: {e}"))?;
+
 
     // 1. Write meta.json
     let meta_json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
@@ -328,8 +346,9 @@ pub fn save_bundle(
             return Err("Track changed".into());
         }
     }
-    transaction::commit(&files).map_err(|e| e.to_string())?;
+    commit_folder(&folder, new_folder, &files)?;
     drop(guard);
+    drop(allocation);
     write_library_index(lyrics_dir);
     Ok(folder)
 }
@@ -350,6 +369,37 @@ pub fn save_roma_file(folder: &Path, lines: &[LyricLine]) -> Result<(), String> 
     atomic_write(folder.join(ROMA_FILE), content).map_err(|e| format!("写入 roma.lrc 失败: {e}"))
 }
 
+/// Atomically write `ruby.lrc` and/or `roma.lrc` in one journaled transaction.
+pub fn save_ruby_and_roma_files(
+    folder: &Path,
+    lines: &[LyricLine],
+    save_ruby: bool,
+    save_roma: bool,
+) -> Result<(), String> {
+    let mut writes: Vec<(PathBuf, String)> = Vec::new();
+    if save_ruby {
+        writes.push((folder.join(RUBY_FILE), serialize_ruby_lrc(lines)));
+    }
+    if save_roma {
+        writes.push((
+            folder.join(ROMA_FILE),
+            serialize_companion_lrc(
+                "LrcStudio 音译 / 罗马音文件 (可直接修改，保存后自动热重载)",
+                lines,
+                |l| l.romaji.as_deref(),
+            ),
+        ));
+    }
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<(PathBuf, &[u8])> = writes.iter().map(|(p, s)| (p.clone(), s.as_bytes())).collect();
+    let _guard = transaction::WRITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    transaction::commit(&refs).map_err(|e| format!("写入伴生歌词文件失败: {e}"))
+}
+
 /// Update `no_lyrics` flag in `meta.json` atomically.
 pub fn update_song_no_lyrics(folder: &Path, no_lyrics: bool) -> Result<(), String> {
     let meta_path = folder.join(META_FILE);
@@ -357,6 +407,7 @@ pub fn update_song_no_lyrics(folder: &Path, no_lyrics: bool) -> Result<(), Strin
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     transaction::recover(folder).map_err(|e| e.to_string())?;
+    super::ensure_regular(&meta_path)?;
     let mut meta: SongMeta = match fs::read_to_string(&meta_path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| format!("meta.json: {e}"))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_song_locked(folder)?.meta,
@@ -379,11 +430,13 @@ pub fn create_no_lyrics_song(
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(lyrics_dir).map_err(|e| e.to_string())?;
     ensure_numbered_folders_once(lyrics_dir);
-    let guard = transaction::WRITER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let allocation = transaction::ALLOCATOR.lock().unwrap_or_else(|e| e.into_inner());
 
-    let (folder_name, song_num) = if let Some(existing) = exact_folder(lyrics_dir, artist, title)? {
+    let existing = exact_folder(lyrics_dir, artist, title)?;
+    let new_folder = existing.is_none();
+    let next = if new_folder { next_song_number(lyrics_dir)? } else { 0 };
+    let guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let (folder_name, song_num) = if let Some(existing) = existing {
         let existing_name = existing
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -391,12 +444,12 @@ pub fn create_no_lyrics_song(
         let num = parse_folder_number(&existing_name);
         (existing_name, num)
     } else {
-        let num = next_song_number(lyrics_dir)?;
+        let num = next;
         (format_numbered_folder(num), Some(num))
     };
 
     let folder = lyrics_dir.join(&folder_name);
-    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+
 
     let meta_path = folder.join(META_FILE);
     let mut meta = match read_optional(&meta_path)? {
@@ -429,9 +482,11 @@ pub fn create_no_lyrics_song(
     let mut writes: Vec<(PathBuf, Vec<u8>)> = vec![(meta_path, meta_json.into_bytes())];
     let lyric_path = folder.join(LYRIC_FILE);
     if !lyric_path.try_exists().map_err(|e| e.to_string())? {
+        let safe_title = meta.title.replace(['\r', '\n'], " ");
+        let safe_artist = meta.artist.replace(['\r', '\n'], " ");
         let placeholder = format!(
             "[ti:{}]\n[ar:{}]\n# LrcStudio: marked as no-lyrics / instrumental\n",
-            meta.title, meta.artist
+            safe_title, safe_artist
         );
         writes.push((lyric_path, placeholder.into_bytes()));
     }
@@ -439,8 +494,23 @@ pub fn create_no_lyrics_song(
         .iter()
         .map(|(p, b)| (p.clone(), b.as_slice()))
         .collect();
-    transaction::commit(&refs).map_err(|e| e.to_string())?;
+    commit_folder(&folder, new_folder, &refs)?;
     drop(guard);
+    drop(allocation);
     write_library_index(lyrics_dir);
     Ok(folder)
+}
+
+fn commit_folder(folder: &Path, create: bool, files: &[(PathBuf, &[u8])]) -> Result<(), String> {
+    if create {
+        fs::create_dir(folder).map_err(|e| e.to_string())?;
+    }
+    if let Err(err) = transaction::commit(files) {
+        if create {
+            // Never remove anything concurrently added by the user.
+            let _ = fs::remove_dir(folder);
+        }
+        return Err(err.to_string());
+    }
+    Ok(())
 }

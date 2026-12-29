@@ -1,4 +1,4 @@
-use super::{atomic_write, transaction, write_library_index, INDEX_FILE, LYRIC_FILE, META_FILE};
+use super::{transaction, write_library_index, INDEX_FILE, LYRIC_FILE, META_FILE};
 use crate::model::{LyricType, SongMeta};
 use chrono::Utc;
 use std::fs;
@@ -79,6 +79,7 @@ fn parse_legacy_artist_title(name: &str) -> (String, String) {
 /// losslessly migrating any legacy `Artist - Title` or `001 - Artist - Title` folders from oldest to newest
 /// and refreshing `data/lyrics/index.json`.
 pub fn ensure_numbered_folders(lyrics_dir: &Path) {
+    let allocation = transaction::ALLOCATOR.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(entries) = fs::read_dir(lyrics_dir) else {
         return;
     };
@@ -89,7 +90,10 @@ pub fn ensure_numbered_folders(lyrics_dir: &Path) {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() || !path.join(LYRIC_FILE).exists() || transaction::has_pending(&path) {
+        let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        if !transaction::safe_dir(&path) || super::ensure_regular(&path.join(LYRIC_FILE)).is_err()
+            || super::ensure_regular(&path.join(META_FILE)).is_err()
+            || !path.join(LYRIC_FILE).is_file() || transaction::has_pending(&path) {
             continue;
         }
         let name = path
@@ -158,6 +162,7 @@ pub fn ensure_numbered_folders(lyrics_dir: &Path) {
         }
     }
 
+    drop(allocation);
     if did_migrate || !lyrics_dir.join(INDEX_FILE).exists() {
         write_library_index(lyrics_dir);
     }
@@ -170,36 +175,50 @@ fn rename_and_update_meta(
     new_name: &str,
     song_num: u32,
 ) -> bool {
-    if fs::rename(old_path, new_path).is_err() {
-        return false;
-    }
-    let meta_path = new_path.join(META_FILE);
-    let mut meta = fs::read_to_string(&meta_path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<SongMeta>(&t).ok())
-        .unwrap_or_else(|| {
+    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if !transaction::safe_dir(old_path) || transaction::has_pending(old_path) ||
+        fs::symlink_metadata(new_path).is_ok() { return false; }
+    let mut meta = match super::read_optional(&old_path.join(META_FILE)) {
+        Ok(Some(text)) => {
+            if serde_json::from_str::<SongMeta>(&text).is_err() { return false; }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+            value
+        }
+        Ok(None) => {
+            let Ok(Some(raw)) = super::read_optional(&old_path.join(LYRIC_FILE)) else { return false };
+            let parsed = crate::model::lrc::parse_lrc(&raw);
             let (artist, title) = parse_legacy_artist_title(old_name);
-            SongMeta {
-                title,
-                artist,
-                album: String::new(),
+            let song = SongMeta {
+                title: parsed.title.unwrap_or(title),
+                artist: parsed.artist.unwrap_or(artist),
+                album: parsed.album.unwrap_or_default(),
                 duration_ms: 0,
-                source: "local".to_string(),
+                source: parsed.by.unwrap_or_else(|| "local".to_string()),
                 source_id: None,
-                offset_ms: 0,
-                embedded_offset_ms: None,
-                lyric_type: LyricType::Line,
+                offset_ms: parsed.offset_ms.unwrap_or_default(),
+                embedded_offset_ms: parsed.offset_ms,
+                lyric_type: parsed.lyric_type.unwrap_or(LyricType::Line),
                 folder_name: new_name.to_string(),
                 song_number: Some(song_num),
                 updated_at: Utc::now().to_rfc3339(),
                 cover_url: None,
                 no_lyrics: false,
-            }
-        });
-    meta.folder_name = new_name.to_string();
-    meta.song_number = Some(song_num);
-    if let Ok(json) = serde_json::to_string_pretty(&meta) {
-        let _ = atomic_write(&meta_path, json);
+            };
+            let Ok(value) = serde_json::to_value(song) else { return false };
+            value
+        }
+        Err(_) => return false,
+    };
+    meta["folder_name"] = new_name.into();
+    meta["song_number"] = song_num.into();
+    let Ok(json) = serde_json::to_vec_pretty(&meta) else { return false };
+    if fs::rename(old_path, new_path).is_err() { return false; }
+    if let Err(e) = transaction::commit(&[(new_path.join(META_FILE), &json)]) {
+        eprintln!("Migration metadata write failed: {e}");
+        if let Err(err) = fs::rename(new_path, old_path) {
+            eprintln!("Migration rollback failed: {err}");
+        }
+        return false;
     }
     true
 }
@@ -209,14 +228,13 @@ pub(super) fn ensure_numbered_folders_once(lyrics_dir: &Path) {
     let mut roots = DONE.lock().unwrap_or_else(|e| e.into_inner());
     if lyrics_dir.is_dir() && !roots.iter().any(|root| root == lyrics_dir) {
         {
-            let _guard = transaction::WRITER
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
             if let Ok(entries) = fs::read_dir(lyrics_dir) {
                 for entry in entries
                     .flatten()
                     .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
                 {
+                    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+                    transaction::clean_abandoned_stages(&entry.path());
                     if let Err(e) = transaction::recover(&entry.path()) {
                         eprintln!("Recovery failed: {e}");
                         continue;

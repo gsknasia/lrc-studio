@@ -1,22 +1,46 @@
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useMemo, useState } from "react";
-import type { PlayerSnapshot } from "../../shared/types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CachedCoverPayload, PlayerSnapshot } from "../../shared/types";
 import {
-  chooseBestVisualCandidate,
-  releaseCover,
+  chooseVisualCoverCluster,
+  quantizedRgbFingerprint,
   rgbMeanAbsoluteError,
-  selectCover,
+  rgbPearsonCorrelation,
   thumbCoverUrl,
+  type VisualCandidateSample,
 } from "./coverSelection";
 
 const SAMPLE_SIZE = 16;
 const EMPTY_COVER_GRACE_MS = 1600;
 const MAX_COVER_CACHE = 24;
+const NATIVE_HD_EDGE = 1600;
+
+export type CoverNote =
+  | "coverSearching"
+  | "coverNotFound"
+  | "coverMismatch"
+  | "coverUnreadable"
+  | "coverNotLarger";
+
+export interface CoverInfo {
+  src: string;
+  sourceLabel: string;
+  width: number;
+  height: number;
+  cached: boolean;
+  manual: boolean;
+  manualSourceUrl?: string;
+  note?: CoverNote;
+}
 
 // Deduplicate in-flight & recent `resolve_album_cover` calls across rapid SMTC snapshots
 // (`player-tick` -> `player-meta-updated` -> `song-loaded`) so lookups never restart mid-flight.
 const coverLookupCache = new Map<string, Promise<string[]>>();
+
+export function clearCoverMemoryCache() {
+  coverLookupCache.clear();
+}
 
 function fetchCoverCandidates(
   source: string,
@@ -89,15 +113,22 @@ async function sampleImageRgb(url: string, cors: boolean): Promise<Uint8ClampedA
   }
 }
 
-async function pickVisualCoverMatch(
-  primary: string,
+/**
+ * Compares candidate thumbnails against the player's SMTC cover using both RGB MAE and
+ * Pearson spatial correlation, grouping visually identical cross-CDN artwork together.
+ * Returns:
+ * - non-empty `string[]`: winning artwork cluster (may contain both NetEase & QQ URLs)
+ * - `[]`: pixel comparison completed and rejected all candidates (mismatch or ambiguous tie)
+ * - `null`: pixels could not be sampled (caller may only fall back to strict exact-album matches)
+ */
+async function pickVisualCoverCluster(
+  refPixels: Uint8ClampedArray | null,
   candidates: string[],
   active: () => boolean,
-): Promise<string | null> {
-  const refPixels = await sampleImageRgb(primary, false);
+): Promise<string[] | null> {
   if (!refPixels || !active()) return null;
-  const scored = await Promise.all(
-    candidates.map(async (url) => {
+  const sampled = await Promise.all(
+    candidates.map(async (url): Promise<VisualCandidateSample | null> => {
       const small = thumbCoverUrl(url);
       let pixels = await sampleImageRgb(small, true);
       if (!pixels && active()) {
@@ -105,12 +136,28 @@ async function pickVisualCoverMatch(
         if (sample && active()) pixels = await sampleImageRgb(sample, false);
       }
       if (!pixels && active() && small !== url) pixels = await sampleImageRgb(url, true);
-      if (!pixels || !active()) return { url, mae: Infinity };
-      return { url, mae: rgbMeanAbsoluteError(refPixels, pixels) };
+      if (!pixels || !active()) return null;
+      return {
+        url,
+        mae: rgbMeanAbsoluteError(refPixels, pixels),
+        corr: rgbPearsonCorrelation(refPixels, pixels),
+        pixels,
+      };
     }),
   );
-  if (!active()) return "";
-  return scored.some(item => Number.isFinite(item.mae)) ? chooseBestVisualCandidate(scored) : null;
+  if (!active()) return [];
+  const valid = sampled.filter(
+    (item): item is VisualCandidateSample => item !== null && Number.isFinite(item.mae),
+  );
+  return valid.length ? chooseVisualCoverCluster(valid) : null;
+}
+
+function inferUrlSourceLabel(url: string): string {
+  if (!url) return "";
+  if (url.startsWith("data:")) return "SMTC";
+  if (/^https?:\/\/y\.gtimg\.cn\//i.test(url)) return "QQ Music";
+  if (/^https?:\/\/[\w.-]+\.music\.126\.net\//i.test(url)) return "NetEase";
+  return "";
 }
 
 export function useCoverArt(
@@ -123,65 +170,118 @@ export function useCoverArt(
   // A lyric provider can return a different edition of the same track.
   // Never use its album as evidence for the currently playing release.
   const album = player?.album ?? "";
+  const [reloadSeq, setReloadSeq] = useState(0);
+
   // Ignore playback position updates. Hold the previous valid cover while waiting for the next
   // track's SMTC thumbnail / online artwork so switching tracks cross-fades cleanly with zero flash.
-  const request = useMemo(() => ({
-    primary, local, source, title, artist, album, appId, connected,
-  }), [primary, local, source, title, artist, album, appId, connected]);
-  type Note = "coverSearching" | "coverNotFound" | "coverMismatch" | "coverUnreadable" | "coverNotLarger";
-  const [result, setResult] = useState<{ request: typeof request; url: string; note?: Note } | null>(null);
-  const [hint, setHint] = useState<{ request: typeof request; url: string } | null>(null);
-  const [lastValidUrl, setLastValidUrl] = useState("");
+  const recording = useMemo(
+    () => ({ source, title, artist, album, appId, connected }),
+    [source, title, artist, album, appId, connected],
+  );
+  const request = useMemo(
+    () => ({ primary, local, source, title, artist, album, appId, connected, reloadSeq }),
+    [primary, local, source, title, artist, album, appId, connected, reloadSeq],
+  );
+
+  interface ResultState {
+    request: typeof request;
+    url: string;
+    sourceLabel: string;
+    width: number;
+    height: number;
+    cached: boolean;
+    manual: boolean;
+    manualSourceUrl?: string;
+    note?: CoverNote;
+  }
+
+  const [result, setResult] = useState<ResultState | null>(null);
+  const [hint, setHint] = useState<{ recording: typeof recording; url: string } | null>(null);
+  const [lastValid, setLastValid] = useState<Omit<ResultState, "request" | "note">>({
+    url: "",
+    sourceLabel: "",
+    width: 0,
+    height: 0,
+    cached: false,
+    manual: false,
+  });
+  const thumbFpRef = useRef<{ primary: string; fp: string | null }>({ primary: "", fp: null });
+  const requestRef = useRef(request);
+  requestRef.current = request;
+
   const current = result?.request === request ? result : null;
+
+  const resolveThumbFp = useCallback(async (rawPrimary: string) => {
+    if (!rawPrimary) return null;
+    if (thumbFpRef.current.primary === rawPrimary) {
+      return thumbFpRef.current.fp;
+    }
+    const pixels = await sampleImageRgb(rawPrimary, false);
+    const fp = pixels ? quantizedRgbFingerprint(pixels) || null : null;
+    thumbFpRef.current = { primary: rawPrimary, fp };
+    return fp;
+  }, []);
 
   useEffect(() => {
     if (!connected) {
-      setLastValidUrl("");
+      setLastValid({
+        url: "",
+        sourceLabel: "",
+        width: 0,
+        height: 0,
+        cached: false,
+        manual: false,
+      });
     }
   }, [connected]);
 
   useEffect(() => {
     let cancelled = false;
     let pending: HTMLImageElement | undefined;
-    let note: Note | undefined;
-    const publish = (url: string) => {
+    let note: CoverNote | undefined;
+
+    const publish = (
+      url: string,
+      meta: {
+        sourceLabel?: string;
+        width?: number;
+        height?: number;
+        cached?: boolean;
+        manual?: boolean;
+      } = {},
+    ) => {
       if (cancelled) return;
-      setResult({ request, url, note: url === primary ? note : undefined });
-      if (url) setLastValidUrl(url);
+      const sourceLabel = meta.sourceLabel ?? inferUrlSourceLabel(url);
+      const width = meta.width ?? 0;
+      const height = meta.height ?? 0;
+      const cached = meta.cached ?? false;
+      const manual = meta.manual ?? false;
+      setResult({
+        request,
+        url,
+        sourceLabel,
+        width,
+        height,
+        cached,
+        manual,
+        note: url === primary || !url ? note : undefined,
+      });
+      if (url) {
+        setLastValid({ url, sourceLabel, width, height, cached, manual });
+      }
     };
+
     if (!connected && !local) {
       publish("");
       return;
     }
-    const lookup = async (hasThumbnail: boolean) => {
-      if (!connected) return local;
-      if (!source || !title?.trim() || !artist?.trim() || !appId) return "";
-      note = "coverSearching";
-      if (hasThumbnail) publish(primary);
-      const candidates = await fetchCoverCandidates(
-        source, title, artist, album ?? "", appId, hasThumbnail,
-      );
-      if (cancelled || !candidates.length) {
-        note = "coverNotFound";
-        return "";
-      }
-      const selected = await releaseCover(candidates, Boolean(album?.trim()), hasThumbnail ? primary : "",
-        async (image, urls) => {
-          const match = await pickVisualCoverMatch(image, urls, () => !cancelled);
-          if (match !== null || cancelled) return match ?? "";
-          // Missing pixels are not evidence of a different cover. Require an
-          // independently verified exact, unique recording before using it.
-          note = "coverUnreadable";
-          if (urls.length !== 1) return "";
-          const exact = await fetchCoverCandidates(source, title, artist, album, appId, false);
-          return exact.length === 1 && exact[0] === urls[0] ? exact[0] : "";
-        });
-      if (selected) note = "coverUnreadable";
-      else if (note === "coverSearching") note = "coverMismatch";
-      return selected;
-    };
-    const measure = async (url: string) => {
-      if (cancelled) return 0;
+    if (!connected) {
+      publish(local);
+      return;
+    }
+
+    const measureDims = async (url: string): Promise<{ w: number; h: number }> => {
+      if (cancelled || !url) return { w: 0, h: 0 };
       const image = new Image();
       pending = image;
       image.referrerPolicy = "no-referrer";
@@ -189,28 +289,142 @@ export function useCoverArt(
       try {
         await decodeImage(image, 6500);
       } catch {
-        return 0;
+        return { w: 0, h: 0 };
       } finally {
         pending = undefined;
       }
-      if (cancelled) return 0;
-      if (url === primary) publish(primary);
-      else note = "coverNotLarger";
-      return Math.min(image.naturalWidth, image.naturalHeight);
+      if (cancelled) return { w: 0, h: 0 };
+      return { w: image.naturalWidth, h: image.naturalHeight };
     };
 
-    void selectCover(primary, lookup, measure, () => !cancelled, source)
-      .then(publish)
-      .catch(error => {
-        if (!cancelled) console.warn("Cover lookup failed", error);
-      });
+    const run = async () => {
+      const dims = primary ? await measureDims(primary) : { w: 0, h: 0 };
+      if (cancelled) return;
+      const edge = Math.min(dims.w, dims.h);
+      const primaryMeta = { sourceLabel: "SMTC", width: dims.w, height: dims.h };
+      if (edge > 0) publish(primary, primaryMeta);
+
+      if (!source || !title?.trim() || !artist?.trim() || !appId) {
+        if (!edge) publish("");
+        return;
+      }
+
+      let refPixels: Uint8ClampedArray | null = null;
+      let thumbFp: string | null = null;
+      if (edge > 0) {
+        refPixels = await sampleImageRgb(primary, false);
+        if (cancelled) return;
+        thumbFp = refPixels ? quantizedRgbFingerprint(refPixels) || null : null;
+        thumbFpRef.current = { primary, fp: thumbFp };
+      }
+
+      // 1. Check local disk cache first (instant, zero API calls; manual picks always win).
+      const cached = await invoke<CachedCoverPayload | null>("get_cached_cover", {
+        source,
+        title,
+        artist,
+        album: album ?? "",
+        thumbFp,
+      }).catch(() => null);
+      if (cancelled) return;
+      if (cached && (cached.manual || Math.min(cached.width, cached.height) > edge)) {
+        publish(cached.data_url, {
+          sourceLabel: cached.source_label,
+          width: cached.width,
+          height: cached.height,
+          cached: cached.cached,
+          manual: cached.manual,
+        });
+        return;
+      }
+
+      if (edge >= NATIVE_HD_EDGE) return;
+
+      // 2. Cache miss: query both NetEase & QQ Music concurrently (with fuzzy visual candidates).
+      note = "coverSearching";
+      if (edge > 0) publish(primary, primaryMeta);
+      const candidates = await fetchCoverCandidates(
+        source, title, artist, album ?? "", appId, edge > 0,
+      );
+      if (cancelled) return;
+      if (!candidates.length) {
+        note = "coverNotFound";
+        publish(edge > 0 ? primary : "", edge > 0 ? primaryMeta : {});
+        return;
+      }
+
+      // 3. Visually verify candidates against the live SMTC thumbnail whenever available.
+      let verifiedUrls: string[] = [];
+      if (edge > 0) {
+        if (!refPixels) {
+          refPixels = await sampleImageRgb(primary, false);
+          if (cancelled) return;
+          if (refPixels && !thumbFp) {
+            thumbFp = quantizedRgbFingerprint(refPixels) || null;
+            thumbFpRef.current = { primary, fp: thumbFp };
+          }
+        }
+        const cluster = await pickVisualCoverCluster(refPixels, candidates, () => !cancelled);
+        if (cancelled) return;
+        if (cluster === null) {
+          // Pixel sampling failed; only trust independently verified exact matches.
+          note = "coverUnreadable";
+          const exact = await fetchCoverCandidates(source, title, artist, album ?? "", appId, false);
+          if (cancelled) return;
+          verifiedUrls = exact.filter((u) => candidates.includes(u));
+          if (!verifiedUrls.length) {
+            publish(primary, primaryMeta);
+            return;
+          }
+        } else if (!cluster.length) {
+          note = "coverMismatch";
+          publish(primary, primaryMeta);
+          return;
+        } else {
+          verifiedUrls = cluster;
+        }
+      } else {
+        // Without a live SMTC thumbnail, `resolve_album_cover(..., false)` already enforces
+        // strict exact-album or unique-recording gating.
+        verifiedUrls = candidates;
+      }
+
+      // 4. Download verified sources concurrently in Rust, pick highest resolution, and save to disk.
+      const downloaded = await invoke<CachedCoverPayload | null>("download_best_cover", {
+        source,
+        title,
+        artist,
+        album: album ?? "",
+        appId,
+        thumbFp,
+        urls: verifiedUrls,
+        minEdge: edge,
+      }).catch(() => null);
+      if (cancelled) return;
+      if (downloaded) {
+        publish(downloaded.data_url, {
+          sourceLabel: downloaded.source_label,
+          width: downloaded.width,
+          height: downloaded.height,
+          cached: downloaded.cached,
+          manual: downloaded.manual,
+        });
+      } else {
+        note = edge > 0 ? "coverNotLarger" : "coverNotFound";
+        publish(edge > 0 ? primary : "", edge > 0 ? primaryMeta : {});
+      }
+    };
+
+    void run().catch((error) => {
+      if (!cancelled) console.warn("Cover lookup failed", error);
+    });
     return () => {
       cancelled = true;
       pending?.removeAttribute("src");
     };
   }, [request, primary, local, source, title, artist, album, appId, connected]);
 
-  // A same-release automatic search may finish before or after the dedicated
+  // A same-release automatic lyric search may finish before or after the dedicated
   // artwork query. Manual lyric changes never publish this event.
   useEffect(() => {
     if (!connected || !album.trim()) return;
@@ -218,68 +432,218 @@ export function useCoverArt(
     const subscription = listen<[string, string, string, string, string]>("auto-cover", ({ payload }) => {
       const [app, track, singer, release, url] = payload;
       if (active && app === appId && track === title && singer === artist && release === album) {
-        setHint({ request, url });
+        setHint({ recording, url });
       }
     });
     return () => {
       active = false;
-      void subscription.then(stop => stop()).catch(console.error);
+      void subscription.then((stop) => stop()).catch(console.error);
     };
-  }, [connected, album, appId, title, artist, request]);
+  }, [connected, album, appId, title, artist, recording]);
 
   useEffect(() => {
-    if (hint?.request !== request || !current) return;
-    if (current.url && (current.url !== primary || current.note !== "coverNotFound")) return;
+    if (hint?.recording !== recording || !current || !source || !title || !artist || !appId) return;
+    if (
+      current.manual ||
+      (current.url &&
+        (current.url !== primary ||
+          !current.note ||
+          current.note === "coverSearching" ||
+          current.note === "coverMismatch"))
+    ) {
+      return;
+    }
     let active = true;
     const image = new Image();
     image.referrerPolicy = "no-referrer";
-    void selectCover(current.url, async () => hint.url, async url => {
-      image.src = url;
-      try {
-        await decodeImage(image, 6500);
-        return Math.min(image.naturalWidth, image.naturalHeight);
-      } catch {
-        return 0;
+    const runHint = async () => {
+      let edge = 0;
+      if (primary) {
+        image.src = primary;
+        try {
+          await decodeImage(image, 4500);
+          edge = Math.min(image.naturalWidth, image.naturalHeight);
+        } catch {
+          edge = 0;
+        }
       }
-    }, () => active, source).then(url => {
-      if (!active) return;
-      setHint(null);
-      if (url && url !== primary) {
-        setResult({ request, url });
-        setLastValidUrl(url);
+      if (!active || edge >= NATIVE_HD_EDGE) return;
+      let hintThumbFp: string | null = null;
+      if (edge > 0) {
+        const refPixels = await sampleImageRgb(primary, false);
+        if (!active) return;
+        hintThumbFp = refPixels ? quantizedRgbFingerprint(refPixels) || null : null;
+        const cluster = await pickVisualCoverCluster(refPixels, [hint.url], () => active);
+        if (!active) return;
+        if (cluster !== null && cluster.length === 0) return;
       }
+      const downloaded = await invoke<CachedCoverPayload | null>("download_best_cover", {
+        source,
+        title,
+        artist,
+        album: album ?? "",
+        appId,
+        thumbFp: hintThumbFp,
+        urls: [hint.url],
+        minEdge: edge,
+      }).catch(() => null);
+      if (!active || !downloaded) return;
+      setResult({
+        request,
+        url: downloaded.data_url,
+        sourceLabel: downloaded.source_label,
+        width: downloaded.width,
+        height: downloaded.height,
+        cached: downloaded.cached,
+        manual: downloaded.manual,
+      });
+      setLastValid({
+        url: downloaded.data_url,
+        sourceLabel: downloaded.source_label,
+        width: downloaded.width,
+        height: downloaded.height,
+        cached: downloaded.cached,
+        manual: downloaded.manual,
+      });
+    };
+    void runHint().catch((error) => {
+      if (active) console.warn("Automatic cover fallback failed", error);
     });
     return () => {
       active = false;
       image.removeAttribute("src");
     };
-  }, [hint, current, request, primary, source]);
+  }, [hint, current, request, primary, source, title, artist, album, appId, recording]);
 
   // If a track genuinely has no SMTC thumbnail and no online cover, release the held previous
   // cover gracefully after a short grace period instead of flashing a placeholder mid-switch.
   useEffect(() => {
-    if (!connected || !lastValidUrl || current?.url) return;
-    // Even a nonempty SMTC data URL can fail decoding. Never keep stale art indefinitely.
-    const timer = window.setTimeout(() => setLastValidUrl(""), EMPTY_COVER_GRACE_MS);
+    if (!connected || !lastValid.url || current?.url) return;
+    const timer = window.setTimeout(
+      () =>
+        setLastValid({
+          url: "",
+          sourceLabel: "",
+          width: 0,
+          height: 0,
+          cached: false,
+          manual: false,
+        }),
+      EMPTY_COVER_GRACE_MS,
+    );
     return () => window.clearTimeout(timer);
-  }, [connected, request, lastValidUrl, Boolean(current?.url)]);
+  }, [connected, request, lastValid.url, Boolean(current?.url)]);
 
-  const displayedUrl = current?.url || (connected ? lastValidUrl : "");
+  const applyManualCover = useCallback(
+    async (url: string): Promise<CachedCoverPayload> => {
+      if (!connected || !source || !title?.trim() || !artist?.trim() || !appId) {
+        throw new Error("No active track to bind cover");
+      }
+      const reqSnapshot = requestRef.current;
+      const thumbFp = await resolveThumbFp(primary);
+      const saved = await invoke<CachedCoverPayload>("apply_manual_cover", {
+        source,
+        title,
+        artist,
+        album: album ?? "",
+        appId,
+        thumbFp,
+        url,
+      });
+      if (requestRef.current === reqSnapshot) {
+        setResult({
+          request: reqSnapshot,
+          url: saved.data_url,
+          sourceLabel: saved.source_label,
+          width: saved.width,
+          height: saved.height,
+          cached: saved.cached,
+          manual: saved.manual,
+          manualSourceUrl: url,
+        });
+        setLastValid({
+          url: saved.data_url,
+          sourceLabel: saved.source_label,
+          width: saved.width,
+          height: saved.height,
+          cached: saved.cached,
+          manual: saved.manual,
+          manualSourceUrl: url,
+        });
+      }
+      return saved;
+    },
+    [connected, source, title, artist, album, appId, primary, resolveThumbFp],
+  );
+
+  const resetTrackCover = useCallback(async () => {
+    if (!connected || !source || !title?.trim() || !artist?.trim()) return;
+    const thumbFp = await resolveThumbFp(primary);
+    await invoke<boolean>("clear_track_cover_cache", {
+      source,
+      title,
+      artist,
+      album: album ?? "",
+      thumbFp,
+    });
+    clearCoverMemoryCache();
+    setReloadSeq((n) => n + 1);
+  }, [connected, source, title, artist, album, primary, resolveThumbFp]);
+
+  const activeData = current?.url ? current : connected ? lastValid : null;
+  const displayedUrl = activeData?.url ?? "";
+
+  const coverInfo: CoverInfo = {
+    src: displayedUrl,
+    sourceLabel: activeData?.sourceLabel ?? "",
+    width: activeData?.width ?? 0,
+    height: activeData?.height ?? 0,
+    cached: activeData?.cached ?? false,
+    manual: activeData?.manual ?? false,
+    manualSourceUrl: activeData?.manualSourceUrl,
+    note: current?.note,
+  };
 
   return {
     coverSrc: displayedUrl,
-    coverNote: current?.note,
+    coverInfo,
     coverFailed: !displayedUrl && current?.url === "",
+    applyManualCover,
+    resetTrackCover,
     onCoverError: () => {
-      if (displayedUrl === lastValidUrl && !current?.url) {
-        setLastValidUrl("");
+      if (displayedUrl === lastValid.url && !current?.url) {
+        setLastValid({
+          url: "",
+          sourceLabel: "",
+          width: 0,
+          height: 0,
+          cached: false,
+          manual: false,
+        });
         return;
       }
       if (!current) return;
-      setLastValidUrl("");
-      setResult(previous => previous === current
-        ? { request, url: current.url === primary ? "" : primary }
-        : previous);
+      setLastValid({
+        url: "",
+        sourceLabel: "",
+        width: 0,
+        height: 0,
+        cached: false,
+        manual: false,
+      });
+      setResult((previous) =>
+        previous === current
+          ? {
+              request,
+              url: current.url === primary ? "" : primary,
+              sourceLabel: current.url === primary ? "" : "SMTC",
+              width: 0,
+              height: 0,
+              cached: false,
+              manual: false,
+            }
+          : previous,
+      );
     },
   };
 }

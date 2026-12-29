@@ -42,6 +42,6 @@ export interface LiveClockRef {
 
 export function playbackPosition(clock: LiveClockRef, now: number): number {
   if (!clock.isPlaying) return clock.basePosMs;
-  const pos = clock.basePosMs + (now - clock.basePerfMs);
+  const pos = clock.basePosMs + Math.max(0, now - clock.basePerfMs);
   return clock.durationMs > 0 ? Math.min(pos, clock.durationMs) : pos;
 }

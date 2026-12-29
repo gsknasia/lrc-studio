@@ -131,18 +131,13 @@ pub fn album_match_status(
     cand_album: &str,
     expected_title: &str,
 ) -> Option<bool> {
-    let eal = normalize_key(&clean_title_for_search(expected_album));
-    let cal = normalize_key(&clean_title_for_search(cand_album));
+    let eal = normalize_album_key(expected_album);
+    let cal = normalize_album_key(cand_album);
     let et_core = normalize_key(&clean_title_for_search(expected_title));
     if eal.is_empty() || cal.is_empty() {
         return None;
     }
     if eal == cal {
-        return Some(true);
-    }
-    if (eal.chars().count() >= 3 && cal.contains(&eal))
-        || (cal.chars().count() >= 3 && eal.contains(&cal))
-    {
         return Some(true);
     }
     if eal == et_core || cal == et_core {
@@ -199,9 +194,7 @@ pub fn score_candidate(
     // 3. Album verification (secondary disambiguator AFTER artist)
     match album_match_status(expected_album, cand_album, expected_title) {
         Some(true) => {
-            let eal = normalize_key(&clean_title_for_search(expected_album));
-            let cal = normalize_key(&clean_title_for_search(cand_album));
-            score += if eal == cal { 20.0 } else { 12.0 };
+            score += 20.0;
         }
         Some(false) => {
             score -= if artist_matched { 6.0 } else { 20.0 };
@@ -209,22 +202,9 @@ pub fn score_candidate(
         None => {}
     }
 
-    // 4. Penalize unwanted remix/live/instrumental/ver mismatches if not in expected title
-    let lower_cand = cand_title.to_lowercase();
-    let lower_exp = expected_title.to_lowercase();
-    for tag in [
-        "live",
-        "伴奏",
-        "instrumental",
-        "off vocal",
-        "karaoke",
-        "dj",
-        "remix",
-        "ver.",
-    ] {
-        if lower_cand.contains(tag) && !lower_exp.contains(tag) {
-            score -= 20.0;
-        }
+    // Use the same symmetric version rules as the final identity gate.
+    if !super::versions_agree(expected_title, cand_title, expected_duration_ms, cand_duration_ms) {
+        score -= 20.0;
     }
 
     // 5. Duration proximity

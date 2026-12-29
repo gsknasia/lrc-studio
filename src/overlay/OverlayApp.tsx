@@ -5,7 +5,8 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { GripHorizontal, Lock, Minus, Plus, SlidersHorizontal } from "lucide-react";
 
-import { getMessages } from "../shared/i18n";
+import { useOffsetWriter, useQueuedSettings } from "../shared/useQueuedWrites";
+import { fmt, getMessages } from "../shared/i18n";
 import {
   buildRenderSegments,
   computeSweepProgress,
@@ -49,7 +50,15 @@ const DEFAULT_OVERLAY: OverlaySettings = {
 import type { LiveClockRef as ClockRef } from "../shared/player";
 
 export default function OverlayApp() {
-  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [failure, setFailure] = useState("");
+  useEffect(() => {
+    if (!failure) return;
+    const timer = window.setTimeout(() => setFailure(""), 4000);
+    return () => window.clearTimeout(timer);
+  }, [failure]);
+  const messagesRef = useRef(getMessages(undefined).t);
+  const { settings, setSettings, saveSettings } = useQueuedSettings(err =>
+    setFailure(fmt(messagesRef.current.toastSaveSettingsFailed, { err: String(err) })));
   const [song, setSong] = useState<LoadedSong | null>(null);
   const [connected, setConnected] = useState(false);
   const [trackHint, setTrackHint] = useState("");
@@ -68,6 +77,7 @@ export default function OverlayApp() {
     () => getMessages(settings?.language),
     [settings?.language],
   );
+  messagesRef.current = t;
 
   useEffect(() => {
     document.documentElement.lang = locale;
@@ -92,10 +102,12 @@ export default function OverlayApp() {
 
   useEffect(() => {
     let mounted = true;
+    let lastTick: PlayerTickPayload | undefined;
+    let seenSong = false, seenSettings = false;
     let rafId = 0;
     let lineTimer: number | undefined;
     let lastDrawNow = 0;
-    let lastEmittedPos = -1;
+    let lastEmittedPos = Number.NaN;
     let lastEmittedLineIdx = -2;
     let lastSeenSongVer = -1;
 
@@ -125,12 +137,13 @@ export default function OverlayApp() {
 
       const c = clockRef.current;
       const pos = playbackPosition(c, now);
-      const nextDisplay = Math.max(0, Math.round(pos + c.effectiveOffsetMs));
+      const nextDisplay = Math.round(pos + c.effectiveOffsetMs);
       const curSong = songRef.current;
+      if (!curSong || curSong.meta.no_lyrics || !curSong.lines.length) return;
       const songChanged = songSyncVerRef.current !== lastSeenSongVer;
       if (songChanged) {
         lastSeenSongVer = songSyncVerRef.current;
-        lastEmittedPos = -1;
+        lastEmittedPos = Number.NaN;
         lastEmittedLineIdx = -2;
       }
 
@@ -138,7 +151,7 @@ export default function OverlayApp() {
       if (!isVerbatim) {
         // Line-level songs have NO per-character karaoke sweep — only re-render when the active line changes!
         const idxNow = findActiveLineIndex(curSong?.lines ?? [], nextDisplay);
-        if (idxNow !== lastEmittedLineIdx || lastEmittedPos < 0) {
+        if (idxNow !== lastEmittedLineIdx || Number.isNaN(lastEmittedPos)) {
           lastEmittedLineIdx = idxNow;
           lastEmittedPos = nextDisplay;
           setDisplayPosMs(nextDisplay);
@@ -163,6 +176,7 @@ export default function OverlayApp() {
 
     const ensureLoop = () => {
       if (!mounted) return;
+      if (songRef.current?.meta.no_lyrics) return stopLoop();
       window.clearTimeout(lineTimer);
       lineTimer = undefined;
       if (document.hidden || !overlayVisibleRef.current) {
@@ -185,11 +199,15 @@ export default function OverlayApp() {
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
-    invoke<OverlayInitialStatePayload>("get_overlay_initial_state")
+    const initialize = () => invoke<OverlayInitialStatePayload>("get_overlay_initial_state")
       .then((init) => {
         if (!mounted) return;
-        setSettings(init.settings);
-        setSong(init.current_song);
+        if (!seenSettings) setSettings(init.settings);
+        if (!seenSong && (!lastTick || (lastTick.connected === init.connected &&
+            lastTick.app_id === init.app_id && lastTick.title === init.title && lastTick.artist === init.artist))) {
+          setSong(init.current_song);
+        }
+        if (lastTick) return;
         setConnected(init.connected);
         setTrackHint(
           init.title
@@ -206,15 +224,16 @@ export default function OverlayApp() {
           effectiveOffsetMs: effOff,
           durationMs: init.duration_ms,
         };
-        setDisplayPosMs(Math.max(0, init.position_ms + effOff));
+        setDisplayPosMs(init.position_ms + effOff);
         ensureLoop();
       })
-      .catch(() => {});
+      .catch(error => { if (mounted) setFailure(String(error)); });
 
     let lastConnected: boolean | null = null;
     let lastHint: string | null = null;
     const unlistenTick = listen<PlayerTickPayload>("player-tick", (ev) => {
-      const p = ev.payload;
+      if (!mounted) return;
+      const p = lastTick = ev.payload;
       if (p.connected !== lastConnected) {
         lastConnected = p.connected;
         setConnected(p.connected);
@@ -235,13 +254,26 @@ export default function OverlayApp() {
     });
 
     const unlistenSong = listen<LoadedSong | null>("song-loaded", (ev) => {
+      if (!mounted) return;
+      seenSong = true;
       setSong(ev.payload);
       ensureLoop();
     });
 
     const unlistenSettings = listen<AppSettings>("settings-updated", (ev) => {
+      if (!mounted) return;
+      seenSettings = true;
       setSettings(ev.payload);
       ensureLoop();
+    });
+
+    const subscriptions = [unlistenTick, unlistenSong, unlistenSettings];
+    void Promise.allSettled(subscriptions).then(results => {
+      if (!mounted) return;
+      for (const result of results) {
+        if (result.status === "rejected") setFailure(String(result.reason));
+      }
+      return initialize();
     });
 
     return () => {
@@ -249,9 +281,7 @@ export default function OverlayApp() {
       wakeLoopRef.current = null;
       stopLoop();
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      unlistenTick.then((f) => f());
-      unlistenSong.then((f) => f());
-      unlistenSettings.then((f) => f());
+      for (const sub of subscriptions) void sub.then(stop => stop()).catch(console.error);
     };
   }, []);
 
@@ -301,60 +331,22 @@ export default function OverlayApp() {
 
   const shadowFilter = `drop-shadow(0 0 2px ${overlay.stroke_color}) drop-shadow(0 2px 5px ${overlay.stroke_color})`;
 
-  const patchOverlay = async (patch: Partial<OverlaySettings>) => {
-    if (!settings) return;
-    const updated: AppSettings = {
-      ...settings,
-      overlay: { ...settings.overlay, ...patch },
-    };
-    setSettings(updated);
-    await invoke("update_settings", { newSettings: updated }).catch(() => {});
+  const patchOverlay = (patch: Partial<OverlaySettings>) => {
+    if (settings) saveSettings({ ...settings, overlay: { ...settings.overlay, ...patch } });
   };
 
-  const pendingOffsetRef = useRef<number | null>(null);
-  const offsetTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (offsetTimerRef.current) {
-      window.clearTimeout(offsetTimerRef.current);
-      offsetTimerRef.current = null;
-    }
-    pendingOffsetRef.current = null;
-  }, [song?.folder_path]);
-
+  const writer = useOffsetWriter(song?.folder_path ?? "", false, err =>
+    setFailure(fmt(t.toastOffsetFailed, { err: String(err) })));
   const nudgeOffset = (delta: number) => {
-    if (!song) return;
-    const base = pendingOffsetRef.current ?? song.meta.offset_ms;
-    const next = base + delta;
-    pendingOffsetRef.current = next;
-    const folderPath = song.folder_path;
-
-    if (offsetTimerRef.current) {
-      window.clearTimeout(offsetTimerRef.current);
-    }
-    offsetTimerRef.current = window.setTimeout(() => {
-      const toCommit = pendingOffsetRef.current;
-      offsetTimerRef.current = null;
-      if (toCommit === null) return;
-      invoke("set_song_offset", {
-        offsetMs: toCommit,
-        folderPath,
-      })
-        .catch(() => {})
-        .finally(() => {
-          if (pendingOffsetRef.current === toCommit) {
-            pendingOffsetRef.current = null;
-          }
-        });
-    }, 400);
+    if (song) writer.add(song.folder_path, song.meta.offset_ms, delta);
   };
 
   const handleToggleLock = async () => {
-    await invoke("toggle_overlay_lock").catch(() => {});
+    await invoke("toggle_overlay_lock").catch(error => setFailure(String(error)));
   };
 
   const handleShowMain = async () => {
-    await invoke("show_main_window").catch(() => {});
+    await invoke("show_main_window").catch(error => setFailure(String(error)));
   };
 
   const isPinned =
@@ -363,7 +355,7 @@ export default function OverlayApp() {
 
   const handleStartDrag = () => {
     if (!overlay.locked && !isPinned) {
-      getCurrentWindow().startDragging().catch(() => {});
+      getCurrentWindow().startDragging().catch(error => setFailure(String(error)));
     }
   };
 
@@ -401,15 +393,16 @@ export default function OverlayApp() {
           : `rgba(10, 14, 24, ${overlay.bg_opacity})`,
       }}
       onMouseDown={(e) => {
-        if (!overlay.locked && (e.target as HTMLElement).closest(".overlay-toolbar") === null) {
+        if (e.button === 0 && !overlay.locked && (e.target as HTMLElement).closest(".overlay-toolbar") === null) {
           handleStartDrag();
         }
       }}
     >
+      {failure && <div role="alert" style={{ background: "#18181b", color: "white", padding: 4 }}>{failure}</div>}
       {!overlay.locked && (
         <div className="overlay-toolbar">
           {!isPinned ? (
-            <span className="tb-drag" data-tauri-drag-region>
+            <span className="tb-drag" onMouseDown={e => { if (e.button === 0) handleStartDrag(); }}>
               <GripHorizontal size={13} /> {t.overlayDrag}
             </span>
           ) : (
@@ -484,7 +477,7 @@ export default function OverlayApp() {
             className="tb-btn"
             title={t.overlayShrinkFontTitle}
             onClick={() =>
-              patchOverlay({ font_size: Math.max(18, overlay.font_size - 2) })
+              patchOverlay({ font_size: Math.max(16, overlay.font_size - 2) })
             }
           >
             <Minus size={12} />
@@ -493,7 +486,7 @@ export default function OverlayApp() {
             className="tb-btn"
             title={t.overlayGrowFontTitle}
             onClick={() =>
-              patchOverlay({ font_size: Math.min(64, overlay.font_size + 2) })
+              patchOverlay({ font_size: Math.min(96, overlay.font_size + 2) })
             }
           >
             <Plus size={12} />

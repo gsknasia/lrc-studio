@@ -53,6 +53,8 @@ impl super::ClockAnchor {
 impl PlayerMonitor {
     #[cfg(windows)]
     pub fn seek(&self, id: u32, position_ms: u64) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let seq = self.seek_seq.fetch_add(1, SeqCst).wrapping_add(1);
         let (session, ticks) = {
             let Ok(anchor) = self.anchor.lock() else { return false };
             let Some(ticks) = anchor.seek_ticks(id, position_ms) else { return false };
@@ -64,7 +66,7 @@ impl PlayerMonitor {
             return false;
         }
         let Ok(mut anchor) = self.anchor.lock() else { return false };
-        if anchor.seek_id() != Some(id) {
+        if self.seek_seq.load(SeqCst) != seq || anchor.seek_id() != Some(id) {
             return false;
         }
         // Wake both views through the regular player tick, including paused seeks.

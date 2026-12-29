@@ -30,34 +30,13 @@ fn thumbnail_url_preserves_release_parameters() {
     assert!(thumbnail_url("").is_none());
 }
 
-pub async fn search(
-    client: &Client,
-    query: &str,
+fn parse_netease_songs(
+    songs: Vec<Value>,
     expected_title: &str,
     expected_artist: &str,
     expected_album: &str,
     expected_duration_ms: u64,
-) -> Result<Vec<SearchCandidate>, String> {
-    let resp = client
-        .post("https://music.163.com/api/cloudsearch/pc")
-        .header("Referer", "https://music.163.com/")
-        .header("User-Agent", UA)
-        .form(&[("s", query), ("type", "1"), ("limit", "10"), ("offset", "0")])
-        .send()
-        .await
-        .map_err(|e| format!("网易云搜索请求失败: {e}"))?;
-
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("网易云搜索 JSON 解析失败: {e}"))?;
-
-    let songs = val
-        .pointer("/result/songs")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
+) -> Vec<SearchCandidate> {
     let mut out = Vec::new();
     for s in songs {
         let id = s.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -69,9 +48,11 @@ pub async fn search(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let artist = s
+        let artist_arr = s
             .get("ar")
-            .and_then(|v| v.as_array())
+            .or_else(|| s.get("artists"))
+            .and_then(|v| v.as_array());
+        let artist = artist_arr
             .map(|arr| {
                 arr.iter()
                     .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
@@ -81,13 +62,18 @@ pub async fn search(
             .unwrap_or_default();
         let album = s
             .pointer("/al/name")
+            .or_else(|| s.pointer("/album/name"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let duration_ms = s.get("dt").and_then(|v| v.as_u64()).unwrap_or(0);
+        let duration_ms = s
+            .get("dt")
+            .or_else(|| s.get("duration"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
 
         let mut title_aliases: Vec<String> = Vec::new();
-        for key in ["alia", "tns"] {
+        for key in ["alia", "tns", "alias", "transNames"] {
             if let Some(arr) = s.get(key).and_then(|v| v.as_array()) {
                 for item in arr {
                     if let Some(txt) = item.as_str() {
@@ -99,8 +85,8 @@ pub async fn search(
             }
         }
         let mut artist_aliases: Vec<String> = Vec::new();
-        if let Some(arr) = s.get("ar").and_then(|v| v.as_array()) {
-            for a in arr {
+        if let Some(arr) = artist_arr {
+            for a in arr.iter().take(1) {
                 for key in ["alias", "tns"] {
                     if let Some(al) = a.get(key).and_then(|v| v.as_array()) {
                         for item in al {
@@ -131,6 +117,7 @@ pub async fn search(
 
         let cover_url = s
             .pointer("/al/picUrl")
+            .or_else(|| s.pointer("/album/picUrl"))
             .and_then(|v| v.as_str())
             .and_then(thumbnail_url);
 
@@ -148,6 +135,65 @@ pub async fn search(
             artist_aliases,
         });
     }
+    out
+}
+
+pub async fn search(
+    client: &Client,
+    query: &str,
+    expected_title: &str,
+    expected_artist: &str,
+    expected_album: &str,
+    expected_duration_ms: u64,
+) -> Result<Vec<SearchCandidate>, String> {
+    let resp = client
+        .post("https://music.163.com/api/cloudsearch/pc")
+        .header("Referer", "https://music.163.com/")
+        .header("Cookie", "os=pc")
+        .header("User-Agent", UA)
+        .form(&[("s", query), ("type", "1"), ("limit", "15"), ("offset", "0")])
+        .send()
+        .await
+        .map_err(|e| format!("网易云搜索请求失败: {e}"))?;
+
+    let val: Value = super::response_json(resp)
+        .await
+        .map_err(|e| format!("网易云搜索 JSON 解析失败: {e}"))?;
+
+    let mut songs = val
+        .pointer("/result/songs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // Fallback to classic `/api/search/get` if `/cloudsearch/pc` is throttled or empty.
+    if songs.is_empty() {
+        if let Ok(resp2) = client
+            .post("https://music.163.com/api/search/get")
+            .header("Referer", "https://music.163.com/")
+            .header("Cookie", "os=pc")
+            .header("User-Agent", UA)
+            .form(&[("s", query), ("type", "1"), ("limit", "15"), ("offset", "0")])
+            .send()
+            .await
+        {
+            if let Ok(val2) = super::response_json::<Value>(resp2).await {
+                songs = val2
+                    .pointer("/result/songs")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+    }
+
+    let mut out = parse_netease_songs(
+        songs,
+        expected_title,
+        expected_artist,
+        expected_album,
+        expected_duration_ms,
+    );
 
     out.sort_by(|a, b| {
         b.score
@@ -155,6 +201,12 @@ pub async fn search(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     Ok(out)
+}
+
+fn companion<'a>(val: &'a Value, preferred: &str, fallback: &str) -> &'a str {
+    [preferred, fallback].into_iter()
+        .find_map(|path| val.pointer(path)?.as_str().filter(|s| !s.trim().is_empty()))
+        .unwrap_or("")
 }
 
 pub async fn fetch_lyrics(
@@ -168,10 +220,12 @@ pub async fn fetch_lyrics(
     let resp = client
         .post("https://music.163.com/api/song/lyric/v1")
         .header("Referer", "https://music.163.com/")
+        .header("Cookie", "os=pc")
         .header("User-Agent", UA)
         .form(&[
             ("id", song_id),
             ("cp", "false"),
+            ("os", "pc"),
             ("tv", "0"),
             ("lv", "0"),
             ("rv", "0"),
@@ -184,10 +238,43 @@ pub async fn fetch_lyrics(
         .await
         .map_err(|e| format!("网易云歌词请求失败: {e}"))?;
 
-    let val: Value = resp
-        .json()
+    let mut val: Value = super::response_json(resp)
         .await
         .map_err(|e| format!("网易云歌词 JSON 解析失败: {e}"))?;
+
+    let has_v1_lyric = !val
+        .pointer("/yrc/lyric")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+        || !val
+            .pointer("/lrc/lyric")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .is_empty();
+    if !has_v1_lyric {
+        if let Ok(resp2) = client
+            .get("https://music.163.com/api/song/lyric")
+            .header("Referer", "https://music.163.com/")
+            .header("Cookie", "os=pc")
+            .header("User-Agent", UA)
+            .query(&[
+                ("id", song_id),
+                ("lv", "-1"),
+                ("kv", "-1"),
+                ("tv", "-1"),
+                ("rv", "-1"),
+            ])
+            .send()
+            .await
+        {
+            if let Ok(val2) = super::response_json::<Value>(resp2).await {
+                val = val2;
+            }
+        }
+    }
 
     let yrc = val
         .pointer("/yrc/lyric")
@@ -197,16 +284,8 @@ pub async fn fetch_lyrics(
         .pointer("/lrc/lyric")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let tlyric = val
-        .pointer("/ytlrc/lyric")
-        .or_else(|| val.pointer("/tlyric/lyric"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let romalrc = val
-        .pointer("/yromalrc/lyric")
-        .or_else(|| val.pointer("/romalrc/lyric"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let tlyric = companion(&val, "/ytlrc/lyric", "/tlyric/lyric");
+    let romalrc = companion(&val, "/yromalrc/lyric", "/romalrc/lyric");
 
     let (mut lines, lyric_type, source_label, offset_ms) = if !yrc.trim().is_empty() {
         let parsed = parse_yrc_content(yrc);
@@ -268,8 +347,10 @@ pub async fn fetch_lyrics(
 /// Parse NetEase YRC verbatim format:
 /// `[line_start,line_dur](word_start,word_dur,0)word(word_start,word_dur,0)word...`
 pub fn parse_yrc_content(content: &str) -> Vec<LyricLine> {
-    let line_re = Regex::new(r"^\[(\d+),(\d+)\](.*)$").unwrap();
-    let token_re = Regex::new(r"\((\d+),(\d+),\d+\)([^(]*)").unwrap();
+    static LINE_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^\[(\d+),(\d+)\](.*)$").unwrap());
+    static TOKEN_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"\((\d+),(\d+),\d+\)").unwrap());
 
     let mut lines = Vec::new();
     for raw in content.lines() {
@@ -278,7 +359,7 @@ pub fn parse_yrc_content(content: &str) -> Vec<LyricLine> {
             // Skip JSON credit metadata lines in YRC
             continue;
         }
-        let Some(caps) = line_re.captures(trimmed) else {
+        let Some(caps) = LINE_RE.captures(trimmed) else {
             continue;
         };
         let start_ms: u64 = caps[1].parse().unwrap_or(0);
@@ -289,10 +370,12 @@ pub fn parse_yrc_content(content: &str) -> Vec<LyricLine> {
         let mut plain = String::new();
         let mut char_cursor = 0usize;
 
-        for wcap in token_re.captures_iter(body) {
+        let mut markers = TOKEN_RE.captures_iter(body).peekable();
+        while let Some(wcap) = markers.next() {
             let w_start: u64 = wcap[1].parse().unwrap_or(start_ms);
             let w_dur: u64 = wcap[2].parse().unwrap_or(0);
-            let seg = &wcap[3];
+            let end = markers.peek().and_then(|c| c.get(0)).map_or(body.len(), |m| m.start());
+            let seg = &body[wcap.get(0).unwrap().end()..end];
             if seg.is_empty() {
                 continue;
             }
@@ -330,4 +413,15 @@ pub fn parse_yrc_content(content: &str) -> Vec<LyricLine> {
         line.index = i;
     }
     lines
+}
+
+#[test]
+fn parenthesized_yrc_and_blank_enhanced_companions() {
+    let lines = parse_yrc_content("[100,300](100,100,0)(Oh)(200,200,0)test(foo)");
+    assert_eq!(lines[0].text, "(Oh)test(foo)");
+    assert_eq!(lines[0].words.len(), 2);
+    let val = serde_json::json!({"null":null,"empty":" ","ok":"fallback"});
+    for path in ["/null","/empty","/missing"] {
+        assert_eq!(companion(&val, path, "/ok"), "fallback");
+    }
 }

@@ -2,7 +2,8 @@ pub mod korean;
 pub mod romaji;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+use tokio::sync::OnceCell;
 use std::time::{Duration, Instant};
 
 use lindera::analysis::tokenizer::Tokenizer;
@@ -18,21 +19,18 @@ use romaji::{contains_kanji, is_hiragana, is_kana, is_kanji, is_katakana, kana_t
 /// Automatically dropped after idle timeout via `trim_idle_tokenizer` so pure playback
 /// does not hold the full Japanese dictionary in RAM forever!
 static TOKENIZER_CACHE: Mutex<Option<(Arc<Tokenizer>, Instant)>> = Mutex::new(None);
-static JMDICT_READY: OnceLock<()> = OnceLock::new();
+static JMDICT_READY: OnceCell<()> = OnceCell::const_new();
 
 pub async fn init_annotator_async() {
-    if JMDICT_READY.get().is_none() {
-        jmdict_furigana::init().await;
-        let _ = JMDICT_READY.set(());
-    }
-    let _ = get_tokenizer();
+    JMDICT_READY.get_or_init(|| async { jmdict_furigana::init().await; }).await;
+    let _ = tokio::task::spawn_blocking(get_tokenizer).await;
 }
 
 /// Drop the cached Lindera IPADIC tokenizer if it has been idle for at least `max_idle`.
 pub fn trim_idle_tokenizer(max_idle: Duration) -> bool {
-    if let Ok(mut guard) = TOKENIZER_CACHE.lock() {
-        if let Some((_, last_used)) = guard.as_ref() {
-            if last_used.elapsed() >= max_idle {
+    if let Ok(mut guard) = TOKENIZER_CACHE.try_lock() {
+        if let Some((tok, last_used)) = guard.as_ref() {
+            if Arc::strong_count(tok) == 1 && last_used.elapsed() >= max_idle {
                 *guard = None;
                 return true;
             }
@@ -42,21 +40,17 @@ pub fn trim_idle_tokenizer(max_idle: Duration) -> bool {
 }
 
 fn get_tokenizer() -> Result<Arc<Tokenizer>, String> {
-    if let Ok(mut guard) = TOKENIZER_CACHE.lock() {
-        if let Some((tok, last_used)) = guard.as_mut() {
-            *last_used = Instant::now();
-            return Ok(Arc::clone(tok));
-        }
+    let mut guard = TOKENIZER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((tok, last_used)) = guard.as_mut() {
+        *last_used = Instant::now();
+        return Ok(Arc::clone(tok));
     }
-
     let dict = load_dictionary("embedded://ipadic")
         .map_err(|e| format!("加载 Lindera IPADIC 词典失败: {e}"))?;
     let segmenter = Segmenter::new(Mode::Normal, dict, None);
     let tok = Arc::new(Tokenizer::new(segmenter));
 
-    if let Ok(mut guard) = TOKENIZER_CACHE.lock() {
-        *guard = Some((Arc::clone(&tok), Instant::now()));
-    }
+    *guard = Some((Arc::clone(&tok), Instant::now()));
     Ok(tok)
 }
 
@@ -97,9 +91,7 @@ pub fn detect_song_language(lines: &[LyricLine]) -> DetectedLanguage {
     }
 
     // Real Japanese songs have a high proportion of kana relative to kanji (typically 40–80%).
-    // Requiring either `kana >= 15` or (`kana >= 6` and `kana * 8 >= kanji`) prevents a 200-char
-    // Chinese song with a couple of stray Japanese particles from being misclassified!
-    if kana_count >= 15 || (kana_count >= 6 && kana_count * 8 >= kanji_count) {
+    if kana_count >= 6 && kana_count * 8 >= kanji_count {
         return DetectedLanguage::Japanese;
     }
 
@@ -185,7 +177,12 @@ pub fn annotate_song_lines_with_options(
                             .map(|s| s.trim().is_empty())
                             .unwrap_or(true))
                 {
-                    let roma = generate_line_romaji(&line.text, &line.rubies);
+                    let temporary;
+                    let spans = if !generate_ruby && !has_existing_ruby {
+                        temporary = annotate_line(&line.text, custom_readings)?;
+                        &temporary
+                    } else { &line.rubies };
+                    let roma = generate_line_romaji(&line.text, spans);
                     if !roma.trim().is_empty() {
                         line.romaji = Some(roma);
                     }
@@ -237,25 +234,52 @@ pub fn annotate_line(
     let chars: Vec<char> = line.chars().collect();
     let total_chars = chars.len();
 
-    // 1. Pre-scan custom dictionary overrides (longest-match first, non-overlapping)
+    // Avoid partially covering an IPADIC kanji compound (e.g. 大人 must not split 大人数),
+    // while still allowing a user-saved kanji stem whose remaining token tail is pure kana
+    // okurigana (e.g. custom reading for 食 in 食べる).
+    let mut tokens = tokenizer.tokenize(line).map_err(|e| format!("日语分词失败: {e}"))?;
+    let mut boundaries = vec![true; total_chars + 1];
+    let mut token_ends = vec![0usize; total_chars + 1];
+    let mut byte_to_char = vec![0usize; line.len() + 1];
+    for (ci, (bi, ch)) in line.char_indices().enumerate() {
+        byte_to_char[bi] = ci;
+        byte_to_char[bi + ch.len_utf8()] = ci + 1;
+    }
+    for token in &tokens {
+        if let Some(&start) = byte_to_char.get(token.byte_start) {
+            let end = start.saturating_add(token.surface.chars().count());
+            if end <= total_chars && end > start {
+                token_ends[start] = end;
+                if end > start + 1 {
+                    boundaries[start + 1..end].fill(false);
+                }
+            }
+        }
+    }
     let mut custom_occupied = vec![false; total_chars];
     let mut custom_spans: Vec<RubySpan> = Vec::new();
     if !custom_readings.is_empty() {
-        let mut keys: Vec<(&String, &String)> = custom_readings
+        let mut keys: Vec<_> = custom_readings
             .iter()
             .filter(|(k, v)| !k.is_empty() && !v.trim().is_empty() && contains_kanji(k))
+            .map(|(k, v)| (k, v, k.chars().collect::<Vec<_>>()))
             .collect();
-        keys.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+        keys.sort_by_key(|k| std::cmp::Reverse(k.2.len()));
 
         let mut i = 0usize;
         while i < total_chars {
             let mut matched = false;
-            for (surface, reading) in &keys {
-                let s_chars: Vec<char> = surface.chars().collect();
+            for (surface, reading, s_chars) in &keys {
                 let slen = s_chars.len();
-                if i + slen <= total_chars
-                    && chars[i..i + slen] == s_chars[..]
-                    && !custom_occupied[i..i + slen].iter().any(|&b| b)
+                let end = i + slen;
+                let end_ok = end <= total_chars
+                    && boundaries[i]
+                    && (boundaries[end]
+                        || (token_ends[i] > end
+                            && chars[end..token_ends[i]].iter().all(|&c| !is_kanji(c))));
+                if end_ok
+                    && chars[i..end] == s_chars[..]
+                    && !custom_occupied[i..end].iter().any(|&b| b)
                 {
                     let hira = katakana_to_hiragana(reading.trim());
                     let sub_spans = align_surface_and_reading(surface, &hira, i);
@@ -276,19 +300,6 @@ pub fn annotate_line(
         }
     }
 
-    // 2. Tokenize line with Lindera IPADIC
-    // Map UTF-8 byte offsets -> Unicode scalar indices so we can anchor every token accurately
-    // even when Lindera skips ASCII/fullwidth whitespace or punctuation tokens!
-    let mut byte_to_char = vec![0usize; line.len() + 1];
-    for (ci, (bi, ch)) in line.char_indices().enumerate() {
-        byte_to_char[bi] = ci;
-        byte_to_char[bi + ch.len_utf8()] = ci + 1;
-    }
-
-    let mut tokens = tokenizer
-        .tokenize(line)
-        .map_err(|e| format!("日语分词失败: {e}"))?;
-
     let mut rubies = custom_spans;
     let mut char_cursor = 0usize;
 
@@ -296,7 +307,7 @@ pub fn annotate_line(
         let surface = token.surface.as_ref().to_string();
         let surf_chars: Vec<char> = surface.chars().collect();
         let surf_len = surf_chars.len();
-        if surf_len == 0 {
+        if surf_len == 0 || surf_len > total_chars {
             continue;
         }
 
@@ -761,4 +772,32 @@ mod tests {
         assert_eq!(lines[0].rubies[0].reading, "そら");
         assert_eq!(lines[0].romaji.as_deref(), Some("aoi sora wo miagete"));
     }
+}
+
+#[test]
+fn custom_readings_do_not_split_compounds_and_romaji_only_is_transient() {
+    let custom = BTreeMap::from([
+        ("大人".into(), "おとな".into()),
+        ("一人".into(), "ひとり".into()),
+        ("二人".into(), "ふたり".into()),
+        ("食".into(), "く".into()),
+    ]);
+    for word in ["大人数", "一人旅", "二人三脚", "青い宇宙を見上げて"] {
+        let mut lines = crate::model::lrc::parse_lrc(&format!("[00:01]{word}")).lines;
+        annotate_song_lines(&mut lines, &custom, true, false, true, false).unwrap();
+        assert!(lines[0].rubies.is_empty());
+        let roma = lines[0].romaji.as_deref().unwrap();
+        assert!(!contains_kanji(roma), "{word}: {roma}");
+    }
+    // User-saved kanji stem followed only by kana okurigana still applies cleanly.
+    let rubies = annotate_line("食べる", &custom).unwrap();
+    assert_eq!(rubies.len(), 1);
+    assert_eq!(rubies[0].base, "食");
+    assert_eq!(rubies[0].reading, "く");
+
+    let text = format!("[00:01]{}{}", "汉字".repeat(100), "さよなら".repeat(4));
+    assert_eq!(
+        detect_song_language(&crate::model::lrc::parse_lrc(&text).lines),
+        DetectedLanguage::Chinese
+    );
 }

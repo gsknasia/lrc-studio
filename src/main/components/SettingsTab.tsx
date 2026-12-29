@@ -3,9 +3,12 @@ import { Monitor, Moon, RotateCw, Sun } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import { fmt, type Messages } from "../../shared/i18n";
 import type { AppSettings, GpuAdapterInfo, PlayerSnapshot } from "../../shared/types";
+import { formatByteSize } from "../hooks/coverSelection";
+import { clearCoverMemoryCache } from "../hooks/useCoverArt";
 import {
   FontPicker,
   FontSizeControl,
@@ -20,6 +23,7 @@ interface SettingsTabProps {
   player: PlayerSnapshot | null;
   systemFonts: string[];
   onSaveSettings: (next: AppSettings) => void;
+  onFlushSettings: () => Promise<void>;
   offsetMs: number;
   offsetLabel: string;
   onOffsetChange: (delta: number) => void;
@@ -35,6 +39,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   player,
   systemFonts,
   onSaveSettings,
+  onFlushSettings,
   offsetMs,
   offsetLabel,
   onOffsetChange,
@@ -55,6 +60,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   };
   const [appVersion, setAppVersion] = useState<string>("");
   const [gpuAdapters, setGpuAdapters] = useState<GpuAdapterInfo[]>([]);
+  const [coverCacheStats, setCoverCacheStats] = useState<{
+    file_count: number;
+    total_bytes: number;
+  }>({ file_count: 0, total_bytes: 0 });
+  const [clearingCoverCache, setClearingCoverCache] = useState(false);
   if (startupGpuPreference === null) {
     startupGpuPreference = settings.gpu_preference || "primary";
   }
@@ -69,14 +79,48 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     (settings.gpu_preference || "primary") !== startupGpuPreference;
   useEffect(() => {
     let active = true;
+    const refreshCoverStats = () => {
+      invoke<{ file_count: number; total_bytes: number }>("get_cover_cache_stats")
+        .then((stats) => { if (active && stats) setCoverCacheStats(stats); })
+        .catch(() => {});
+    };
     getVersion()
       .then((v) => { if (active) setAppVersion(v); })
       .catch(() => {});
     invoke<GpuAdapterInfo[]>("list_gpu_adapters")
       .then((list) => { if (active) setGpuAdapters(list); })
       .catch(() => {});
-    return () => { active = false; };
+    refreshCoverStats();
+    const unlistenPromise = listen("cover-cache-updated", () => {
+      if (active) refreshCoverStats();
+    });
+    return () => {
+      active = false;
+      void unlistenPromise.then((stop) => stop()).catch(() => {});
+    };
   }, []);
+
+  const handleClearCoverCache = async () => {
+    if (clearingCoverCache) return;
+    setClearingCoverCache(true);
+    try {
+      const res = await invoke<{ removed_files: number; freed_bytes: number }>("clear_cover_cache");
+      clearCoverMemoryCache();
+      const latest = await invoke<{ file_count: number; total_bytes: number }>("get_cover_cache_stats")
+        .catch(() => ({ file_count: 0, total_bytes: 0 }));
+      setCoverCacheStats(latest);
+      onShowToast(
+        fmt(t.coverCacheCleared, {
+          count: res.removed_files,
+          size: formatByteSize(res.freed_bytes),
+        }),
+      );
+    } catch (err) {
+      onShowToast(fmt(t.coverCacheClearFailed, { err: String(err) }));
+    } finally {
+      setClearingCoverCache(false);
+    }
+  };
 
   return (
     <div className="settings-wrap tab-panel-anim">
@@ -190,6 +234,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <span className="setting-row-desc">{t.autoStartDesc}</span>
             </div>
             <ToggleSwitch
+              label={t.autoStartTitle}
               checked={settings.auto_start ?? false}
               onChange={(v) => onSaveSettings({ ...settings, auto_start: v })}
             />
@@ -201,6 +246,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <span className="setting-row-desc">{t.startMinimizedDesc}</span>
             </div>
             <ToggleSwitch
+              label={t.startMinimizedTitle}
               checked={settings.start_minimized_to_tray ?? false}
               onChange={(v) =>
                 onSaveSettings({ ...settings, start_minimized_to_tray: v })
@@ -214,6 +260,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <span className="setting-row-desc">{t.globalShortcutDesc}</span>
             </div>
             <ToggleSwitch
+              label={t.globalShortcutTitle}
               checked={settings.global_shortcut_enabled ?? false}
               onChange={(v) =>
                 onSaveSettings({ ...settings, global_shortcut_enabled: v })
@@ -308,8 +355,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   <button
                     type="button"
                     className="btn sm primary"
-                    onClick={() => invoke("restart_app", { gpuPreference: settings.gpu_preference })
-                      .catch((err) => onShowToast(fmt(t.toastSaveSettingsFailed, { err: String(err) })))}
+                    onClick={() => {
+                      void onFlushSettings()
+                        .then(() => invoke("restart_app", { gpuPreference: preference }))
+                        .catch((err) => onShowToast(fmt(t.toastSaveSettingsFailed, { err: String(err) })));
+                    }}
                   >
                     <RotateCw size={12} /> {t.gpuRestartNowBtn}
                   </button>
@@ -440,6 +490,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 value={offsetDraft ?? offsetMs}
                 onChange={(e) => setOffsetDraft(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter") e.currentTarget.blur();
                   if (e.key === "Escape") setOffsetDraft(null);
                 }}
@@ -467,10 +518,31 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
           <div className="setting-row">
             <div className="setting-row-info">
+              <span className="setting-row-title">{t.coverCacheTitle}</span>
+              <span className="setting-row-desc">
+                {fmt(t.coverCacheDesc, {
+                  count: coverCacheStats.file_count,
+                  size: formatByteSize(coverCacheStats.total_bytes),
+                })}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={clearingCoverCache || coverCacheStats.file_count === 0}
+              onClick={handleClearCoverCache}
+            >
+              {clearingCoverCache ? "…" : t.coverCacheClearBtn}
+            </button>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-row-info">
               <span className="setting-row-title">{t.autoRubyTitle}</span>
               <span className="setting-row-desc">{t.autoRubyDesc}</span>
             </div>
             <ToggleSwitch
+              label={t.autoRubyTitle}
               checked={settings.auto_generate_ruby}
               onChange={(v) =>
                 onSaveSettings({ ...settings, auto_generate_ruby: v })
@@ -484,6 +556,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <span className="setting-row-desc">{t.autoRomajiDesc}</span>
             </div>
             <ToggleSwitch
+              label={t.autoRomajiTitle}
               checked={settings.auto_generate_romaji}
               onChange={(v) =>
                 onSaveSettings({ ...settings, auto_generate_romaji: v })
@@ -505,6 +578,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 value={directory}
                 onChange={(e) => setDirectory(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter") applyDirectory(directory);
                   if (e.key === "Escape") setDirectory(settings.lyrics_dir);
                 }}
@@ -524,7 +598,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 className="btn"
                 style={{ flexShrink: 0 }}
                 onClick={() =>
-                  invoke("open_path_in_explorer", { path: settings.lyrics_dir })
+                  invoke("open_path_in_explorer", { path: settings.lyrics_dir }).catch(e => onShowToast(String(e)))
                 }
               >
                 {t.openDirBtn}

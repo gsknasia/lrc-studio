@@ -148,7 +148,8 @@ fn romanize_hangul_word(chars: &[char]) -> String {
         if next_cho == 18 {
             let aspirated = match jong {
                 1 | 2 | 24 => Some(15),          // k + h -> k
-                7 | 19 | 20 | 22 | 23 | 25 => Some(16), // t + h -> t
+                22 | 23 => Some(14), // ㅈ/ㅊ + ㅎ -> ㅊ
+                7 | 19 | 20 | 25 => Some(16), // t + h -> t
                 17 | 26 => Some(17),             // p + h -> p
                 _ => None,
             };
@@ -247,4 +248,9 @@ mod tests {
         assert_eq!(hangul_to_romaji("사랑해"), "saranghae");
         assert_eq!(hangul_to_romaji("한국어"), "hangugeo");
     }
+}
+
+#[test]
+fn aspirate_j_and_ch_before_h() {
+    assert_eq!(hangul_to_romaji("잊혀"), "ichyeo");
 }

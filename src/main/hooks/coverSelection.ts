@@ -2,11 +2,15 @@ const neteaseCdn = /^https?:\/\/[\w.-]+\.music\.126\.net\//i;
 
 // Preserve the exact release path and any unrelated CDN query parameters.
 function neteaseImage(url: string, size?: number): string {
-  const parsed = new URL(url);
-  parsed.protocol = "https:";
-  parsed.searchParams.delete("param");
-  if (size) parsed.searchParams.set("param", size + "y" + size);
-  return parsed.href;
+  try {
+    const parsed = new URL(url);
+    parsed.protocol = "https:";
+    parsed.searchParams.delete("param");
+    if (size) parsed.searchParams.set("param", size + "y" + size);
+    return parsed.href;
+  } catch {
+    return url;
+  }
 }
 
 export function highResCover(url: string): string {
@@ -21,6 +25,11 @@ export function coverVariants(url: string): string[] {
   const variants = [highResCover(url)];
   if (neteaseCdn.test(url)) {
     for (const size of [1600, 1080, 800]) variants.push(neteaseImage(url, size));
+  }
+  if (/^https?:\/\/y\.gtimg\.cn\/music\/photo_new\/T002R(?:300x300|500x500|800x800)M000/i.test(url)) {
+    // Keep the same QQ picture ID even when the resized object is absent.
+    variants.push(url.replace(/T002R\d+x\d+M000/i, "T002M000"));
+    variants.push(url.replace(/T002R\d+x\d+M000/i, "T002R500x500M000"));
   }
   variants.push(url);
   return [...new Set(variants)];
@@ -41,6 +50,236 @@ export function rgbMeanAbsoluteError(a: Uint8ClampedArray, b: Uint8ClampedArray)
     count += 3;
   }
   return count >= len * 3 / 8 ? sum / count : Infinity;
+}
+
+export interface VisualCandidateSample {
+  url: string;
+  mae: number;
+  pixels: Uint8ClampedArray;
+  /** Pearson RGB spatial correlation in [-1, 1], or NaN for near-solid flat images. */
+  corr?: number;
+}
+
+/**
+ * Computes normalized Pearson correlation across all opaque RGB channels.
+ * Returns `NaN` if either image has very low variance (near-solid minimalist cover),
+ * letting callers enforce tighter MAE for flat covers while catching false dark-cover matches.
+ */
+export function rgbPearsonCorrelation(a: Uint8ClampedArray, b: Uint8ClampedArray): number {
+  const len = a.length;
+  if (len !== b.length || len < 4 || len % 4) return NaN;
+  let sumA = 0;
+  let sumB = 0;
+  let count = 0;
+  for (let i = 0; i < len; i += 4) {
+    if (a[i + 3] < 128 || b[i + 3] < 128) continue;
+    sumA += a[i] + a[i + 1] + a[i + 2];
+    sumB += b[i] + b[i + 1] + b[i + 2];
+    count += 3;
+  }
+  if (count < len * 3 / 8) return NaN;
+  const meanA = sumA / count;
+  const meanB = sumB / count;
+  let num = 0;
+  let varA = 0;
+  let varB = 0;
+  for (let i = 0; i < len; i += 4) {
+    if (a[i + 3] < 128 || b[i + 3] < 128) continue;
+    for (let ch = 0; ch < 3; ch++) {
+      const da = a[i + ch] - meanA;
+      const db = b[i + ch] - meanB;
+      num += da * db;
+      varA += da * da;
+      varB += db * db;
+    }
+  }
+  // Low-contrast / near-solid covers have unreliable spatial correlation.
+  const minVar = count * 36; // stddev < 6
+  if (varA < minVar || varB < minVar) return NaN;
+  return num / Math.sqrt(varA * varB);
+}
+
+/**
+ * High-precision visual similarity gate combining absolute RGB error and spatial correlation:
+ * - Normal artwork: requires strong structural correlation (`corr >= 0.85` with `mae <= maxMae`,
+ *   or `corr >= 0.94` with `mae <= 34` to tolerate minor CDN brightness/gamma shifts).
+ * - Near-solid flat artwork (`corr` is `NaN`): requires ultra-tight `mae <= 8`.
+ */
+export function visualSimilarityPass(mae: number, corr: number | undefined, maxMae = 26): boolean {
+  if (!Number.isFinite(mae)) return false;
+  if (corr === undefined) return mae <= maxMae;
+  if (!Number.isFinite(corr)) return mae <= Math.min(8, maxMae);
+  if (corr >= 0.94 && mae <= Math.max(maxMae, 34)) return true;
+  return mae <= maxMae && corr >= 0.85;
+}
+
+function visualRankDistance(mae: number, corr: number | undefined): number {
+  if (corr === undefined || !Number.isFinite(corr)) return mae;
+  return mae + (1 - Math.max(0, corr)) * 40;
+}
+
+function cdnTag(url: string): string {
+  if (neteaseCdn.test(url)) return "ncm";
+  if (/^https?:\/\/y\.gtimg\.cn\//i.test(url)) return "qq";
+  return url;
+}
+
+/**
+ * Normalizes catalog cover URLs so NetEase CDN shards (`p1`/`p2`, `?param=`) and QQ
+ * `mid`/`pmid` (`_1` suffix) map to the same canonical asset key for UI matching.
+ */
+export function canonicalCoverAssetKey(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "y.gtimg.cn") {
+      const m = parsed.pathname.match(/^\/music\/photo_new\/T002.*M000([^/.]+)\.jpg$/i);
+      if (m) {
+        return "qq:" + m[1].replace(/_\d+$/, "").toLowerCase();
+      }
+    } else if (/^p\d+\.music\.126\.net$/i.test(host)) {
+      return "ncm:" + parsed.pathname.toLowerCase();
+    }
+  } catch {
+    // fall through
+  }
+  return raw.trim().toLowerCase();
+}
+
+function depictsSameArt(a: Uint8ClampedArray, b: Uint8ClampedArray, sameArtMae: number): boolean {
+  const mae = rgbMeanAbsoluteError(a, b);
+  if (mae <= sameArtMae) return true;
+  if (mae <= 20) {
+    const corr = rgbPearsonCorrelation(a, b);
+    if (Number.isFinite(corr) && corr >= 0.94) return true;
+  }
+  return false;
+}
+
+/**
+ * Groups visually identical cover candidates (e.g. same artwork hosted on both NetEase and
+ * QQ Music CDNs, or re-uploaded across editions) so cross-CDN matches never produce a false tie,
+ * and returns up to one verified URL per CDN from the unambiguously winning artwork cluster so
+ * the caller can download and keep the highest-resolution source.
+ */
+export function chooseVisualCoverCluster(
+  samples: ReadonlyArray<VisualCandidateSample>,
+  maxMae = 26,
+  sameArtMae = 12,
+): string[] {
+  const valid = samples
+    .filter((s) => Number.isFinite(s.mae))
+    .map((s) => ({
+      ...s,
+      rank: visualRankDistance(s.mae, s.corr),
+      passes: visualSimilarityPass(s.mae, s.corr, maxMae),
+    }))
+    .sort((a, b) => a.rank - b.rank);
+
+  const clusters: Array<{
+    anchor: Uint8ClampedArray;
+    bestRank: number;
+    passes: boolean;
+    byCdn: Map<string, { url: string; rank: number }>;
+  }> = [];
+
+  for (const item of valid) {
+    const tag = cdnTag(item.url);
+    const match = clusters.find(
+      (c) => item.passes && c.passes && depictsSameArt(c.anchor, item.pixels, sameArtMae),
+    );
+    if (match) {
+      if (item.rank < match.bestRank) match.bestRank = item.rank;
+      const existing = match.byCdn.get(tag);
+      if (!existing || item.rank < existing.rank) {
+        match.byCdn.set(tag, { url: item.url, rank: item.rank });
+      }
+    } else {
+      clusters.push({
+        anchor: item.pixels,
+        bestRank: item.rank,
+        passes: item.passes,
+        byCdn: new Map([[tag, { url: item.url, rank: item.rank }]]),
+      });
+    }
+  }
+
+  if (!clusters.length) return [];
+  clusters.sort((a, b) => a.bestRank - b.bestRank);
+  const best = clusters[0];
+  if (!best.passes) return [];
+  const secondRank = clusters[1]?.bestRank ?? Infinity;
+  if (!(secondRank - best.bestRank > Math.max(2, best.bestRank * 0.25))) {
+    return [];
+  }
+  // Prefer NetEase first, then QQ Music, then any other entry (backend compares actual resolutions).
+  const ordered: string[] = [];
+  const ncm = best.byCdn.get("ncm");
+  if (ncm) ordered.push(ncm.url);
+  const qq = best.byCdn.get("qq");
+  if (qq) ordered.push(qq.url);
+  for (const [tag, entry] of best.byCdn) {
+    if (tag !== "ncm" && tag !== "qq") ordered.push(entry.url);
+  }
+  return ordered;
+}
+
+/**
+ * Produces a compact coarse RGB fingerprint from a 16x16 RGBA sample so disk cache entries
+ * for tracks without an SMTC album name stay separated across releases with distinct covers
+ * while tolerating minor JPEG recompression.
+ */
+export function quantizedRgbFingerprint(pixels: Uint8ClampedArray): string {
+  const side = Math.round(Math.sqrt(pixels.length / 4));
+  if (side < 4 || side * side * 4 !== pixels.length) return "";
+  const grid = 4;
+  const step = side / grid;
+  let out = "";
+  let opaqueBlocks = 0;
+  for (let gy = 0; gy < grid; gy++) {
+    const y0 = Math.floor(gy * step);
+    const y1 = Math.max(y0 + 1, Math.floor((gy + 1) * step));
+    for (let gx = 0; gx < grid; gx++) {
+      const x0 = Math.floor(gx * step);
+      const x1 = Math.max(x0 + 1, Math.floor((gx + 1) * step));
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let n = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const i = (y * side + x) * 4;
+          if (pixels[i + 3] < 128) continue;
+          r += pixels[i];
+          g += pixels[i + 1];
+          b += pixels[i + 2];
+          n++;
+        }
+      }
+      if (n === 0) {
+        out += "000";
+        continue;
+      }
+      opaqueBlocks++;
+      const qr = Math.min(7, Math.floor(r / n / 32));
+      const qg = Math.min(7, Math.floor(g / n / 32));
+      const qb = Math.min(7, Math.floor(b / n / 32));
+      out += ((qr << 6) | (qg << 3) | qb).toString(16).padStart(3, "0");
+    }
+  }
+  return opaqueBlocks >= 8 ? out : "";
+}
+
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx++;
+  }
+  return idx === 0 ? `${Math.round(value)} B` : `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[idx]}`;
 }
 
 export function chooseBestVisualCandidate(
@@ -107,16 +346,21 @@ export async function selectCover(
       best = url;
     }
     // A CDN may return a low-resolution placeholder with HTTP 200.
-    if (size >= 800 || (!neteaseCdn.test(url) && size > 0)) break;
+    if (size >= 800) break;
   }
   return best;
 }
 
-export function showCoverInfo({ currentTarget: image }: { currentTarget: HTMLImageElement }, note = "") {
+export function showCoverInfo(
+  { currentTarget: image }: { currentTarget: HTMLImageElement },
+  note = "",
+  sourceLabel = "",
+) {
   const url = image.currentSrc || image.src;
-  const source = url.startsWith("data:") ? "SMTC"
-    : /^https?:\/\/y\.gtimg\.cn\//i.test(url) ? "QQ Music"
-    : /^https?:\/\/[\w.-]+\.music\.126\.net\//i.test(url) ? "NetEase"
-    : image.alt;
+  const source = sourceLabel
+    || (url.startsWith("data:") ? "SMTC"
+      : /^https?:\/\/y\.gtimg\.cn\//i.test(url) ? "QQ Music"
+      : /^https?:\/\/[\w.-]+\.music\.126\.net\//i.test(url) ? "NetEase"
+      : image.alt);
   image.title = source + " · " + image.naturalWidth + " × " + image.naturalHeight + (note ? " · " + note : "");
 }

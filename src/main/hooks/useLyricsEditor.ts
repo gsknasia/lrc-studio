@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 
 import { fmt, type Messages } from "../../shared/i18n";
@@ -51,9 +52,19 @@ export function useLyricsEditor({
   };
   // Ruby inline edit modal
   const [editingRuby, setEditingRuby] = useState<EditingRubyState | null>(null);
+  const busy = useRef(false);
+  const folder = song?.folder_path;
+  const context = useRef({ folder, tab });
+  context.current = { folder, tab };
   useEffect(() => {
-    setRaw(null);
-    if (tab !== "files" || !song) return;
+    setEditingRuby(null);
+  }, [folder]);
+  useEffect(() => {
+    if (tab !== "files" || !song) {
+      setRaw(null);
+      return;
+    }
+    setRaw(current => (current?.key === rawKey ? current : null));
     let cached = drafts.current.get(rawKey);
     if (!cached) {
       try {
@@ -81,7 +92,7 @@ export function useLyricsEditor({
       if (active) showToast(String(error));
     });
     return () => { active = false; };
-  }, [tab, rawKey, song?.meta.updated_at, reloadToken]);
+  }, [tab, rawKey, song, reloadToken]);
 
   const companionWarnings = song?.read_warnings?.join("\n");
   useEffect(() => {
@@ -89,6 +100,8 @@ export function useLyricsEditor({
   }, [companionWarnings, song?.folder_path]);
 
   const handleToggleNoLyrics = async (next: boolean) => {
+    if (busy.current) return;
+    busy.current = true;
     try {
       const reloaded = await invoke<LoadedSong>("set_song_no_lyrics", {
         noLyrics: next,
@@ -96,16 +109,22 @@ export function useLyricsEditor({
         title: null,
         artist: null,
       });
+      if (folder !== context.current.folder) return;
       syncAfterEdit(reloaded);
       showToast(next ? t.toastMarkedNoLyrics : t.toastUnmarkedNoLyrics);
     } catch (e) {
+      if (folder !== context.current.folder) return;
       showToast(fmt(t.toastNoLyricsFailed, { err: String(e) }));
+    } finally {
+      busy.current = false;
     }
   };
 
   const handleSaveRawFile = async () => {
     if (!song || !draft || saving || !rawContent.trim()) return;
+    if (busy.current) return;
     setSaving(true);
+    busy.current = true;
     try {
       const reloaded = await invoke<LoadedSong>("save_raw_companion_file", {
         fileKind: rawKind,
@@ -117,58 +136,86 @@ export function useLyricsEditor({
       setRaw(current => current?.key === rawKey
         ? { key: rawKey, draft: { original: rawContent, text: rawContent } }
         : current);
+      if (folder !== context.current.folder) return;
       syncAfterEdit(reloaded);
       showToast(fmt(t.toastSavedRaw, { kind: rawKind }));
     } catch (e) {
+      if (folder !== context.current.folder) return;
       showToast(fmt(t.toastSaveFailed, { err: String(e) }));
     } finally {
+      busy.current = false;
       setSaving(false);
     }
   };
 
   const handleRegenerateRuby = async (forceJapanese: boolean) => {
     if (!song) return;
+    if (busy.current) return;
+    busy.current = true;
     try {
       const reloaded = await invoke<LoadedSong>("regenerate_ruby", {
         forceJapanese,
         folderPath: song.folder_path,
       });
+      if (folder !== context.current.folder) return;
       syncAfterEdit(reloaded);
       showToast(t.toastRegeneratedRuby);
     } catch (e) {
+      if (folder !== context.current.folder) return;
       showToast(fmt(t.toastRegenerateRubyFailed, { err: String(e) }));
+    } finally {
+      busy.current = false;
     }
   };
 
   const handleRegenerateRomaji = async () => {
     if (!song) return;
+    if (busy.current) return;
+    busy.current = true;
     try {
       const reloaded = await invoke<LoadedSong>("regenerate_romaji", {
         folderPath: song.folder_path,
       });
+      if (folder !== context.current.folder) return;
       syncAfterEdit(reloaded);
       showToast(t.toastRegeneratedRomaji);
     } catch (e) {
+      if (folder !== context.current.folder) return;
       showToast(fmt(t.toastRegenerateRomajiFailed, { err: String(e) }));
+    } finally {
+      busy.current = false;
     }
   };
 
   const handleFixMismatchLine = async (lineIndex: number) => {
     if (!song) return;
+    if (busy.current) return;
+    busy.current = true;
     try {
       const reloaded = await invoke<LoadedSong>("regenerate_single_line_ruby", {
         lineIndex,
         folderPath: song.folder_path,
       });
+      if (folder !== context.current.folder) return;
       syncAfterEdit(reloaded);
       showToast(fmt(t.toastFixedLineRuby, { line: lineIndex + 1 }));
     } catch (e) {
+      if (folder !== context.current.folder) return;
       showToast(fmt(t.toastFixFailed, { err: String(e) }));
+    } finally {
+      busy.current = false;
     }
   };
 
   const handleSaveRubyModal = async () => {
-    if (!editingRuby || !song) return;
+    if (!editingRuby || !song || song.folder_path !== editingRuby.folderPath) return;
+    if (song.lines.find(line => line.index === editingRuby.lineIndex)?.text !== editingRuby.lineText) {
+      setEditingRuby(null);
+      showToast(t.rubyNeedsFixBadge);
+      return;
+    }
+    if (busy.current) return;
+    busy.current = true;
     try {
       const reloaded = await invoke<LoadedSong>("update_ruby_span", {
         lineIndex: editingRuby.lineIndex,
@@ -176,24 +223,31 @@ export function useLyricsEditor({
         charEnd: editingRuby.ruby.char_end,
         newReading: editingRuby.newReading.trim(),
         saveToGlobalDict: editingRuby.saveGlobal,
-        folderPath: song.folder_path,
+        folderPath: editingRuby.folderPath,
       });
+      if (folder !== context.current.folder) return;
       syncAfterEdit(reloaded);
-      setEditingRuby(null);
+      setEditingRuby(active => active === editingRuby ? null : active);
       showToast(t.toastUpdatedRuby);
     } catch (e) {
+      if (folder !== context.current.folder) return;
       showToast(fmt(t.toastUpdateRubyFailed, { err: String(e) }));
+    } finally {
+      busy.current = false;
     }
   };
 
   const handleExportTransTemplate = async () => {
     if (!song) return;
+    if (busy.current) return;
+    busy.current = true;
     try {
       const res = await invoke<{
         path: string;
         content: string;
         song?: LoadedSong | null;
       }>("export_translation_template", { folderPath: song.folder_path });
+      if (folder !== context.current.folder || tab !== context.current.tab) return;
       if (res.song) syncAfterEdit(res.song);
       setTab("files");
       setRawKind("trans");
@@ -211,7 +265,10 @@ export function useLyricsEditor({
           : fmt(t.toastExportedPath, { path: res.path }),
       );
     } catch (e) {
+      if (folder !== context.current.folder) return;
       showToast(fmt(t.toastExportFailed, { err: String(e) }));
+    } finally {
+      busy.current = false;
     }
   };
 
@@ -229,10 +286,18 @@ export function useLyricsEditor({
   };
 
   const reloadRaw = () => {
-    if (saving || (drafts.current.has(rawKey) && !window.confirm(t.discardDraft))) return;
-    updateDraft();
-    setRaw(null);
-    setReloadToken(n => n + 1);
+    if (saving) return;
+    const keyAtStart = rawKey;
+    const run = async () => {
+      if (drafts.current.has(keyAtStart)) {
+        const ok = await confirmDialog(t.discardDraft, { kind: "warning" }).catch(() => false);
+        if (!ok || keyAtStart !== rawKey) return;
+      }
+      updateDraft();
+      setRaw(null);
+      setReloadToken(n => n + 1);
+    };
+    void run();
   };
 
   return {

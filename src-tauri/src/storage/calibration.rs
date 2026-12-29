@@ -58,10 +58,11 @@ fn reset_calibration(dir: &Path) -> Result<Option<Option<i64>>, String> {
         return Ok(None);
     }
     let meta: SongMeta = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    super::ensure_regular(&lyric)?;
     let text = fs::read_to_string(lyric).map_err(|e| e.to_string())?;
     let tag = crate::model::lrc::extract_lrc_offset_ms(&text);
     let base = tag.unwrap_or_default();
-    if meta.offset_ms == base {
+    if meta.offset_ms == base && meta.embedded_offset_ms == tag {
         return Ok(None);
     }
     // Keep unknown metadata fields written by other versions.
@@ -80,11 +81,16 @@ pub fn update_song_offset(folder: &Path, offset_ms: i64) -> Result<(), String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     transaction::recover(folder).map_err(|e| e.to_string())?;
+    super::ensure_regular(&meta_path)?;
     let mut meta: SongMeta = match fs::read_to_string(&meta_path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| format!("meta.json: {e}"))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_song_locked(folder)?.meta,
         Err(e) => return Err(e.to_string()),
     };
+    let original = read_optional(&folder.join(LYRIC_FILE))?;
+    if let Some(text) = original {
+        meta.embedded_offset_ms = crate::model::lrc::extract_lrc_offset_ms(&text);
+    }
     meta.offset_ms = offset_ms;
     meta.updated_at = Utc::now().to_rfc3339();
     let json = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;

@@ -1,7 +1,5 @@
-import { showCoverInfo } from "../hooks/coverSelection";
 import React, { useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { invokeAction } from "../invokeAction";
 import {
   FileCode2,
   FolderOpen,
@@ -35,7 +33,6 @@ interface SidebarProps {
   displayPosMs: number;
   progressPct: number;
   coverSrc: string;
-  coverNote?: string;
   coverFailed: boolean;
   onCoverError: () => void;
   displayedSongOffset: number;
@@ -131,7 +128,7 @@ const LibraryList = React.memo<LibraryListProps>(
                       ? t.lyricTypeNoLyrics
                       : item.lyric_type === "verbatim"
                         ? t.lyricTypeVerbatim
-                        : t.lyricTypeLine}
+                        : item.lyric_type === "plain" ? t.lyricTypePlain : t.lyricTypeLine}
                   </span>
                 </div>
               </button>
@@ -170,7 +167,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   displayPosMs,
   progressPct,
   coverSrc,
-  coverNote,
   coverFailed,
   onCoverError,
   displayedSongOffset,
@@ -198,7 +194,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div
         className="brand-bar"
         data-tauri-drag-region
-        onDoubleClick={() => getCurrentWindow().toggleMaximize().catch(() => {})}
       >
         <div className="brand-title" data-tauri-drag-region>
           <span className="brand-dot" />
@@ -222,8 +217,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 src={coverSrc}
                 alt={t.albumCover}
                 referrerPolicy="no-referrer"
-                onLoad={event => showCoverInfo(event, coverNote)}
-                onMouseEnter={event => showCoverInfo(event, coverNote)}
                 onError={onCoverError}
               />
             ) : (
@@ -252,10 +245,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {playingSong && (
                 <span
                   className={`badge ${
-                    playingSong.meta.lyric_type === "verbatim" ? "ok" : "info"
+                    !playingSong.meta.no_lyrics && playingSong.meta.lyric_type === "verbatim" ? "ok" : "info"
                   }`}
                 >
-                  {playingSong.meta.lyric_type === "verbatim"
+                  {playingSong.meta.no_lyrics ? t.lyricTypeNoLyrics : playingSong.meta.lyric_type === "verbatim"
                     ? t.lyricTypeVerbatim
                     : playingSong.meta.lyric_type === "line"
                       ? t.lyricTypeLine
@@ -399,7 +392,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               title={t.openLyricsRootTitle}
               onClick={() =>
                 settings &&
-                invoke("open_path_in_explorer", { path: settings.lyrics_dir })
+                invokeAction("open_path_in_explorer", { path: settings.lyrics_dir })
               }
             >
               <FolderOpen size={12} />

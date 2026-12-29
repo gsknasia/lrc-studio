@@ -75,6 +75,21 @@ pub(crate) fn check_match(
     expected_album: &str,
     expected_duration_ms: u64,
 ) -> Result<(), &'static str> {
+    let albums = if expected_album.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![expected_album.to_string()]
+    };
+    check_match_with_albums(cand, accepted_titles, accepted_pairs, &albums, expected_duration_ms)
+}
+
+pub(crate) fn check_match_with_albums(
+    cand: &SearchCandidate,
+    accepted_titles: &[String],
+    accepted_pairs: &[(String, String)],
+    expected_albums: &[String],
+    expected_duration_ms: u64,
+) -> Result<(), &'static str> {
     if !matches!(cand.source.as_str(), "qqmusic" | "netease") {
         return Err("unsupported source");
     }
@@ -89,15 +104,56 @@ pub(crate) fn check_match(
     if t_sim < MIN_AUTO_TITLE_SIM {
         return Err("title mismatch");
     }
-    let album = album_match_status(expected_album, &cand.album, title);
+    let mut album: Option<bool> = None;
+    for expected_album in expected_albums {
+        match album_match_status(expected_album, &cand.album, title) {
+            Some(true) => {
+                album = Some(true);
+                break;
+            }
+            Some(false) => {
+                if album.is_none() {
+                    album = Some(false);
+                }
+            }
+            None => {}
+        }
+    }
     if !duration_ok(expected_duration_ms, cand.duration_ms, album) {
         return Err("duration conflict");
     }
     let mut known = false;
-    for (artist, _) in accepted_pairs {
+    for (artist, pair_title) in accepted_pairs {
         match lead_agreement(artist, &cand.artist, &cand.artist_aliases) {
             Some(true) => return Ok(()),
-            Some(false) => known = true,
+            Some(false) => {
+                // Multi-collaborator cross-platform release (e.g. `NEXTLIGHT/purini` on QQ
+                // vs `purini/花隈千冬` on NetEase for `md (ay) ² (feat. 花隈千冬)` on `NX WIRED`):
+                // accept only when the candidate's PRIMARY lead is one of the expected leads,
+                // overall artist coverage >= 50%, AND exact album + tight duration corroborate.
+                let tight_dur = expected_duration_ms > 0
+                    && cand.duration_ms > 0
+                    && expected_duration_ms.abs_diff(cand.duration_ms) <= 3500;
+                if album == Some(true)
+                    && tight_dur
+                    && super::artist::primary_actual_matches_any_expected_lead(
+                        artist,
+                        &cand.artist,
+                        &cand.artist_aliases,
+                    )
+                    && artist_match_ratio(
+                        artist,
+                        pair_title,
+                        &cand.artist,
+                        &cand.title,
+                        &cand.artist_aliases,
+                    )
+                    .is_some_and(|r| r >= 0.5)
+                {
+                    return Ok(());
+                }
+                known = true;
+            }
             None => {}
         }
     }

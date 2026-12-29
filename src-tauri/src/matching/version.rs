@@ -16,13 +16,25 @@ static KIND: LazyLock<Regex> = LazyLock::new(|| {
  |(?P<slow>\bslowed\b)
  |(?P<acoustic>\bacoustic\b|アコースティック)
  |(?P<cover>\bcover\b)
+ |(?P<english>\b(?:english|eng)\s*(?:ver(?:sion)?|edit)\b|英语版|英文版|英語版)
+ |(?P<japanese>\b(?:japanese|jpn|jp)\s*(?:ver(?:sion)?|edit)\b|日本語版|日语版|日語版)
+ |(?P<chinese>\b(?:chinese|mandarin|cantonese|chn|cn)\s*(?:ver(?:sion)?|edit)\b|中文版|国语版|國語版|粤语版|粵語版)
+ |(?P<korean>\b(?:korean|kor|kr)\s*(?:ver(?:sion)?|edit)\b|韩语版|韓語版)
+ |(?P<piano>\bpiano\b|ピアノ)
+ |(?P<orchestra>\borchestral?\b|オーケストラ)
+ |(?P<game>\bgame[\s-]*(?:size|edit|ver(?:sion)?)\b)
+ |(?P<extended>\bextended\b)
+ |(?P<dj>\bdj\b)
  |(?P<master>\bremaster(?:ed)?\b)
 ").unwrap()
 });
 
+static REMIX_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:remix|rmx)\b|リミックス").unwrap());
+
 static BARE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\s+(instrumental|off[ -]?vocal|karaoke|remix|live|sped up|slowed|tv size|伴奏)$",
+        r"(?i)\s+(instrumental|off[ -]?vocal|karaoke|remix|live|sped up|slowed|tv size|伴奏|(?:english|japanese|chinese|korean|piano|orchestral?)\s+ver(?:sion)?\.?|game size|extended(?: mix)?)$",
     )
     .unwrap()
 });
@@ -33,21 +45,24 @@ fn signature(title: &str) -> (Vec<String>, bool) {
     let bare = BARE
         .captures(title)
         .filter(|_| !LABEL.captures_iter(title).any(|c| c.get(2).is_some()));
-    let fallback;
-    let title = if let Some(cap) = bare {
-        fallback = if cap[1].eq_ignore_ascii_case("remix") {
-            format!("({title})")
-        } else {
-            format!("({})", &cap[1])
-        };
-        &fallback
-    } else {
-        title
-    };
+    let labels = LABEL
+        .captures_iter(title)
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+        .map(|m| m.as_str());
     let mut tags = Vec::new();
     let mut master = false;
-    for capture in LABEL.captures_iter(title) {
-        let label = capture.get(1).or_else(|| capture.get(2)).unwrap().as_str();
+    let mut bare_non_remix = None;
+    if let Some(cap) = bare.as_ref() {
+        if cap[1].eq_ignore_ascii_case("remix") {
+            tags.push(format!(
+                "remix:{}",
+                normalize_key(&REMIX_WORD.replace_all(title, ""))
+            ));
+        } else {
+            bare_non_remix = Some(cap.get(1).unwrap().as_str());
+        }
+    }
+    for label in labels.chain(bare_non_remix) {
         for hit in KIND.captures_iter(label) {
             for name in KIND
                 .capture_names()

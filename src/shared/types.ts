@@ -209,3 +209,28 @@ export interface PlayerTickPayload {
   player_global_offset_ms: number;
   effective_offset_ms: number;
 }
+
+export interface CoverSearchCandidate {
+  source: "netease" | "qqmusic" | string;
+  title: string;
+  artist: string;
+  album: string;
+  cover_url: string;
+  kind: "track" | "album" | string;
+}
+
+export interface CoverResolutionInfo {
+  cover_url: string;
+  hd_url: string;
+  width: number;
+  height: number;
+}
+
+export interface CachedCoverPayload {
+  data_url: string;
+  source_label: string;
+  width: number;
+  height: number;
+  cached: boolean;
+  manual: boolean;
+}

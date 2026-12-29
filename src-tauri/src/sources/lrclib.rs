@@ -22,8 +22,7 @@ pub async fn search(
         .await
         .map_err(|e| format!("LRCLIB 搜索失败: {e}"))?;
 
-    let items: Vec<Value> = resp
-        .json()
+    let items: Vec<Value> = super::response_json(resp)
         .await
         .map_err(|e| format!("LRCLIB JSON 解析失败: {e}"))?;
 
@@ -48,8 +47,12 @@ pub async fn search(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let duration_ms = (item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) * 1000.0)
-            as u64;
+        let duration_ms = item
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .map(|d| (d * 1000.0).min(u64::MAX as f64) as u64)
+            .unwrap_or(0);
         let has_synced = item
             .get("syncedLyrics")
             .and_then(|v| v.as_str())
@@ -102,7 +105,8 @@ pub async fn fetch_lyrics(
     album: &str,
     duration_ms: u64,
 ) -> Result<FetchedLyrics, String> {
-    let url = format!("https://lrclib.net/api/get/{}", id);
+    let id = id.parse::<u64>().map_err(|_| "Invalid LRCLIB track ID")?;
+    let url = format!("https://lrclib.net/api/get/{id}");
     let resp = client
         .get(&url)
         .header("User-Agent", "LrcStudio/0.1.0")
@@ -110,8 +114,7 @@ pub async fn fetch_lyrics(
         .await
         .map_err(|e| format!("LRCLIB 获取歌词失败: {e}"))?;
 
-    let item: Value = resp
-        .json()
+    let item: Value = super::response_json(resp)
         .await
         .map_err(|e| format!("LRCLIB JSON 解析失败: {e}"))?;
 

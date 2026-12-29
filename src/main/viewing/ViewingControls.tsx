@@ -81,7 +81,6 @@ export const ViewingControls: React.FC<ViewingControlsProps> = ({
       <div
         className="vm-drag-strip"
         data-tauri-drag-region
-        onDoubleClick={() => getCurrentWindow().toggleMaximize().catch(() => {})}
       />
 
       {/* Auto-hiding Top-Right Hover Zone: invisible when untouched, glides in on hover/open */}

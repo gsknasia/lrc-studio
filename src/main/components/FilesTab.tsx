@@ -1,5 +1,5 @@
 import React from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invokeAction } from "../invokeAction";
 import { Ban, FolderOpen, Upload, X } from "lucide-react";
 
 import { fmt, type Messages } from "../../shared/i18n";
@@ -105,7 +105,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
               <button
                 className="btn sm"
                 onClick={() =>
-                  invoke("open_path_in_explorer", {
+                  invokeAction("open_path_in_explorer", {
                     path: song.folder_path,
                   })
                 }

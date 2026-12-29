@@ -1,10 +1,11 @@
 use std::fs;
+use std::sync::atomic::Ordering::SeqCst;
 use std::path::{Path, PathBuf};
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 
 use crate::commands::{
-    broadcast_library_and_song, broadcast_song_only, load_target_song, mark_internal_write,
+    publish_selection, refresh_library, load_target_song, mark_internal_write,
     reload_after_edit, safe_child_folder, AppState,
 };
 use crate::model::{AppSettings, LoadedSong, SongMeta};
@@ -16,7 +17,7 @@ use crate::storage::{
 
 /// Inspect a saved song in the Main Window for viewing/editing WITHOUT changing
 /// what the Desktop Overlay is currently playing.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn inspect_local_song(
     state: State<'_, AppState>,
     folder_name: String,
@@ -26,16 +27,17 @@ pub fn inspect_local_song(
     load_song_from_folder(&folder)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn load_local_song(
     app: AppHandle,
     state: State<'_, AppState>,
     folder_name: String,
 ) -> Result<LoadedSong, String> {
+    let generation = state.track_generation.load(SeqCst);
     let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
     let folder = safe_child_folder(&lyrics_dir, &folder_name)?;
     let loaded = load_song_from_folder(&folder)?;
-    broadcast_song_only(&app, &state, Some(loaded.clone()));
+    publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true)?;
     Ok(loaded)
 }
 
@@ -61,20 +63,19 @@ pub async fn clear_library_calibration(
     let report = tokio::task::spawn_blocking(move || crate::storage::reset_library_offsets(&dir))
         .await.map_err(|e| e.to_string())??;
     mark_internal_write(&state);
-    let mut active = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(song) = active.as_mut() {
-        if let Some(offset) = report.changed.get(&song.meta.folder_name) {
-            if crate::commands::paths_same_dir(Path::new(&song.folder_path), &root.join(&song.meta.folder_name)) {
-                song.meta.offset_ms = offset.unwrap_or_default();
-                song.meta.embedded_offset_ms = *offset;
-                let _ = app.emit("song-loaded", Some(song.clone()));
-            }
+    let path = state.current_song.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .filter(|song| report.changed.contains_key(&song.meta.folder_name))
+        .map(|song| PathBuf::from(&song.folder_path));
+    if let Some(path) = path {
+        let _serial = state.calibration.lock().unwrap_or_else(|e| e.into_inner());
+        if super::verify_folder_within_library(&root, &path).is_ok() {
+            reload_after_edit(&app, &state, &path)?;
         }
     }
     Ok(report)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_song_offset(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -83,6 +84,7 @@ pub fn set_song_offset(
 ) -> Result<LoadedSong, String> {
     let (_, folder) = load_target_song(&state, folder_path.as_deref())?;
     mark_internal_write(&state);
+    let _serial = state.calibration.lock().unwrap_or_else(|e| e.into_inner());
     update_song_offset(&folder, offset_ms)?;
     reload_after_edit(&app, &state, &folder)
 }
@@ -99,52 +101,32 @@ fn matches_track(title: &str, artist: &str, other_title: &str, other_artist: &st
 /// Reset `current_song` back to the locally stored song matching the current SMTC playing track
 /// (or `None` if the playing track has no local lyrics yet). Used when returning from a manually
 /// loaded library song without waiting for a new track change.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reset_to_playing_track(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<LoadedSong>, String> {
+    let generation = state.track_generation.load(SeqCst);
     let snap = state.player.snapshot_light();
     if !snap.connected || snap.title.trim().is_empty() {
-        *state
-            .fetch_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = "idle".to_string();
-        let _ = app.emit("song-status", "idle");
-        broadcast_song_only(&app, &state, None);
+        publish_selection(&app, &state, generation, "idle", None, true)?;
         return Ok(None);
     }
-
-    let lyrics_dir = PathBuf::from(
-        &state
-            .settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lyrics_dir,
-    );
-    if let Some(loaded) = load_local_recording(&lyrics_dir, &snap.artist, &snap.title, &snap.album, snap.duration_ms)? {
-        *state
-            .fetch_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = "ready".to_string();
-        let _ = app.emit("song-status", "ready");
-        broadcast_song_only(&app, &state, Some(loaded.clone()));
-        return Ok(Some(loaded));
-    }
-
-    *state
-        .fetch_status
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = "not_found".to_string();
-    let _ = app.emit("song-status", "not_found");
-    broadcast_song_only(&app, &state, None);
-    Ok(None)
+    let root = PathBuf::from(state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone());
+    let result = load_local_recording(&root, &snap.artist, &snap.title, &snap.album, snap.duration_ms);
+    let status = match &result {
+        Ok(Some(_)) => "ready".to_owned(),
+        Ok(None) => "not_found".to_owned(),
+        Err(err) => format!("error: {err}"),
+    };
+    publish_selection(&app, &state, generation, &status, result.as_ref().ok().cloned().flatten(), true)?;
+    result
 }
 
 /// Mark or unmark a song as having no lyrics (e.g. instrumental tracks).
 /// Works on already-loaded/library songs, explicit title/artist from the import form,
 /// and currently playing tracks not yet in the library.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_song_no_lyrics(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -153,6 +135,7 @@ pub fn set_song_no_lyrics(
     title: Option<String>,
     artist: Option<String>,
 ) -> Result<LoadedSong, String> {
+    let generation = state.track_generation.load(SeqCst);
     let explicit_folder = folder_path
         .as_deref()
         .map(str::trim)
@@ -163,16 +146,18 @@ pub fn set_song_no_lyrics(
         let (_, folder) = load_target_song(&state, Some(target_folder))?;
         mark_internal_write(&state);
         update_song_no_lyrics(&folder, no_lyrics)?;
-        let reloaded = reload_after_edit(&app, &state, &folder)?;
-        let lyrics_dir = PathBuf::from(
-            &state
-                .settings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .lyrics_dir,
-        );
-        let lib = list_local_songs(&lyrics_dir);
-        let _ = app.emit_to("main", "library-updated", &lib);
+        mark_internal_write(&state);
+        let reloaded = load_song_from_folder(&folder)?;
+        let is_current = state
+            .current_song
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.folder_path == reloaded.folder_path);
+        refresh_library(&app);
+        if is_current {
+            publish_selection(&app, &state, generation, "ready", Some(reloaded.clone()), true)?;
+        }
         return Ok(reloaded);
     }
 
@@ -182,7 +167,7 @@ pub fn set_song_no_lyrics(
         }
         let raw_artist = artist.as_deref().map(str::trim).unwrap_or("");
         let snap = state.player.snapshot_light();
-        let matches_player = matches_track(&snap.title, &snap.artist, raw_title, raw_artist);
+        let matches_player = snap.connected && matches_track(&snap.title, &snap.artist, raw_title, raw_artist);
         let (album, duration_ms) = if matches_player {
             (snap.album.as_str(), snap.duration_ms)
         } else {
@@ -199,16 +184,9 @@ pub fn set_song_no_lyrics(
         let folder = create_no_lyrics_song(&lyrics_dir, raw_title, raw_artist, album, duration_ms)?;
         mark_internal_write(&state);
         let loaded = load_song_from_folder(&folder)?;
+        refresh_library(&app);
         if matches_player {
-            *state
-                .fetch_status
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = "ready".to_string();
-            let _ = app.emit("song-status", "ready");
-            broadcast_library_and_song(&app, &state, Some(loaded.clone()));
-        } else {
-            let lib = list_local_songs(&lyrics_dir);
-            let _ = app.emit_to("main", "library-updated", &lib);
+            publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true)?;
         }
         return Ok(loaded);
     }
@@ -223,16 +201,18 @@ pub fn set_song_no_lyrics(
         let (_, folder) = load_target_song(&state, None)?;
         mark_internal_write(&state);
         update_song_no_lyrics(&folder, no_lyrics)?;
-        let reloaded = reload_after_edit(&app, &state, &folder)?;
-        let lyrics_dir = PathBuf::from(
-            &state
-                .settings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .lyrics_dir,
-        );
-        let lib = list_local_songs(&lyrics_dir);
-        let _ = app.emit_to("main", "library-updated", &lib);
+        mark_internal_write(&state);
+        let reloaded = load_song_from_folder(&folder)?;
+        let is_current = state
+            .current_song
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.folder_path == reloaded.folder_path);
+        refresh_library(&app);
+        if is_current {
+            publish_selection(&app, &state, generation, "ready", Some(reloaded.clone()), true)?;
+        }
         return Ok(reloaded);
     }
 
@@ -241,7 +221,7 @@ pub fn set_song_no_lyrics(
     }
 
     let snap = state.player.snapshot_light();
-    if snap.title.trim().is_empty() {
+    if !snap.connected || snap.title.trim().is_empty() {
         return Err("当前没有正在播放或编辑的歌曲".to_string());
     }
 
@@ -262,16 +242,12 @@ pub fn set_song_no_lyrics(
     )?;
     mark_internal_write(&state);
     let loaded = load_song_from_folder(&folder)?;
-    *state
-        .fetch_status
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = "ready".to_string();
-    let _ = app.emit("song-status", "ready");
-    broadcast_library_and_song(&app, &state, Some(loaded.clone()));
+    refresh_library(&app);
+    publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true)?;
     Ok(loaded)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_player_global_offset(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -286,7 +262,7 @@ pub fn set_player_global_offset(
         *guard = next.clone();
         next
     };
-    let _ = app.emit("settings-updated", &updated);
+    super::emit_ui(&app, "settings-updated", &updated);
     Ok(updated)
 }
 
@@ -296,11 +272,9 @@ pub fn manual_sync_position(state: State<'_, AppState>, position_ms: u64) {
 }
 
 #[tauri::command]
-pub fn open_path_in_explorer(path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() {
-        let _ = fs::create_dir_all(&p);
-    }
+pub fn open_path_in_explorer(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let root = PathBuf::from(state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone());
+    let p = explorer_folder(&root, Path::new(&path))?;
     #[cfg(windows)]
     {
         std::process::Command::new("explorer.exe")
@@ -341,7 +315,7 @@ fn resolve_companion_path(folder: &str, file_kind: &str) -> Result<PathBuf, Stri
     Ok(Path::new(folder).join(name))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_raw_companion_file(
     state: State<'_, AppState>,
     file_kind: String,
@@ -352,7 +326,7 @@ pub fn read_raw_companion_file(
     Ok(crate::storage::read_optional(&path)?.unwrap_or_default())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_raw_companion_file(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -403,4 +377,45 @@ mod playback_tests {
         assert!(restored.meta.no_lyrics);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+fn explorer_folder(root: &Path, input: &Path) -> Result<PathBuf, String> {
+    if !input.is_absolute() || input.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("Invalid folder".into());
+    }
+    #[cfg(windows)]
+    for path in [root, input] {
+        if !matches!(path.components().next(), Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::Disk(_))) {
+            return Err("Only local folders are supported".into());
+        }
+    }
+    let canonical = fs::canonicalize(input).map_err(|e| e.to_string())?;
+    let base = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    if !canonical.is_dir() || (canonical != base && canonical.parent() != Some(&base)) {
+        return Err("Not a library folder".into());
+    }
+    #[cfg(windows)]
+    {
+        let clean = canonical.to_str().and_then(|p| p.strip_prefix(r"\\?\")).ok_or("Invalid path")?;
+        if clean.as_bytes().get(1) != Some(&b':') { return Err("Invalid drive".into()); }
+        return Ok(clean.into());
+    }
+    #[cfg(not(windows))]
+    Ok(canonical)
+}
+
+#[test]
+fn explorer_only_opens_existing_library_directories() {
+    let root = std::env::temp_dir().join(format!("explorer-{}", std::process::id()));
+    fs::create_dir_all(root.join("song/sub")).unwrap();
+    fs::write(root.join("file"), b"").unwrap();
+    assert!(explorer_folder(&root, &root).is_ok());
+    assert!(explorer_folder(&root, &root.join("song")).is_ok());
+    for path in ["file", "missing", "..", "song/sub"] {
+        assert!(explorer_folder(&root, &root.join(path)).is_err());
+        assert!(super::verify_folder_within_library(&root, &root.join(path)).is_err());
+    }
+    assert!(super::verify_folder_within_library(&root, &root).is_err());
+    fs::remove_dir_all(root).unwrap();
 }

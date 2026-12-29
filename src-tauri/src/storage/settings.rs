@@ -1,4 +1,5 @@
-use super::{atomic_write, CUSTOM_READINGS_FILE};
+use super::{transaction, CUSTOM_READINGS_FILE};
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::model::{AppSettings, OverlaySettings, PlayerGlobalOffsets};
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,15 +12,21 @@ pub struct CustomReadingsFile {
 }
 
 pub(crate) fn dir_is_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".lrcstudio_write_probe_{}.tmp", std::process::id()));
-    match fs::File::create_new(&probe) {
-        Ok(file) => {
-            drop(file);
-            let _ = fs::remove_file(&probe);
-            true
+    static ID: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..8 {
+        let id = ID.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(".lrcstudio_write_probe_{}-{id}.tmp", std::process::id()));
+        match fs::File::create_new(&probe) {
+            Ok(file) => {
+                drop(file);
+                let _ = fs::remove_file(&probe);
+                return true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
         }
-        Err(_) => false,
     }
+    false
 }
 
 pub fn default_data_root() -> PathBuf {
@@ -84,6 +91,9 @@ pub fn load_settings(data_root: &Path) -> AppSettings {
         "settings.json.bak.2",
     ] {
         let path = data_root.join(name);
+        if super::ensure_regular(&path).is_err() {
+            continue;
+        }
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -129,12 +139,33 @@ pub fn save_settings(data_root: &Path, settings: &AppSettings) -> Result<(), Str
     let settings_path = data_root.join("settings.json");
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     fs::create_dir_all(&settings.lyrics_dir).map_err(|e| e.to_string())?;
-    atomic_write(&settings_path, json).map_err(|e| format!("写入 settings.json 失败: {e}"))?;
+    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    super::ensure_regular(&settings_path)?;
+    match fs::read(&settings_path) {
+        Ok(raw) if std::str::from_utf8(&raw).ok().and_then(|s| parse_settings(s, settings)).is_none() => {
+            // Quarantine before committing so corrupt bytes cannot evict valid backups.
+            let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+            let dest = data_root.join(format!("settings.json.corrupt-{stamp}"));
+            if dest.try_exists().map_err(|e| e.to_string())? {
+                return Err("Configuration recovery path already exists".into());
+            }
+            fs::rename(&settings_path, &dest).map_err(|e| format!("Cannot preserve invalid settings: {e}"))?;
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
+    }
+    transaction::commit(&[(settings_path, json.as_bytes())]).map_err(|e| format!("写入 settings.json 失败: {e}"))?;
     Ok(())
 }
 
 pub fn load_custom_readings(lyrics_dir: &Path) -> BTreeMap<String, String> {
+    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    load_readings_locked(lyrics_dir)
+}
+
+fn load_readings_locked(lyrics_dir: &Path) -> BTreeMap<String, String> {
     let path = lyrics_dir.join(CUSTOM_READINGS_FILE);
+    if super::ensure_regular(&path).is_err() { return BTreeMap::new(); }
     if !path.exists() {
         let mut defaults = BTreeMap::new();
         defaults.insert("明日".to_string(), "あした".to_string());
@@ -153,7 +184,7 @@ pub fn load_custom_readings(lyrics_dir: &Path) -> BTreeMap<String, String> {
         };
         if let Ok(body) = toml::to_string_pretty(&file) {
             let _ = fs::create_dir_all(lyrics_dir);
-            let _ = atomic_write(&path, format!("{}{}", header, body));
+            let _ = transaction::commit(&[(path, format!("{}{}", header, body).as_bytes())]);
         }
         return defaults;
     }
@@ -171,14 +202,16 @@ pub fn upsert_custom_reading(
     surface: &str,
     reading: &str,
 ) -> Result<(), String> {
+    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let source = lyrics_dir.join(CUSTOM_READINGS_FILE);
+    super::ensure_regular(&source)?;
     let mut map = match fs::read_to_string(&source) {
         Ok(text) => {
             toml::from_str::<CustomReadingsFile>(&text)
                 .map_err(|e| e.to_string())?
                 .readings
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_custom_readings(lyrics_dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_readings_locked(lyrics_dir),
         Err(e) => return Err(e.to_string()),
     };
     map.insert(surface.to_string(), reading.to_string());
@@ -187,5 +220,5 @@ pub fn upsert_custom_reading(
     let body =
         toml::to_string_pretty(&CustomReadingsFile { readings: map }).map_err(|e| e.to_string())?;
     fs::create_dir_all(lyrics_dir).map_err(|e| e.to_string())?;
-    atomic_write(path, format!("{}{}", header, body)).map_err(|e| e.to_string())
+    transaction::commit(&[(path, format!("{}{}", header, body).as_bytes())]).map_err(|e| e.to_string())
 }

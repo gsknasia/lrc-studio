@@ -1,5 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { ErrorBoundary } from "../shared/ErrorBoundary";
 import OverlayApp from "./OverlayApp";
 import "./overlay.css";
 
@@ -10,6 +11,8 @@ window.addEventListener("contextmenu", (e) => {
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <OverlayApp />
+    <ErrorBoundary compact>
+      <OverlayApp />
+    </ErrorBoundary>
   </React.StrictMode>,
 );
