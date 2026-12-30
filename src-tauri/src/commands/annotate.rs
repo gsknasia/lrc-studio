@@ -16,7 +16,8 @@ use crate::commands::{
 use crate::model::{LoadedSong, RubySpan, RubyValidationStatus};
 use crate::storage::{
     export_ai_translation_template, load_custom_readings, load_song_from_folder, read_optional,
-    save_roma_file, save_ruby_and_roma_files, save_ruby_file, upsert_custom_reading, LYRIC_FILE,
+    save_roma_file, save_ruby_and_roma_files, save_single_line_ruby_file, upsert_custom_reading,
+    LYRIC_FILE,
 };
 
 fn contains_ruby_syntax_chars(s: &str) -> bool {
@@ -189,7 +190,7 @@ pub async fn regenerate_single_line_ruby(
     };
 
     mark_internal_write(&state);
-    save_ruby_file(&folder, &fresh.lines)?;
+    save_single_line_ruby_file(&folder, &fresh.lines, line_index)?;
     reload_after_edit(&app, &state, &folder)
 }
 
@@ -343,7 +344,7 @@ pub fn update_ruby_span(
     }
 
     mark_internal_write(&state);
-    save_ruby_file(&folder, &song.lines)?;
+    save_single_line_ruby_file(&folder, &song.lines, line_index)?;
     if !trimmed_reading.is_empty() && save_to_global_dict {
         upsert_custom_reading(&lyrics_dir, &base, trimmed_reading)?;
     }

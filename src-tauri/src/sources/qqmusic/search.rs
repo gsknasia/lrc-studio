@@ -109,46 +109,67 @@ pub(crate) async fn search_album_covers_via_smartbox(
     hits
 }
 
-pub(crate) async fn search_album_cover_via_smartbox(
+fn pick_unique_strict_album_cover(
+    hits: &[SmartboxAlbumHit],
+    expected_key: &str,
+    artist: &str,
+) -> Option<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for hit in hits {
+        if crate::matching::normalize::normalize_album_key(&hit.name) != expected_key {
+            continue;
+        }
+        if crate::matching::artist::lead_agreement(artist, &hit.artist, &[]) != Some(true) {
+            continue;
+        }
+        if !urls.contains(&hit.cover_url) {
+            urls.push(hit.cover_url.clone());
+        }
+    }
+    if urls.len() == 1 {
+        urls.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Fetches smartbox album hits ONCE for `album` and simultaneously resolves a strict unique
+/// album cover match (only issuing a second request for the paren-stripped album name if needed).
+pub(crate) async fn search_album_cover_and_hits_via_smartbox(
     client: &Client,
     album: &str,
     artist: &str,
-) -> Option<String> {
+) -> (Option<String>, Vec<SmartboxAlbumHit>) {
     let clean_al = album.trim();
-    if clean_al.is_empty() || artist.trim().is_empty() {
-        return None;
+    if clean_al.is_empty() {
+        return (None, Vec::new());
+    }
+    let primary_hits = search_album_covers_via_smartbox(client, clean_al).await;
+    if artist.trim().is_empty() {
+        return (None, primary_hits);
     }
     let expected_key = crate::matching::normalize::normalize_album_key(clean_al);
     if expected_key.is_empty() {
-        return None;
+        return (None, primary_hits);
     }
-    let mut queries = vec![clean_al.to_string()];
+    if let Some(url) = pick_unique_strict_album_cover(&primary_hits, &expected_key, artist) {
+        return (Some(url), primary_hits);
+    }
     let stripped = crate::matching::normalize::strip_trailing_paren(
         &crate::matching::normalize::clean_title_for_search(clean_al),
     );
-    if !stripped.is_empty() && !queries.iter().any(|q| q.eq_ignore_ascii_case(&stripped)) {
-        queries.push(stripped);
-    }
-
-    for q in queries {
-        let hits = search_album_covers_via_smartbox(client, &q).await;
-        let mut urls: Vec<String> = Vec::new();
-        for hit in hits {
-            if crate::matching::normalize::normalize_album_key(&hit.name) != expected_key {
-                continue;
-            }
-            if crate::matching::artist::lead_agreement(artist, &hit.artist, &[]) != Some(true) {
-                continue;
-            }
-            if !urls.contains(&hit.cover_url) {
-                urls.push(hit.cover_url);
+    if !stripped.is_empty() && !stripped.eq_ignore_ascii_case(clean_al) {
+        let extra_hits = search_album_covers_via_smartbox(client, &stripped).await;
+        let strict = pick_unique_strict_album_cover(&extra_hits, &expected_key, artist);
+        let mut combined = primary_hits;
+        for hit in extra_hits {
+            if !combined.iter().any(|h| h.cover_url == hit.cover_url) {
+                combined.push(hit);
             }
         }
-        if urls.len() == 1 {
-            return urls.into_iter().next();
-        }
+        return (strict, combined);
     }
-    None
+    (None, primary_hits)
 }
 
 fn has_promising_qq_hit(
@@ -174,6 +195,51 @@ pub async fn search(
     expected_album: &str,
     expected_duration_ms: u64,
 ) -> Result<Vec<SearchCandidate>, String> {
+    search_inner(
+        client,
+        query,
+        expected_title,
+        expected_artist,
+        expected_album,
+        expected_duration_ms,
+        false,
+    )
+    .await
+}
+
+/// Permissive manual search for user-entered queries (Lyric Search & Cover Search):
+/// never injects the currently playing SMTC track as fallback smartbox queries, falls back to
+/// `musicu` when smartbox returns few results, and enriches up to 6 results regardless of
+/// whether the query matches the currently playing track.
+pub async fn search_manual(
+    client: &Client,
+    query: &str,
+    expected_title: &str,
+    expected_artist: &str,
+    expected_album: &str,
+    expected_duration_ms: u64,
+) -> Result<Vec<SearchCandidate>, String> {
+    search_inner(
+        client,
+        query,
+        expected_title,
+        expected_artist,
+        expected_album,
+        expected_duration_ms,
+        true,
+    )
+    .await
+}
+
+async fn search_inner(
+    client: &Client,
+    query: &str,
+    expected_title: &str,
+    expected_artist: &str,
+    expected_album: &str,
+    expected_duration_ms: u64,
+    manual: bool,
+) -> Result<Vec<SearchCandidate>, String> {
     let mut results = search_via_smartbox(
         client,
         query,
@@ -185,57 +251,112 @@ pub async fn search(
     .await
     .unwrap_or_default();
 
-    // QQ Music `smartbox_new.fcg` is a title-centric prefix/substring lookup:
-    // - Adding an artist or album name after the title frequently returns 0 hits (e.g. `地球儀 米津玄師`).
-    // - Tracks whose QQ title embeds `(feat. ...)` often need the literal title WITH `(feat. ...)`,
-    //   while bilingual tracks need the core title WITHOUT trailing parenthesized translations.
-    if !has_promising_qq_hit(&results, expected_title, expected_artist) {
-        let raw_t = expected_title.trim();
-        let clean_t = crate::sources::clean_title_for_search(raw_t);
-        let noparen_t = crate::matching::normalize::strip_trailing_paren(&clean_t);
-        let mut fallback_queries: Vec<String> = Vec::new();
-        for candidate_q in [raw_t, noparen_t.as_str(), clean_t.as_str()] {
-            let trimmed = candidate_q.trim();
-            if !trimmed.is_empty()
-                && !trimmed.eq_ignore_ascii_case(query.trim())
-                && !fallback_queries
-                    .iter()
-                    .any(|q| q.eq_ignore_ascii_case(trimmed))
-            {
-                fallback_queries.push(trimmed.to_string());
+    if manual {
+        // Derive any smartbox cleanup strictly from the user's own query, never from a different playing track.
+        if results.len() < 3 {
+            let clean_q = crate::sources::clean_title_for_search(query.trim());
+            let noparen_q = crate::matching::normalize::strip_trailing_paren(&clean_q);
+            let mut extra_queries: Vec<String> = Vec::new();
+            for cand_q in [noparen_q.as_str(), clean_q.as_str()] {
+                let trimmed = cand_q.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case(query.trim())
+                    && !extra_queries.iter().any(|q| q.eq_ignore_ascii_case(trimmed))
+                {
+                    extra_queries.push(trimmed.to_string());
+                }
+            }
+            for fq in extra_queries.into_iter().take(2) {
+                if let Ok(extra) = search_via_smartbox(
+                    client,
+                    &fq,
+                    expected_title,
+                    expected_artist,
+                    expected_album,
+                    expected_duration_ms,
+                )
+                .await
+                {
+                    results.extend(extra);
+                }
             }
         }
-        let mut futs = Vec::new();
-        for fq in fallback_queries.into_iter().take(3) {
-            let c = client.clone();
-            let et = expected_title.to_string();
-            let ea = expected_artist.to_string();
-            let eal = expected_album.to_string();
-            futs.push(tokio::spawn(async move {
-                search_via_smartbox(&c, &fq, &et, &ea, &eal, expected_duration_ms)
-                    .await
-                    .unwrap_or_default()
-            }));
-        }
-        for h in futs {
-            if let Ok(extra) = h.await {
+        if results.len() < 4 {
+            if let Ok(Ok(extra)) = tokio::time::timeout(
+                std::time::Duration::from_millis(2500),
+                search_via_musicu(
+                    client,
+                    query,
+                    expected_title,
+                    expected_artist,
+                    expected_album,
+                    expected_duration_ms,
+                ),
+            )
+            .await
+            {
                 results.extend(extra);
             }
         }
-    }
+    } else {
+        // QQ Music `smartbox_new.fcg` is a title-centric prefix/substring lookup:
+        // - Adding an artist or album name after the title frequently returns 0 hits (e.g. `地球儀 米津玄師`).
+        // - Tracks whose QQ title embeds `(feat. ...)` often need the literal title WITH `(feat. ...)`,
+        //   while bilingual tracks need the core title WITHOUT trailing parenthesized translations.
+        if !has_promising_qq_hit(&results, expected_title, expected_artist) {
+            let raw_t = expected_title.trim();
+            let clean_t = crate::sources::clean_title_for_search(raw_t);
+            let noparen_t = crate::matching::normalize::strip_trailing_paren(&clean_t);
+            let mut fallback_queries: Vec<String> = Vec::new();
+            for candidate_q in [raw_t, noparen_t.as_str(), clean_t.as_str()] {
+                let trimmed = candidate_q.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case(query.trim())
+                    && !fallback_queries
+                        .iter()
+                        .any(|q| q.eq_ignore_ascii_case(trimmed))
+                {
+                    fallback_queries.push(trimmed.to_string());
+                }
+            }
+            let mut futs = Vec::new();
+            for fq in fallback_queries.into_iter().take(3) {
+                let c = client.clone();
+                let et = expected_title.to_string();
+                let ea = expected_artist.to_string();
+                let eal = expected_album.to_string();
+                futs.push(tokio::spawn(async move {
+                    search_via_smartbox(&c, &fq, &et, &ea, &eal, expected_duration_ms)
+                        .await
+                        .unwrap_or_default()
+                }));
+            }
+            for h in futs {
+                if let Ok(extra) = h.await {
+                    results.extend(extra);
+                }
+            }
+        }
 
-    if results.is_empty() {
-        if let Ok(extra) = search_via_musicu(
-            client,
-            query,
-            expected_title,
-            expected_artist,
-            expected_album,
-            expected_duration_ms,
-        )
-        .await
-        {
-            results.extend(extra);
+        // Fall back to full desktop search whenever smartbox returned no promising hit
+        // (e.g. common single-word titles like "Show"/"Stay"/"Home" where smartbox's 4 slots
+        // are occupied by unrelated artists).
+        if !has_promising_qq_hit(&results, expected_title, expected_artist) {
+            if let Ok(Ok(extra)) = tokio::time::timeout(
+                std::time::Duration::from_millis(2500),
+                search_via_musicu(
+                    client,
+                    query,
+                    expected_title,
+                    expected_artist,
+                    expected_album,
+                    expected_duration_ms,
+                ),
+            )
+            .await
+            {
+                results.extend(extra);
+            }
         }
     }
 
@@ -243,17 +364,21 @@ pub async fn search(
     let mut seen = std::collections::HashSet::new();
     results.retain(|c| seen.insert(c.source_id.clone()));
 
-    rank_for_details(&mut results, expected_artist);
-    // Only enrich candidates that have genuine title similarity (skip unrelated pinyin hits)
-    // so search stays super fast (~150ms) while still verifying album & duration!
+    if !manual || !expected_artist.trim().is_empty() {
+        rank_for_details(&mut results, expected_artist);
+    }
+    // Enrich missing metadata (cover_url, album, duration).
+    // In automatic mode, skip unrelated pinyin hits; in manual mode, enrich up to 6 top hits
+    // so searching a different song or album still populates cover art & album/duration.
+    let enrich_limit = if manual { 6 } else { 4 };
     let mut enrich_indices: Vec<usize> = Vec::new();
     for (idx, cand) in results.iter().enumerate() {
-        if enrich_indices.len() >= 4 {
+        if enrich_indices.len() >= enrich_limit {
             break;
         }
-        if (cand.cover_url.is_none() || cand.album.is_empty() || cand.duration_ms == 0)
-            && title_similarity(expected_title, &cand.title) >= 0.45
-        {
+        let needs_detail =
+            cand.cover_url.is_none() || cand.album.is_empty() || cand.duration_ms == 0;
+        if needs_detail && (manual || title_similarity(expected_title, &cand.title) >= 0.45) {
             enrich_indices.push(idx);
         }
     }

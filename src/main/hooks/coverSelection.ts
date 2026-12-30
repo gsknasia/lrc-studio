@@ -61,40 +61,49 @@ export interface VisualCandidateSample {
 }
 
 /**
- * Computes normalized Pearson correlation across all opaque RGB channels.
- * Returns `NaN` if either image has very low variance (near-solid minimalist cover),
- * letting callers enforce tighter MAE for flat covers while catching false dark-cover matches.
+ * Computes normalized per-channel Pearson correlation across all opaque RGB pixels.
+ * Centering R, G, and B independently ensures flat saturated covers (e.g. solid red) yield `NaN`
+ * rather than a spurious `+1.0`, and spatially inverted color covers yield negative correlation.
+ * Returns `NaN` if either image has very low spatial variance (near-solid minimalist cover),
+ * letting callers enforce tighter MAE for flat covers while catching false dark/tinted matches.
  */
 export function rgbPearsonCorrelation(a: Uint8ClampedArray, b: Uint8ClampedArray): number {
   const len = a.length;
   if (len !== b.length || len < 4 || len % 4) return NaN;
-  let sumA = 0;
-  let sumB = 0;
-  let count = 0;
+  let sumAR = 0, sumAG = 0, sumAB = 0;
+  let sumBR = 0, sumBG = 0, sumBB = 0;
+  let pixCount = 0;
   for (let i = 0; i < len; i += 4) {
     if (a[i + 3] < 128 || b[i + 3] < 128) continue;
-    sumA += a[i] + a[i + 1] + a[i + 2];
-    sumB += b[i] + b[i + 1] + b[i + 2];
-    count += 3;
+    sumAR += a[i];
+    sumAG += a[i + 1];
+    sumAB += a[i + 2];
+    sumBR += b[i];
+    sumBG += b[i + 1];
+    sumBB += b[i + 2];
+    pixCount++;
   }
-  if (count < len * 3 / 8) return NaN;
-  const meanA = sumA / count;
-  const meanB = sumB / count;
+  if (pixCount < len / 8) return NaN;
+  const meanAR = sumAR / pixCount;
+  const meanAG = sumAG / pixCount;
+  const meanAB = sumAB / pixCount;
+  const meanBR = sumBR / pixCount;
+  const meanBG = sumBG / pixCount;
+  const meanBB = sumBB / pixCount;
   let num = 0;
   let varA = 0;
   let varB = 0;
   for (let i = 0; i < len; i += 4) {
     if (a[i + 3] < 128 || b[i + 3] < 128) continue;
-    for (let ch = 0; ch < 3; ch++) {
-      const da = a[i + ch] - meanA;
-      const db = b[i + ch] - meanB;
-      num += da * db;
-      varA += da * da;
-      varB += db * db;
-    }
+    const daR = a[i] - meanAR, dbR = b[i] - meanBR;
+    const daG = a[i + 1] - meanAG, dbG = b[i + 1] - meanBG;
+    const daB = a[i + 2] - meanAB, dbB = b[i + 2] - meanBB;
+    num += daR * dbR + daG * dbG + daB * dbB;
+    varA += daR * daR + daG * daG + daB * daB;
+    varB += dbR * dbR + dbG * dbG + dbB * dbB;
   }
   // Low-contrast / near-solid covers have unreliable spatial correlation.
-  const minVar = count * 36; // stddev < 6
+  const minVar = pixCount * 3 * 36; // per-channel RMS stddev < 6
   if (varA < minVar || varB < minVar) return NaN;
   return num / Math.sqrt(varA * varB);
 }
@@ -114,7 +123,10 @@ export function visualSimilarityPass(mae: number, corr: number | undefined, maxM
 }
 
 function visualRankDistance(mae: number, corr: number | undefined): number {
-  if (corr === undefined || !Number.isFinite(corr)) return mae;
+  if (corr === undefined) return mae;
+  // Flat/near-solid covers have undefined spatial correlation; apply an uncertainty penalty
+  // so failing flat covers never outrank genuine high-correlation artwork.
+  if (!Number.isFinite(corr)) return mae + 12;
   return mae + (1 - Math.max(0, corr)) * 40;
 }
 
@@ -169,11 +181,18 @@ export function chooseVisualCoverCluster(
 ): string[] {
   const valid = samples
     .filter((s) => Number.isFinite(s.mae))
-    .map((s) => ({
-      ...s,
-      rank: visualRankDistance(s.mae, s.corr),
-      passes: visualSimilarityPass(s.mae, s.corr, maxMae),
-    }))
+    .map((s) => {
+      const passes = visualSimilarityPass(s.mae, s.corr, maxMae);
+      return {
+        ...s,
+        passes,
+        rank: visualRankDistance(s.mae, s.corr),
+      };
+    })
+    // Drop rejected flat/uncorrelated covers (`corr = NaN`) so a flat cover can never veto a
+    // genuinely correlated match, while retaining finite-correlation near-threshold rivals so
+    // ambiguous artwork pairs still trigger the tie-margin check and same-art copies still merge.
+    .filter((s) => s.passes || Number.isFinite(s.corr))
     .sort((a, b) => a.rank - b.rank);
 
   const clusters: Array<{
@@ -185,30 +204,39 @@ export function chooseVisualCoverCluster(
 
   for (const item of valid) {
     const tag = cdnTag(item.url);
-    const match = clusters.find(
-      (c) => item.passes && c.passes && depictsSameArt(c.anchor, item.pixels, sameArtMae),
-    );
+    // Cluster strictly by depicted artwork so a slightly compressed copy of the same art
+    // on another CDN merges into the same cluster instead of causing a false self-tie.
+    const match = clusters.find((c) => depictsSameArt(c.anchor, item.pixels, sameArtMae));
     if (match) {
-      if (item.rank < match.bestRank) match.bestRank = item.rank;
-      const existing = match.byCdn.get(tag);
-      if (!existing || item.rank < existing.rank) {
-        match.byCdn.set(tag, { url: item.url, rank: item.rank });
+      if (item.passes) {
+        // A failed sample may flag a rival, but cannot improve an accepted cluster.
+        if (!match.passes) {
+          match.bestRank = item.rank;
+          match.anchor = item.pixels;
+          match.passes = true;
+        }
+        const existing = match.byCdn.get(tag);
+        if (!existing || item.rank < existing.rank) {
+          match.byCdn.set(tag, { url: item.url, rank: item.rank });
+        }
+      } else if (!match.passes && item.rank < match.bestRank) {
+        match.bestRank = item.rank;
       }
     } else {
       clusters.push({
         anchor: item.pixels,
         bestRank: item.rank,
         passes: item.passes,
-        byCdn: new Map([[tag, { url: item.url, rank: item.rank }]]),
+        byCdn: item.passes ? new Map([[tag, { url: item.url, rank: item.rank }]]) : new Map(),
       });
     }
   }
 
   if (!clusters.length) return [];
-  clusters.sort((a, b) => a.bestRank - b.bestRank);
+  clusters.sort((a, b) => Number(b.passes) - Number(a.passes) || a.bestRank - b.bestRank);
   const best = clusters[0];
   if (!best.passes) return [];
-  const secondRank = clusters[1]?.bestRank ?? Infinity;
+  const secondRank = clusters.slice(1).reduce((min, c) => Math.min(min, c.bestRank), Infinity);
   if (!(secondRank - best.bestRank > Math.max(2, best.bestRank * 0.25))) {
     return [];
   }

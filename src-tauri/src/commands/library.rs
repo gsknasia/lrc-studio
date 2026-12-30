@@ -56,20 +56,47 @@ pub async fn clear_library_calibration(
     lyrics_dir: String,
 ) -> Result<crate::storage::OffsetReset, String> {
     let current = state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone();
-    if current != lyrics_dir { return Err("Lyrics directory changed".into()); }
-    let root = PathBuf::from(current);
+    if current != lyrics_dir {
+        return Err("Lyrics directory changed".into());
+    }
+    let root = PathBuf::from(&current);
     let dir = root.clone();
+    let cal_lock = std::sync::Arc::clone(&state.calibration);
     mark_internal_write(&state);
-    let report = tokio::task::spawn_blocking(move || crate::storage::reset_library_offsets(&dir))
-        .await.map_err(|e| e.to_string())??;
+    let report = tokio::task::spawn_blocking(move || {
+        let _serial = cal_lock.lock().unwrap_or_else(|e| e.into_inner());
+        crate::storage::reset_library_offsets(&dir)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     mark_internal_write(&state);
-    let path = state.current_song.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        .filter(|song| report.changed.contains_key(&song.meta.folder_name))
-        .map(|song| PathBuf::from(&song.folder_path));
-    if let Some(path) = path {
-        let _serial = state.calibration.lock().unwrap_or_else(|e| e.into_inner());
-        if super::verify_folder_within_library(&root, &path).is_ok() {
-            reload_after_edit(&app, &state, &path)?;
+
+    let live_dir = PathBuf::from(
+        state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lyrics_dir
+            .clone(),
+    );
+    let mut reloaded_current = false;
+    if live_dir == root {
+        let path = state
+            .current_song
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|song| report.changed.contains_key(&song.meta.folder_name))
+            .map(|song| PathBuf::from(&song.folder_path));
+        if let Some(path) = path {
+            let _serial = state.calibration.lock().unwrap_or_else(|e| e.into_inner());
+            if super::verify_folder_within_library(&live_dir, &path).is_ok() {
+                reload_after_edit(&app, &state, &path)?;
+                reloaded_current = true;
+            }
+        }
+        if !reloaded_current && !report.changed.is_empty() {
+            refresh_library(&app);
         }
     }
     Ok(report)
@@ -232,6 +259,13 @@ pub fn set_song_no_lyrics(
             .unwrap_or_else(|e| e.into_inner())
             .lyrics_dir,
     );
+    if state.track_generation.load(SeqCst) != generation
+        || !state
+            .player
+            .still_playing_track(&snap.app_id, &snap.title, &snap.artist, &snap.album)
+    {
+        return Err("Track changed".into());
+    }
     mark_internal_write(&state);
     let folder = create_no_lyrics_song(
         &lyrics_dir,
@@ -254,16 +288,16 @@ pub fn set_player_global_offset(
     player_key: String,
     offset_ms: i64,
 ) -> Result<AppSettings, String> {
-    let updated = {
+    let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    next.set_player_offset(&player_key, offset_ms);
+    save_settings(&state.data_root, &next)?;
+    {
         let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = guard.clone();
-        next.set_player_offset(&player_key, offset_ms);
-        save_settings(&state.data_root, &next)?;
         *guard = next.clone();
-        next
-    };
-    super::emit_ui(&app, "settings-updated", &updated);
-    Ok(updated)
+    }
+    super::emit_ui(&app, "settings-updated", &next);
+    Ok(next)
 }
 
 #[tauri::command]

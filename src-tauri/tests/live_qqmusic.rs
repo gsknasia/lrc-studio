@@ -102,7 +102,7 @@ async fn test_live_mday_album_and_special_char_match() {
 #[ignore = "inspect live Windows SMTC thumbnail bytes"]
 fn test_live_smtc_thumbnail_debug() {
     use base64::Engine as _;
-    let mon = lrc_studio_lib::player::PlayerMonitor::new("qqmusic".to_string());
+    let mon = lrc_studio_lib::player::PlayerMonitor::new("qqmusic".to_string(), false);
     std::thread::sleep(std::time::Duration::from_millis(600));
     let snap = mon.snapshot();
     println!(

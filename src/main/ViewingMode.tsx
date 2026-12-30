@@ -141,6 +141,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     coverSrc,
     coverFailed,
     backdropMotion,
+    settings.animation_fps_limit ?? 120,
   );
   const [coverPair, setCoverPair] = useState<{ cur: string; prev: string; seq: number }>({
     cur: coverSrc,

@@ -79,9 +79,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     (settings.gpu_preference || "primary") !== startupGpuPreference;
   useEffect(() => {
     let active = true;
+    let statsSeq = 0;
     const refreshCoverStats = () => {
+      const seq = ++statsSeq;
       invoke<{ file_count: number; total_bytes: number }>("get_cover_cache_stats")
-        .then((stats) => { if (active && stats) setCoverCacheStats(stats); })
+        .then((stats) => { if (active && seq === statsSeq && stats) setCoverCacheStats(stats); })
         .catch(() => {});
     };
     getVersion()
@@ -106,9 +108,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     try {
       const res = await invoke<{ removed_files: number; freed_bytes: number }>("clear_cover_cache");
       clearCoverMemoryCache();
-      const latest = await invoke<{ file_count: number; total_bytes: number }>("get_cover_cache_stats")
-        .catch(() => ({ file_count: 0, total_bytes: 0 }));
-      setCoverCacheStats(latest);
+      window.dispatchEvent(new Event("cover-cache-cleared"));
       onShowToast(
         fmt(t.coverCacheCleared, {
           count: res.removed_files,

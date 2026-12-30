@@ -275,3 +275,88 @@ test("Pearson spatial correlation catches unrelated dark covers and tolerates CD
     canonicalCoverAssetKey("https://y.gtimg.cn/music/photo_new/T002R800x800M000002k2G8Z0j3wcO_1.jpg"),
   );
 });
+
+test("per-channel Pearson rejects solid saturated covers and spatially inverted tinted covers (M1/M2)", () => {
+  // M1: Solid red (255, 0, 0) has zero spatial variance and MUST yield NaN, not 1.0.
+  const solidRed = new Uint8ClampedArray([
+    255, 0, 0, 255,   255, 0, 0, 255,
+    255, 0, 0, 255,   255, 0, 0, 255,
+  ]);
+  assert.ok(Number.isNaN(rgbPearsonCorrelation(solidRed, solidRed)));
+
+  // M1: Two red-tinted covers with opposite spatial patterns MUST yield negative correlation.
+  const redPatternA = new Uint8ClampedArray([
+    255, 30, 30, 255,  255, 30, 30, 255,
+    180, 10, 10, 255,  180, 10, 10, 255,
+  ]);
+  const redPatternInverted = new Uint8ClampedArray([
+    180, 10, 10, 255,  180, 10, 10, 255,
+    255, 30, 30, 255,  255, 30, 30, 255,
+  ]);
+  const invertedCorr = rgbPearsonCorrelation(redPatternA, redPatternInverted);
+  assert.ok(invertedCorr < -0.9, `expected negative corr, got ${invertedCorr}`);
+  assert.equal(visualSimilarityPass(rgbMeanAbsoluteError(redPatternA, redPatternInverted), invertedCorr), false);
+
+  // M2: Failing flat cover (mae=10, corr=NaN) must not outrank a genuine passing cover,
+  // and a slightly degraded copy of the SAME artwork (passes=false) must merge into the
+  // winning cluster instead of causing a self-tie rejection.
+  const ncmUrl = "https://p2.music.126.net/a/1.jpg?param=300y300";
+  const qqUrl = "https://y.gtimg.cn/music/photo_new/T002R300x300M000same.jpg";
+  const flatUrl = "https://p2.music.126.net/b/2.jpg?param=300y300";
+  const sameArtCopy = new Uint8ClampedArray([
+    250, 28, 28, 255,  250, 28, 28, 255,
+    184, 12, 12, 255,  184, 12, 12, 255,
+  ]);
+  assert.deepEqual(
+    chooseVisualCoverCluster([
+      { url: flatUrl, mae: 10, corr: NaN, pixels: solidRed },
+      { url: ncmUrl, mae: 8, corr: 0.92, pixels: redPatternA },
+      { url: qqUrl, mae: 10, corr: 0.84, pixels: sameArtCopy },
+    ]),
+    [ncmUrl],
+  );
+});
+
+test("rejected flat artwork cannot veto a valid high-correlation cover, while close finite rivals still tie", () => {
+  const image = (a, b) => Uint8ClampedArray.from(
+    Array(128).fill([a, a, a, 255, b, b, b, 255]).flat(),
+  );
+  const ref = image(90, 110);
+  const sample = (url, pixels) => ({
+    url, pixels, mae: rgbMeanAbsoluteError(ref, pixels), corr: rgbPearsonCorrelation(ref, pixels),
+  });
+  const good = sample(hd, image(114, 134));
+  const flat = sample("https://p1.music.126.net/flat.jpg", image(100, 100));
+  assert.deepEqual(chooseVisualCoverCluster([flat]), []);
+  assert.deepEqual(chooseVisualCoverCluster([flat, good]), [hd]);
+  assert.deepEqual(chooseVisualCoverCluster([good, flat]), [hd]);
+
+  // Distinct finite-correlation rival barely below corr=0.85 MUST still veto a barely-passing winner.
+  const artPass = new Uint8ClampedArray([255, 30, 30, 255, 180, 10, 10, 255]);
+  const artRival = new Uint8ClampedArray([30, 255, 30, 255, 10, 180, 10, 255]);
+  assert.deepEqual(
+    chooseVisualCoverCluster([
+      { url: hd, mae: 15, corr: 0.851, pixels: artPass },
+      { url: "https://p1.music.126.net/rival.jpg", mae: 14, corr: 0.849, pixels: artRival },
+    ]),
+    [],
+  );
+});
+
+test("a rejected copy cannot break a tie between two eligible releases", () => {
+  const gray = (values) => Uint8ClampedArray.from(
+    Array(32).fill(values.flatMap((x) => [x, x, x, 255])).flat(),
+  );
+  const ref = gray([88, 88, 112, 112]);
+  const samples = [[110, 110, 134, 134], [66, 66, 90, 90], [90, 106, 114, 130]].map((v, i) => {
+    const pixels = gray(v);
+    return { url: "https://p1.music.126.net/" + i + ".jpg", pixels,
+      mae: rgbMeanAbsoluteError(ref, pixels), corr: rgbPearsonCorrelation(ref, pixels) };
+  });
+  const [a, b, rejected] = samples;
+  assert.deepEqual(chooseVisualCoverCluster([a, b]), []);
+  assert.deepEqual(chooseVisualCoverCluster([a, rejected]), [a.url]);
+  assert.deepEqual(chooseVisualCoverCluster(samples), []);
+  assert.deepEqual(chooseVisualCoverCluster([{ ...a, mae: 15, corr: 0.851 },
+    { ...b, mae: 14, corr: 0.849 }]), []);
+});

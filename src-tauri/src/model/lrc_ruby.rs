@@ -120,14 +120,14 @@ pub fn parse_inline_ruby_expr(expr: &str) -> Result<(String, Vec<RubySpan>), Str
     Ok((plain, rubies))
 }
 
-/// Parse `[mm:ss.xxx]...` pairs for `ruby.lrc` WITHOUT trimming leading/trailing spaces of the lyric body
-/// (preserving exact Unicode character positions for verbatim lines).
-fn parse_ruby_companion_lrc(input: &str) -> Vec<(u64, String)> {
-    static TS_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\](.*)$").unwrap()
+/// Parse `[mm:ss.xxx]...` pairs for `ruby.lrc` (supporting multiple leading timestamps per line)
+/// WITHOUT trimming leading/trailing spaces of the lyric body (preserving exact Unicode character
+/// positions for verbatim lines).
+pub(crate) fn parse_ruby_companion_lrc(input: &str) -> Vec<(u64, String)> {
+    static LEADING_TS_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap()
     });
     let input = input.trim_start_matches('\u{feff}');
-    let ts_re = &*TS_RE;
     let mut pairs = Vec::new();
     for raw in input.lines() {
         let line = raw.trim_end_matches('\r');
@@ -135,13 +135,115 @@ fn parse_ruby_companion_lrc(input: &str) -> Vec<(u64, String)> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(caps) = ts_re.captures(line.trim_start()) {
-            if let Some(ms) = parse_timestamp_str(&caps[1]) {
-                pairs.push((ms, caps[2].to_string()));
-            }
+        let mut rest = line.trim_start();
+        let mut timestamps = Vec::new();
+        while let Some(caps) = LEADING_TS_RE.captures(rest) {
+            let Some(ms) = parse_timestamp_str(&caps[1]) else {
+                break;
+            };
+            timestamps.push(ms);
+            rest = &rest[caps.get(0).unwrap().end()..];
+        }
+        for ms in timestamps {
+            pairs.push((ms, rest.to_string()));
         }
     }
     pairs
+}
+
+/// Update ONLY `line_index`'s entry inside an existing `ruby.lrc`, preserving all other lines
+/// (including lines currently in `Mismatch` state so single-line fixes never erase unrelated drafts).
+pub fn patch_single_line_ruby_lrc(
+    existing_ruby_lrc: Option<&str>,
+    lines: &[LyricLine],
+    line_index: usize,
+) -> String {
+    static LEADING_TS_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap()
+    });
+    let Some(existing) = existing_ruby_lrc.filter(|s| !s.trim().is_empty()) else {
+        return serialize_ruby_lrc(lines);
+    };
+    let Some(target) = lines.get(line_index) else {
+        return serialize_ruby_lrc(lines);
+    };
+    let rendered = format!(
+        "[{}]{}",
+        format_timestamp_ms(target.start_ms),
+        render_inline_ruby(&target.text, &target.rubies)
+    );
+    let pairs = parse_ruby_companion_lrc(existing);
+    let matched = super::match_rows(lines, &pairs, |_| false);
+    let target_pair_idx = matched.get(line_index).copied().flatten();
+
+    let clean_existing = existing.trim_start_matches('\u{feff}');
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut pair_cursor = 0usize;
+    let mut inserted = false;
+
+    for raw in clean_existing.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        let mut rest = line.trim_start();
+        let mut tags: Vec<(String, u64)> = Vec::new();
+        while let Some(caps) = LEADING_TS_RE.captures(rest) {
+            let Some(ms) = parse_timestamp_str(&caps[1]) else {
+                break;
+            };
+            let full = caps.get(0).unwrap();
+            tags.push((full.as_str().to_string(), ms));
+            rest = &rest[full.end()..];
+        }
+        if tags.is_empty() {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if target_pair_idx.is_none()
+            && !inserted
+            && tags.iter().any(|(_, ms)| *ms > target.start_ms)
+        {
+            out_lines.push(rendered.clone());
+            inserted = true;
+        }
+        let start_idx = pair_cursor;
+        pair_cursor += tags.len();
+        if let Some(hit_idx) = target_pair_idx {
+            if hit_idx >= start_idx && hit_idx < pair_cursor {
+                let rel = hit_idx - start_idx;
+                if tags.len() == 1 {
+                    out_lines.push(rendered.clone());
+                } else {
+                    if rel > 0 {
+                        let before: String =
+                            tags[..rel].iter().map(|(tag, _)| tag.as_str()).collect();
+                        out_lines.push(format!("{before}{rest}"));
+                    }
+                    out_lines.push(rendered.clone());
+                    if rel + 1 < tags.len() {
+                        let after: String = tags[rel + 1..]
+                            .iter()
+                            .map(|(tag, _)| tag.as_str())
+                            .collect();
+                        out_lines.push(format!("{after}{rest}"));
+                    }
+                }
+                inserted = true;
+                continue;
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if !inserted {
+        out_lines.push(rendered);
+    }
+    let mut out = out_lines.join("\n");
+    out.push('\n');
+    out
 }
 
 /// Strictly apply a `ruby.lrc` file onto `LyricLine`s.
@@ -233,4 +335,47 @@ fn ruby_over_trimmed_whitespace_is_a_mismatch() {
         assert!(matches!(lines[0].ruby_status, RubyValidationStatus::Mismatch { .. }));
         assert!(lines[0].rubies.is_empty());
     }
+}
+
+#[test]
+fn multi_timestamp_ruby_and_single_line_patch_preserve_other_lines() {
+    let pairs = parse_ruby_companion_lrc("[00:01.00][00:10.00]{漢|かん}字");
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0], (1000, "{漢|かん}字".to_string()));
+    assert_eq!(pairs[1], (10000, "{漢|かん}字".to_string()));
+
+    let mut lines = crate::model::lrc::parse_lrc("[00:01.000]明日\n[00:05.000]宇宙").lines;
+    let existing = "# header\n[00:01.000]{明日|あす}\n[00:05.000]{古い原文|そら}\n";
+    lines[0].rubies = vec![RubySpan {
+        char_start: 0,
+        char_end: 2,
+        base: "明日".into(),
+        reading: "あした".into(),
+    }];
+    let patched = patch_single_line_ruby_lrc(Some(existing), &lines, 0);
+    assert!(patched.contains("[00:01.000]{明日|あした}"));
+    // Line 1's mismatched custom draft MUST remain intact!
+    assert!(patched.contains("[00:05.000]{古い原文|そら}"));
+
+    // Duplicate timestamps on a multi-tag line preserve relative order when patching the first tag.
+    let mut dup_lines = crate::model::lrc::parse_lrc("[00:01.000]明日\n[00:01.000]明日").lines;
+    dup_lines[0].rubies = vec![RubySpan {
+        char_start: 0,
+        char_end: 2,
+        base: "明日".into(),
+        reading: "あした".into(),
+    }];
+    let dup_patched = patch_single_line_ruby_lrc(
+        Some("[00:01.000][00:01.000]{明日|あす}\n"),
+        &dup_lines,
+        0,
+    );
+    let reparsed = parse_ruby_companion_lrc(&dup_patched);
+    assert_eq!(
+        reparsed,
+        vec![
+            (1000, "{明日|あした}".to_string()),
+            (1000, "{明日|あす}".to_string()),
+        ]
+    );
 }

@@ -32,6 +32,11 @@ static KIND: LazyLock<Regex> = LazyLock::new(|| {
 static REMIX_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:remix|rmx)\b|リミックス").unwrap());
 
+static GUEST_PAREN_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:feat\.?|ft\.?|featuring|prod\.?|produced\s+by|cv\s*[:：]|with\s+)")
+        .unwrap()
+});
+
 static BARE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\s+(instrumental|off[ -]?vocal|karaoke|remix|live|sped up|slowed|tv size|伴奏|(?:english|japanese|chinese|korean|piano|orchestral?)\s+ver(?:sion)?\.?|game size|extended(?: mix)?)$",
@@ -47,8 +52,17 @@ fn signature(title: &str) -> (Vec<String>, bool) {
         .filter(|_| !LABEL.captures_iter(title).any(|c| c.get(2).is_some()));
     let labels = LABEL
         .captures_iter(title)
-        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
-        .map(|m| m.as_str());
+        .filter_map(|c| {
+            if let Some(paren) = c.get(1) {
+                let s = paren.as_str();
+                if GUEST_PAREN_LABEL.is_match(s) {
+                    return None;
+                }
+                Some(s)
+            } else {
+                c.get(2).map(|m| m.as_str())
+            }
+        });
     let mut tags = Vec::new();
     let mut master = false;
     let mut bare_non_remix = None;

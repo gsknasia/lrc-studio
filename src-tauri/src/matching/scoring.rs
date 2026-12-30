@@ -1,71 +1,181 @@
 use super::{artist::*, normalize::*};
 use std::collections::HashMap;
-fn char_dice_similarity(a: &str, b: &str) -> f64 {
-    if a.is_empty() || b.is_empty() {
+pub(crate) fn extract_digit_runs(s: &str) -> Vec<String> {
+    let mut runs = Vec::new();
+    let mut cur = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            runs.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        runs.push(cur);
+    }
+    runs
+}
+
+pub(crate) fn digits_conflict(a: &str, b: &str) -> bool {
+    extract_digit_runs(a) != extract_digit_runs(b)
+}
+
+fn ngram_dice_similarity(a: &[char], b: &[char], n: usize) -> f64 {
+    if a.len() < n || b.len() < n {
         return 0.0;
     }
-    if a == b {
-        return 1.0;
-    }
-    let mut counts_a: HashMap<char, usize> = HashMap::new();
-    let mut len_a = 0usize;
-    for c in a.chars() {
-        *counts_a.entry(c).or_insert(0) += 1;
-        len_a += 1;
+    let mut counts: HashMap<&[char], usize> = HashMap::new();
+    let total_a = a.len() - n + 1;
+    for win in a.windows(n) {
+        *counts.entry(win).or_insert(0) += 1;
     }
     let mut overlap = 0usize;
-    let mut len_b = 0usize;
-    for c in b.chars() {
-        len_b += 1;
-        if let Some(cnt) = counts_a.get_mut(&c) {
+    let total_b = b.len() - n + 1;
+    for win in b.windows(n) {
+        if let Some(cnt) = counts.get_mut(win) {
             if *cnt > 0 {
                 *cnt -= 1;
                 overlap += 1;
             }
         }
     }
-    (2.0 * overlap as f64) / ((len_a + len_b) as f64)
+    (2.0 * overlap as f64) / ((total_a + total_b) as f64)
+}
+
+fn ordered_title_similarity(a: &str, b: &str) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    // Use padded trigrams for pure-ASCII strings (guards against short-word anagrams & 1-letter
+    // English substitutions like Heart/Earth, Night/Light, Rain/Pain) and anchored bigrams for
+    // CJK/non-ASCII titles where each character carries a syllable/morpheme.
+    let raw_sim = if a.is_ascii() && b.is_ascii() {
+        let mut pa = vec!['\u{2}', '\u{2}'];
+        pa.extend(a.chars());
+        pa.push('\u{3}');
+        pa.push('\u{3}');
+        let mut pb = vec!['\u{2}', '\u{2}'];
+        pb.extend(b.chars());
+        pb.push('\u{3}');
+        pb.push('\u{3}');
+        ngram_dice_similarity(&pa, &pb, 3)
+    } else {
+        let mut pa = vec!['\u{2}'];
+        pa.extend(a.chars());
+        pa.push('\u{3}');
+        let mut pb = vec!['\u{2}'];
+        pb.extend(b.chars());
+        pb.push('\u{3}');
+        ngram_dice_similarity(&pa, &pb, 2)
+    };
+    if digits_conflict(a, b) {
+        raw_sim.min(0.40)
+    } else {
+        raw_sim
+    }
+}
+
+fn title_word_tokens(s: &str) -> Vec<String> {
+    let folded: String = s
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '’'))
+        .map(|c| match c {
+            '²' => '2',
+            '³' => '3',
+            _ => c,
+        })
+        .collect();
+    folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub(crate) fn contains_at_word_boundary(haystack_raw: &str, needle_raw: &str) -> bool {
+    let hw = title_word_tokens(haystack_raw);
+    let nw = title_word_tokens(needle_raw);
+    if nw.is_empty() || nw.len() > hw.len() {
+        return false;
+    }
+    hw.windows(nw.len()).any(|win| win == nw.as_slice())
 }
 
 /// Check whether candidate title has genuine similarity to the expected title.
 pub fn title_similarity(expected_title: &str, cand_title: &str) -> f64 {
+    let et_clean_raw = clean_title_for_search(expected_title);
+    let ct_clean_raw = clean_title_for_search(cand_title);
+    let et_noparen_raw = strip_trailing_paren(&et_clean_raw);
+    let ct_noparen_raw = strip_trailing_paren(&ct_clean_raw);
+
     let et_raw = normalize_key(expected_title);
     let ct_raw = normalize_key(cand_title);
-    let et_core = normalize_key(&clean_title_for_search(expected_title));
-    let ct_core = normalize_key(&clean_title_for_search(cand_title));
-    let et_noparen = normalize_key(&strip_trailing_paren(&clean_title_for_search(
-        expected_title,
-    )));
-    let ct_noparen = normalize_key(&strip_trailing_paren(&clean_title_for_search(cand_title)));
+    let et_core = normalize_key(&et_clean_raw);
+    let ct_core = normalize_key(&ct_clean_raw);
+    let et_noparen = normalize_key(&et_noparen_raw);
+    let ct_noparen = normalize_key(&ct_noparen_raw);
 
     let pairs = [
-        (&et_raw, &ct_raw),
-        (&et_core, &ct_core),
-        (&et_noparen, &ct_noparen),
-        (&et_noparen, &ct_core),
-        (&et_core, &ct_noparen),
-        (&et_core, &ct_raw),
-        (&et_raw, &ct_core),
+        (&et_raw, expected_title, &ct_raw, cand_title),
+        (&et_core, et_clean_raw.as_str(), &ct_core, ct_clean_raw.as_str()),
+        (
+            &et_noparen,
+            et_noparen_raw.as_str(),
+            &ct_noparen,
+            ct_noparen_raw.as_str(),
+        ),
+        (
+            &et_noparen,
+            et_noparen_raw.as_str(),
+            &ct_core,
+            ct_clean_raw.as_str(),
+        ),
+        (
+            &et_core,
+            et_clean_raw.as_str(),
+            &ct_noparen,
+            ct_noparen_raw.as_str(),
+        ),
+        (&et_core, et_clean_raw.as_str(), &ct_raw, cand_title),
+        (&et_raw, expected_title, &ct_core, ct_clean_raw.as_str()),
     ];
 
     let mut best = 0.0f64;
-    for (a, b) in pairs {
+    for (a, raw_a, b, raw_b) in pairs {
         if a.is_empty() || b.is_empty() {
             continue;
         }
         if a == b {
             return 1.0;
         }
-        if a.contains(b.as_str()) || b.contains(a.as_str()) {
-            let min_l = a.chars().count().min(b.chars().count()) as f64;
-            let max_l = a.chars().count().max(b.chars().count()) as f64;
-            let ratio = min_l / max_l.max(1.0);
-            if ratio >= 0.45 {
+        if (a.contains(b.as_str()) || b.contains(a.as_str()))
+            && extract_digit_runs(a) == extract_digit_runs(b)
+        {
+            let len_a = a.chars().count();
+            let len_b = b.chars().count();
+            let min_l = len_a.min(len_b);
+            let max_l = len_a.max(len_b);
+            let ratio = (min_l as f64) / (max_l.max(1) as f64);
+            let (shorter, shorter_raw, longer_raw) = if len_a <= len_b {
+                (a.as_str(), raw_a, raw_b)
+            } else {
+                (b.as_str(), raw_b, raw_a)
+            };
+            let boundary_ok = if shorter.is_ascii() {
+                contains_at_word_boundary(longer_raw, shorter_raw)
+            } else {
+                min_l >= 3
+            };
+            if min_l >= 3 && ratio >= 0.45 && boundary_ok {
                 best = best.max(0.75 + 0.2 * ratio);
                 continue;
             }
         }
-        best = best.max(char_dice_similarity(a, b));
+        best = best.max(ordered_title_similarity(a, b));
     }
     best
 }

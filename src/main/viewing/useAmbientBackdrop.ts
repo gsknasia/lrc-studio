@@ -147,6 +147,7 @@ export function useAmbientBackdrop(
   coverSrc: string,
   coverFailed: boolean,
   motion: BackdropMotion,
+  fpsLimit = 120,
 ): {
   bgReady: boolean;
   renderBackdropFrame: (now: number, motion: BackdropMotion, energy: number) => void;
@@ -158,8 +159,11 @@ export function useAmbientBackdrop(
   const fadeStartRef = useRef<number>(0);
   const phaseRef = useRef<number>(0);
   const lastStepRef = useRef<number>(0);
+  const lastEnergyRef = useRef<number>(0.25);
   const motionRef = useRef<BackdropMotion>(motion);
   motionRef.current = motion;
+  const fpsLimitRef = useRef<number>(fpsLimit);
+  fpsLimitRef.current = fpsLimit;
 
   const paintComposite = useCallback(
     (now: number, activeMotion: BackdropMotion, energy: number, advance: boolean) => {
@@ -254,7 +258,7 @@ export function useAmbientBackdrop(
   // Repaint immediately if user switches motion mode while paused
   useEffect(() => {
     if (currentArtRef.current) {
-      paintComposite(performance.now(), motion, 0.25, false);
+      paintComposite(performance.now(), motion, lastEnergyRef.current, false);
     }
   }, [motion, paintComposite]);
 
@@ -291,15 +295,22 @@ export function useAmbientBackdrop(
       const startNow = performance.now();
       fadeStartRef.current = hadPrev && !reduceMotion ? startNow : 0;
       setBgReady(true);
-      paintComposite(startNow, motionRef.current, 0.25, false);
+      paintComposite(startNow, motionRef.current, lastEnergyRef.current, false);
 
-      // Drive the smooth crossfade even if playback is currently paused
+      // Drive the smooth crossfade even if playback is currently paused (respecting FPS limit)
       if (hadPrev && !reduceMotion) {
+        let lastFadePaint = startNow;
         const stepFade = (ts: number) => {
           fadeRaf = 0;
           if (cancelled || !prevArtRef.current || document.hidden) return;
-          paintComposite(ts, motionRef.current, 0.25, false);
-          if (ts - startNow < CROSSFADE_MS + 60) {
+          const cap = fpsLimitRef.current;
+          const minInterval = cap > 0 ? 1000 / Math.min(cap, 60) : 0;
+          const done = ts - startNow >= CROSSFADE_MS;
+          if (done || minInterval <= 0 || ts - lastFadePaint >= minInterval - 1) {
+            lastFadePaint = ts;
+            paintComposite(ts, motionRef.current, lastEnergyRef.current, false);
+          }
+          if (!done && ts - startNow < CROSSFADE_MS + 60) {
             fadeRaf = requestAnimationFrame(stepFade);
           }
         };
@@ -316,7 +327,7 @@ export function useAmbientBackdrop(
           fadeRaf = 0;
         }
       } else if (currentArtRef.current) {
-        paintComposite(performance.now(), motionRef.current, 0.25, false);
+        paintComposite(performance.now(), motionRef.current, lastEnergyRef.current, false);
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
@@ -343,6 +354,7 @@ export function useAmbientBackdrop(
 
   const renderBackdropFrame = useCallback(
     (now: number, activeMotion: BackdropMotion, energy: number) => {
+      lastEnergyRef.current = energy;
       paintComposite(now, activeMotion, energy, true);
     },
     [paintComposite],

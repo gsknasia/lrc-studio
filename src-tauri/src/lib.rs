@@ -20,8 +20,8 @@ use tauri::{Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 use crate::commands::{
-    apply_main_window_zoom, apply_overlay_window_state,
-    save_window_settings, restore_overlay_geometry, AppState,
+    apply_main_window_zoom, apply_overlay_window_state, read_geometry,
+    restore_overlay_geometry, save_window_settings_with_geometry, AppState,
 };
 use crate::player::PlayerMonitor;
 use crate::storage::{default_data_root, load_settings};
@@ -51,8 +51,10 @@ pub fn run() {
         settings_update: Default::default(),
         calibration: Default::default(),
         track_generation: AtomicU64::new(0),
+        cover_probe_generation: tokio::sync::watch::channel(0).0,
         last_internal_write_at: Mutex::new(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)),
         main_zoom_override: Mutex::new(None),
+        song_broadcast: Default::default(),
     };
 
     let lock_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
@@ -69,9 +71,15 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
                     if event.state == ShortcutState::Pressed && shortcut == &lock_shortcut {
-                        if let Err(err) = commands::toggle_overlay_lock(app.clone(), app.state()) {
-                            eprintln!("Overlay lock failed: {err}");
-                        }
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if let Err(err) = commands::toggle_overlay_lock(
+                                app_handle.clone(),
+                                app_handle.state(),
+                            ) {
+                                eprintln!("Overlay lock failed: {err}");
+                            }
+                        });
                     }
                 })
                 .build(),
@@ -89,6 +97,7 @@ pub fn run() {
             commands::set_main_window_zoom_override,
             commands::resolve_album_cover,
             commands::search_covers_online,
+            commands::cancel_cover_probes,
             commands::probe_cover_resolutions,
             commands::cover_sample,
             commands::get_cached_cover,
@@ -128,27 +137,60 @@ pub fn run() {
             let app = window.app_handle();
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
                     let state = app.state::<AppState>();
-                    let snapshot = save_window_settings(app, &state, |_| Ok(())).unwrap_or_else(|err| {
-                        eprintln!("Window settings save failed: {err}");
-                        state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                    });
-                    if snapshot.close_action == "tray" {
-                        api.prevent_close();
+                    let close_action = state
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .close_action
+                        .clone();
+                    // Snapshot overlay geometry on the UI thread, then persist off-thread so the
+                    // Win32 UI thread NEVER blocks on `settings_update` or disk I/O.
+                    let apply_geometry = read_geometry(app);
+                    let app_bg = app.clone();
+                    if close_action == "tray" {
                         if window.hide().is_ok() {
                             commands::suspend_main_webview(app);
                         }
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let st = app_bg.state::<AppState>();
+                            if let Err(err) = save_window_settings_with_geometry(
+                                &st,
+                                apply_geometry,
+                                |_| Ok(()),
+                            ) {
+                                eprintln!("Window settings save failed: {err}");
+                            }
+                        });
                     } else {
-                        app.exit(0);
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let st = app_bg.state::<AppState>();
+                            if let Err(err) = save_window_settings_with_geometry(
+                                &st,
+                                apply_geometry,
+                                |_| Ok(()),
+                            ) {
+                                eprintln!("Window settings save failed: {err}");
+                            }
+                            app_bg.exit(0);
+                        });
                     }
                 }
             } else if window.label() == "overlay" {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        if let Err(err) = commands::set_overlay_visibility(app.clone(), app.state(), Some(false)) {
-                            eprintln!("Cannot hide overlay: {err}");
-                        }
+                        let app_bg = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if let Err(err) = commands::set_overlay_visibility(
+                                app_bg.clone(),
+                                app_bg.state(),
+                                Some(false),
+                            ) {
+                                eprintln!("Cannot hide overlay: {err}");
+                            }
+                        });
                     }
                     WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
                         if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0)
@@ -260,14 +302,26 @@ pub fn run() {
                         commands::show_main_window(app.clone());
                     }
                     "toggle_overlay" => {
-                        if let Err(err) = commands::toggle_overlay_visible(app.clone(), app.state()) {
-                            eprintln!("Overlay toggle failed: {err}");
-                        }
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if let Err(err) = commands::toggle_overlay_visible(
+                                app_handle.clone(),
+                                app_handle.state(),
+                            ) {
+                                eprintln!("Overlay toggle failed: {err}");
+                            }
+                        });
                     }
                     "toggle_lock" => {
-                        if let Err(err) = commands::toggle_overlay_lock(app.clone(), app.state()) {
-                            eprintln!("Overlay lock failed: {err}");
-                        }
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if let Err(err) = commands::toggle_overlay_lock(
+                                app_handle.clone(),
+                                app_handle.state(),
+                            ) {
+                                eprintln!("Overlay lock failed: {err}");
+                            }
+                        });
                     }
                     "open_dir" => {
                         let state = app.state::<AppState>();
@@ -275,11 +329,19 @@ pub fn run() {
                         let _ = commands::open_path_in_explorer(state, dir);
                     }
                     "quit" => {
-                        let state = app.state::<AppState>();
-                        if let Err(err) = save_window_settings(app, &state, |_| Ok(())) {
-                            eprintln!("Window settings save failed: {err}");
-                        }
-                        app.exit(0);
+                        let apply_geometry = read_geometry(app);
+                        let app_bg = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let st = app_bg.state::<AppState>();
+                            if let Err(err) = save_window_settings_with_geometry(
+                                &st,
+                                apply_geometry,
+                                |_| Ok(()),
+                            ) {
+                                eprintln!("Window settings save failed: {err}");
+                            }
+                            app_bg.exit(0);
+                        });
                     }
                     _ => {}
                 })
@@ -304,6 +366,7 @@ pub fn run() {
             //    on the first Japanese song that actually requires furigana generation,
             //    keeping idle RAM low when playing already-saved or non-Japanese tracks!
 
+            commands::start_song_broadcaster(handle.clone());
             playback_sync::start(handle.clone());
             library_watcher::start(handle)?;
 

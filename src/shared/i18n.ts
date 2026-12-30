@@ -62,7 +62,6 @@ export interface Messages {
   offsetPendingHint: string;
   switchToViewingBtn: string;
   switchToEditBtn: string;
-  switchToEditShort: string;
   viewingMainLabel: string;
   viewingMainSizeTitle: string;
   viewingTransSizeTitle: string;
@@ -89,7 +88,6 @@ export interface Messages {
   rubyNeedsFixBadge: string;
   matchingBadge: string;
   openSongFolderTitle: string;
-  lyricsFolderBtn: string;
   uiZoomTooltip: string;
   uiZoomResetTooltip: string;
   overlayToggleTitle: string;
@@ -217,8 +215,6 @@ export interface Messages {
   unmarkNoLyricsBtn: string;
   noLyricsBadge: string;
   lyricTypeNoLyrics: string;
-  noLyricsBannerTitle: string;
-  noLyricsBannerDesc: string;
   toastMarkedNoLyrics: string;
   toastUnmarkedNoLyrics: string;
   toastNoLyricsFailed: string;
@@ -348,8 +344,6 @@ export interface Messages {
   toastSwitchedSource: string;
   toastFetchFailed: string;
   toastPasteLrcFirst: string;
-  toastQrcDecrypted: string;
-  toastQrcDecryptFailed: string;
   toastImported: string;
   toastImportFailed: string;
   toastSavedRaw: string;

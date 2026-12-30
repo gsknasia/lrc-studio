@@ -405,3 +405,134 @@ fn cross_source_feat_and_release_suffix_matching() {
         Some("https://p2.music.126.net/show/1.jpg?param=300y300")
     );
 }
+
+#[test]
+fn second_pass_audit_matching_regressions() {
+    use super::{
+        artist::{artist_match_ratio, artist_token_matches, extract_artist_tokens},
+        gate::MIN_AUTO_TITLE_SIM,
+        scoring::{score_candidate, title_similarity},
+    };
+
+    // H2: `same_recording` strips bilingual parenthetical translations appended by QQ Music.
+    let mut ncm_jp = result("ノンブレス・オブリージュ", "ピノキオピー", 108.);
+    ncm_jp.source = "netease".into();
+    let mut qq_jp = result(
+        "ノンブレス・オブリージュ (无呼吸义务Non-breath oblige)",
+        "ピノキオピー",
+        106.,
+    );
+    qq_jp.source = "qqmusic".into();
+    let unified = select_recording(&[&ncm_jp, &qq_jp])
+        .expect("QQ bilingual trailing paren must unify with NetEase recording");
+    assert_eq!(unified.len(), 2);
+
+    // H3: `extract_artist_tokens` splits `feat.` / `ft.` / `prod.` inside artist credits.
+    assert_eq!(
+        extract_artist_tokens("米津玄師 feat. 菅田将暉", ""),
+        vec!["米津玄師".to_string(), "菅田将暉".to_string()]
+    );
+    assert_eq!(
+        extract_artist_tokens("Artist (feat. Guest A / Guest B)", ""),
+        vec!["Artist".to_string(), "Guest A".to_string(), "Guest B".to_string()]
+    );
+    let ratio = artist_match_ratio("米津玄師 feat. 菅田将暉", "灰色と青", "米津玄師", "灰色と青", &[]);
+    assert_eq!(ratio, Some(0.5));
+    let feat_score = score_candidate(
+        "灰色と青",
+        "米津玄師 feat. 菅田将暉",
+        "BOOTLEG",
+        212_000,
+        "灰色と青",
+        "米津玄師",
+        "BOOTLEG",
+        212_000,
+        true,
+    );
+    assert!(feat_score >= 100.0, "expected strong score without -55 penalty, got {feat_score}");
+
+    // H4: order-sensitive title similarity rejects anagrams, numbered sequels & short substrings.
+    for (a, b) in [
+        ("Heart", "Earth"),
+        ("Part 1", "Part 2"),
+        ("Night", "Light"),
+        ("Rain", "Pain"),
+        ("花", "花火"),
+        ("Run", "Runner"),
+        ("Song", "Song 2"),
+    ] {
+        let sim = title_similarity(a, b);
+        assert!(
+            sim < MIN_AUTO_TITLE_SIM,
+            "expected {a:?} vs {b:?} < {MIN_AUTO_TITLE_SIM}, got {sim}"
+        );
+    }
+    assert!(title_similarity("夜に駆ける", "夜にかける") >= MIN_AUTO_TITLE_SIM);
+    assert!(title_similarity("Color", "Colour") >= MIN_AUTO_TITLE_SIM);
+    assert!(title_similarity("ノンブレス・オブリージュ (无呼吸义务)", "ノンブレス・オブリージュ") >= 0.99);
+
+    // M12: `(feat. DJ Snake)` must not trigger false `dj` version conflict.
+    assert!(versions_agree(
+        "Turn Down for What",
+        "Turn Down for What (feat. DJ Snake)",
+        213_000,
+        213_000
+    ));
+    assert!(!versions_agree(
+        "Turn Down for What",
+        "Turn Down for What (DJ Mix)",
+        213_000,
+        213_000
+    ));
+
+    // M13: leading `FT` band names stay intact; 1-word names don't match distinct multi-word artists.
+    assert_eq!(lead_agreement("FT Island", "FT Island", &[]), Some(true));
+    assert_eq!(lead_agreement("FT Island", "Other", &[]), Some(false));
+    assert!(!artist_token_matches("Queen", "Queen Bee"));
+    assert!(!artist_token_matches("Drake", "Nick Drake"));
+    assert!(artist_token_matches("Beatles", "The Beatles"));
+    assert!(artist_token_matches("Tiesto", "DJ Tiesto"));
+
+    // Low #1: `album_cover` treats NetEase CDN shards (`p1`/`p2`) as the same artwork.
+    let mut s1 = result("Echo", "Alice", 102.);
+    s1.album = "Echo".into();
+    s1.cover_url = Some("https://p1.music.126.net/abc/123.jpg?param=300y300".into());
+    let mut s2 = s1.clone();
+    s2.cover_url = Some("https://p2.music.126.net/abc/123.jpg?param=300y300".into());
+    assert!(
+        super::decision::album_cover(&[s1, s2], "netease", "Echo", "Alice", "Echo", 180_000)
+            .is_some()
+    );
+
+    // Third-pass regressions:
+    // 1. Multi-byte UTF-8 punctuation in ASCII titles must never panic in word-boundary matching.
+    assert!(title_similarity("（Run）", "a（Run）b") >= 0.75);
+    assert!(title_similarity("【Love】", "x【Love】y") >= 0.75);
+    assert!(title_similarity("Don't Stop", "Dont Stop Believin'") >= 0.75);
+
+    // 2. `same_recording` must NOT collapse distinct non-version parentheticals or numbered parts.
+    let part1 = result("Song (Part 1)", "Alice", 102.);
+    let part2 = result("Song (Part 2)", "Alice", 101.);
+    assert!(select_recording(&[&part1, &part2]).is_none());
+
+    let opening = result("Theme (Opening)", "Alice", 102.);
+    let ending = result("Theme (Ending)", "Alice", 100.);
+    assert!(select_recording(&[&opening, &ending]).is_none());
+
+    let bare_song = result("Song", "Alice", 102.);
+    assert!(select_recording(&[&bare_song, &part2]).is_none());
+}
+
+#[test]
+fn shared_alias_does_not_merge_distinct_parts() {
+    for (left, right, alias) in [
+        ("Song (Part 1)", "Song (Part 2)", "Song"),
+        ("Theme (Opening)", "Theme (Ending)", "Theme"),
+    ] {
+        let mut a = result(left, "AIKA", 95.);
+        let mut b = result(right, "AIKA", 94.);
+        a.title_aliases.push(alias.into());
+        b.title_aliases.push(alias.into());
+        assert!(select_recording(&[&a, &b]).is_none());
+    }
+}

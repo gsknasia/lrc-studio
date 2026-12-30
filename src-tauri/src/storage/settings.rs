@@ -134,12 +134,17 @@ fn parse_settings(text: &str, defaults: &AppSettings) -> Option<AppSettings> {
     Some(parsed)
 }
 
+use std::sync::Mutex;
+
+/// Dedicated lock for `settings.json` writes so full-library scans/resets on
+/// `transaction::WRITER` never stall settings persistence or UI controls.
+static SETTINGS_WRITER: Mutex<()> = Mutex::new(());
+
 pub fn save_settings(data_root: &Path, settings: &AppSettings) -> Result<(), String> {
     fs::create_dir_all(data_root).map_err(|e| format!("创建配置目录失败: {e}"))?;
     let settings_path = data_root.join("settings.json");
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&settings.lyrics_dir).map_err(|e| e.to_string())?;
-    let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
     super::ensure_regular(&settings_path)?;
     match fs::read(&settings_path) {
         Ok(raw) if std::str::from_utf8(&raw).ok().and_then(|s| parse_settings(s, settings)).is_none() => {

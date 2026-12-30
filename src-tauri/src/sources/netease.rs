@@ -284,25 +284,48 @@ pub async fn fetch_lyrics(
         .pointer("/lrc/lyric")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let tlyric = companion(&val, "/ytlrc/lyric", "/tlyric/lyric");
-    let romalrc = companion(&val, "/yromalrc/lyric", "/romalrc/lyric");
 
     let (mut lines, lyric_type, source_label, offset_ms) = if !yrc.trim().is_empty() {
         let parsed = parse_yrc_content(yrc);
-        if !parsed.is_empty() {
+        let yrc_valid =
+            !parsed.is_empty() && crate::model::lrc::has_valid_timeline(&parsed);
+        if yrc_valid {
             (
                 parsed,
                 LyricType::Verbatim,
                 "netease-yrc".to_string(),
                 extract_lrc_offset_ms(yrc),
             )
-        } else {
+        } else if !lrc.trim().is_empty() {
             let p = parse_lrc(lrc);
+            if !p.lines.is_empty() && crate::model::lrc::has_valid_timeline(&p.lines) {
+                (
+                    p.lines,
+                    p.lyric_type.unwrap_or(LyricType::Line),
+                    "netease-lrc".to_string(),
+                    p.offset_ms,
+                )
+            } else if !parsed.is_empty() {
+                (
+                    parsed,
+                    LyricType::Verbatim,
+                    "netease-yrc".to_string(),
+                    extract_lrc_offset_ms(yrc),
+                )
+            } else {
+                (
+                    p.lines,
+                    p.lyric_type.unwrap_or(LyricType::Line),
+                    "netease-lrc".to_string(),
+                    p.offset_ms,
+                )
+            }
+        } else {
             (
-                p.lines,
-                p.lyric_type.unwrap_or(LyricType::Line),
-                "netease-lrc".to_string(),
-                p.offset_ms,
+                parsed,
+                LyricType::Verbatim,
+                "netease-yrc".to_string(),
+                extract_lrc_offset_ms(yrc),
             )
         }
     } else if !lrc.trim().is_empty() {
@@ -320,6 +343,18 @@ pub async fn fetch_lyrics(
     if lines.is_empty() {
         return Err("网易云歌词解析结果为空".to_string());
     }
+
+    let (tlyric, romalrc) = if source_label == "netease-yrc" {
+        (
+            companion(&val, "/ytlrc/lyric", "/tlyric/lyric"),
+            companion(&val, "/yromalrc/lyric", "/romalrc/lyric"),
+        )
+    } else {
+        (
+            companion(&val, "/tlyric/lyric", "/ytlrc/lyric"),
+            companion(&val, "/romalrc/lyric", "/yromalrc/lyric"),
+        )
+    };
 
     if !tlyric.trim().is_empty() {
         let pairs = parse_companion_lrc(tlyric);

@@ -10,8 +10,50 @@ pub(super) static ALLOCATOR: Mutex<()> = Mutex::new(());
 pub(crate) static WRITER: Mutex<()> = Mutex::new(());
 
 #[cfg(windows)]
+fn build_win32_find_query(normalized_wide: &[u16]) -> Option<Vec<u16>> {
+    let mut wide: Vec<u16> = normalized_wide
+        .iter()
+        .map(|&ch| if ch == b'/' as u16 { b'\\' as u16 } else { ch })
+        .collect();
+    while wide.last() == Some(&(b'\\' as u16)) {
+        wide.pop();
+    }
+    if wide.is_empty() || wide.last() == Some(&(b':' as u16)) {
+        return None;
+    }
+    let backslash = b'\\' as u16;
+    let qmark = b'?' as u16;
+    let dot = b'.' as u16;
+    let already_prefixed = wide.starts_with(&[backslash, backslash, qmark, backslash])
+        || wide.starts_with(&[backslash, backslash, dot, backslash]);
+    let mut query = if !already_prefixed && wide.len() >= 248 {
+        if wide.starts_with(&[backslash, backslash]) {
+            // UNC path `\\server\share\...` -> `\\?\UNC\server\share\...`
+            let mut out = Vec::with_capacity(wide.len() + 7);
+            out.extend_from_slice(&[
+                backslash, backslash, qmark, backslash, b'U' as u16, b'N' as u16, b'C' as u16,
+                backslash,
+            ]);
+            out.extend_from_slice(&wide[2..]);
+            out
+        } else if wide.len() >= 3 && wide[1] == b':' as u16 && wide[2] == backslash {
+            // Drive path `X:\...` -> `\\?\X:\...`
+            let mut out = Vec::with_capacity(wide.len() + 5);
+            out.extend_from_slice(&[backslash, backslash, qmark, backslash]);
+            out.extend_from_slice(&wide);
+            out
+        } else {
+            wide
+        }
+    } else {
+        wide
+    };
+    query.push(0);
+    Some(query)
+}
+
+#[cfg(windows)]
 fn is_windows_name_surrogate_reparse_point(path: &Path) -> bool {
-    use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
     #[repr(C)]
@@ -34,35 +76,84 @@ fn is_windows_name_surrogate_reparse_point(path: &Path) -> bool {
     }
 
     extern "system" {
+        fn GetFullPathNameW(
+            file_name: *const u16,
+            buffer_length: u32,
+            buffer: *mut u16,
+            file_part: *mut *mut u16,
+        ) -> u32;
         fn FindFirstFileW(file_name: *const u16, find_file_data: *mut Win32FindDataW) -> isize;
         fn FindClose(handle: isize) -> i32;
     }
 
-    // `FindFirstFileW` rejects trailing directory separators (except drive roots).
-    let raw = path.as_os_str();
-    let trimmed_str = raw.to_string_lossy();
-    let stripped = trimmed_str.trim_end_matches(['\\', '/']);
-    let query: Vec<u16> = if stripped.is_empty() || stripped.ends_with(':') {
+    let raw_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw_wide.is_empty() {
         return false;
+    }
+    let backslash = b'\\' as u16;
+    let qmark = b'?' as u16;
+    let dot = b'.' as u16;
+    let already_prefixed = raw_wide.starts_with(&[backslash, backslash, qmark, backslash])
+        || raw_wide.starts_with(&[backslash, backslash, dot, backslash]);
+
+    // Normalize `/`, `.`, `..`, and relative paths via `GetFullPathNameW` (which does NOT
+    // traverse symlinks or reparse points) before optionally adding `\\?\` / `\\?\UNC\`.
+    let normalized = if already_prefixed {
+        raw_wide
     } else {
-        OsStr::new(stripped).encode_wide().chain(Some(0)).collect()
+        let mut input = raw_wide.clone();
+        input.push(0);
+        let mut buf = vec![0u16; 512];
+        let mut len = unsafe {
+            GetFullPathNameW(
+                input.as_ptr(),
+                buf.len() as u32,
+                buf.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        } as usize;
+        if len > buf.len() {
+            buf.resize(len, 0);
+            len = unsafe {
+                GetFullPathNameW(
+                    input.as_ptr(),
+                    buf.len() as u32,
+                    buf.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            } as usize;
+        }
+        if len > 0 && len < buf.len() {
+            buf.truncate(len);
+            buf
+        } else {
+            raw_wide
+        }
+    };
+
+    let Some(query) = build_win32_find_query(&normalized) else {
+        return false;
     };
 
     unsafe {
         let mut data: Win32FindDataW = std::mem::zeroed();
         let handle = FindFirstFileW(query.as_ptr(), &mut data);
         if handle == -1 {
-            return false;
+            // Caller already verified `FILE_ATTRIBUTE_REPARSE_POINT` is set.
+            // Fail closed when the reparse tag cannot be inspected.
+            return true;
         }
         FindClose(handle);
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const IO_REPARSE_TAG_SURROGATE: u32 = 0x2000_0000;
         const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
         const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
         (data.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            && matches!(
-                data.reserved0,
-                IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
-            )
+            && ((data.reserved0 & IO_REPARSE_TAG_SURROGATE) != 0
+                || matches!(
+                    data.reserved0,
+                    IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+                ))
     }
 }
 
@@ -323,5 +414,42 @@ pub(super) fn clean_abandoned_stages(dir: &Path) {
         if md.is_file() && !linked(&entry.path(), &md) && age.as_secs() > 7 * 86400 {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win32_path_tests {
+    use super::build_win32_find_query;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsString::from(s).encode_wide().collect()
+    }
+    fn from_wide_nul(w: &[u16]) -> String {
+        let trimmed = w.strip_suffix(&[0]).unwrap_or(w);
+        OsString::from_wide(trimmed).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn long_drive_unc_and_slash_paths_format_extended_win32_queries() {
+        let pad = "a".repeat(250);
+        let long_drive = format!("C:/Users/test/{pad}/");
+        let q_drive = build_win32_find_query(&to_wide(&long_drive)).unwrap();
+        assert_eq!(from_wide_nul(&q_drive), format!(r"\\?\C:\Users\test\{pad}"));
+
+        let long_unc = format!(r"\\server\share\{pad}");
+        let q_unc = build_win32_find_query(&to_wide(&long_unc)).unwrap();
+        assert_eq!(from_wide_nul(&q_unc), format!(r"\\?\UNC\server\share\{pad}"));
+
+        let already = format!(r"\\?\C:\{pad}");
+        let q_already = build_win32_find_query(&to_wide(&already)).unwrap();
+        assert_eq!(from_wide_nul(&q_already), already);
+
+        let device = format!(r"\\.\pipe\{pad}");
+        let q_dev = build_win32_find_query(&to_wide(&device)).unwrap();
+        assert_eq!(from_wide_nul(&q_dev), device);
+
+        assert!(build_win32_find_query(&to_wide(r"C:\")).is_none());
     }
 }

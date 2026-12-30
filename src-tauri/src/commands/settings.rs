@@ -121,7 +121,13 @@ fn validate_lyrics_dir(raw: &str) -> Result<(), String> {
     {
         return Err("Choose an absolute lyrics directory, not a drive root".into());
     }
+    if dir.exists() && !crate::storage::transaction::safe_dir(dir) {
+        return Err("Lyrics directory cannot be a symlink or junction".into());
+    }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if !crate::storage::transaction::safe_dir(dir) {
+        return Err("Lyrics directory cannot be a symlink or junction".into());
+    }
     let canon = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
     if canon.parent().is_none() {
         return Err("Choose an absolute lyrics directory, not a drive root".into());
@@ -164,7 +170,7 @@ pub fn list_gpu_adapters() -> Vec<GpuAdapterInfo> {
     crate::gpu::list_gpu_adapters()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn restart_app(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -183,7 +189,11 @@ pub fn restart_app(
 pub fn get_initial_state(state: State<'_, AppState>) -> InitialStatePayload {
     let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut player = state.player.snapshot();
-    let current_song = state.current_song.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (current_song, fetch_status) = {
+        let song = state.current_song.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let status = state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (song, status)
+    };
     player.duration_ms = fallback_duration_ms(
         player.connected,
         &player.title,
@@ -192,7 +202,6 @@ pub fn get_initial_state(state: State<'_, AppState>) -> InitialStatePayload {
         player.duration_ms,
         current_song.as_ref(),
     );
-    let fetch_status = state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let local_songs = list_local_songs(Path::new(&settings.lyrics_dir));
     InitialStatePayload {
         settings,
@@ -215,7 +224,6 @@ pub fn update_settings(
     base_settings: Option<AppSettings>,
     new_settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
     let initial_live = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let preview = merge_settings_patch(&initial_live, base_settings.as_ref(), &new_settings);
     let want_dir_change = initial_live.lyrics_dir != preview.lyrics_dir;
@@ -223,37 +231,35 @@ pub fn update_settings(
         validate_lyrics_dir(&preview.lyrics_dir)?;
     }
 
-    // Read live geometry outside `state.settings` lock. Never move the overlay before persistence succeeds.
-    let apply_geo = read_geometry(&app);
-
-    let (shortcut_changed, want_shortcut, prev_shortcut) = {
-        let live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-        let candidate = merge_settings_patch(&live, base_settings.as_ref(), &new_settings);
-        (
-            live.global_shortcut_enabled != candidate.global_shortcut_enabled,
-            candidate.global_shortcut_enabled,
-            live.global_shortcut_enabled,
-        )
-    };
+    let shortcut_changed =
+        initial_live.global_shortcut_enabled != preview.global_shortcut_enabled;
+    let want_shortcut = preview.global_shortcut_enabled;
+    let prev_shortcut = initial_live.global_shortcut_enabled;
+    // Perform UI/OS shortcut registration & window geometry reads completely OUTSIDE
+    // `state.settings_update` so worker threads never block on the Win32 main UI thread
+    // while holding `settings_update`.
     if shortcut_changed {
         apply_global_shortcut(&app, want_shortcut)?;
     }
+    let apply_geo = read_geometry(&app);
 
-    let (saved, directory_changed, language_changed, pin_changed) = {
-        let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-        let mut candidate = merge_settings_patch(&live, base_settings.as_ref(), &new_settings);
+    let persist_outcome = {
+        let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
+        let live_snapshot = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut candidate = merge_settings_patch(&live_snapshot, base_settings.as_ref(), &new_settings);
         apply_geo(&mut candidate);
         if shortcut_changed {
             candidate.global_shortcut_enabled = want_shortcut;
         }
-        let dir_changed = live.lyrics_dir != candidate.lyrics_dir;
-        let startup_changed = live.auto_start != candidate.auto_start;
-        let prev_auto_start = live.auto_start;
-        let lang_changed = live.language != candidate.language;
-        let pinned_changed = live.overlay.position_mode != candidate.overlay.position_mode
-            || live.overlay.bottom_margin != candidate.overlay.bottom_margin;
+        let directory_changed = live_snapshot.lyrics_dir != candidate.lyrics_dir;
+        let startup_changed = live_snapshot.auto_start != candidate.auto_start;
+        let prev_auto_start = live_snapshot.auto_start;
+        let language_changed = live_snapshot.language != candidate.language;
+        let pin_changed = live_snapshot.overlay.position_mode != candidate.overlay.position_mode
+            || live_snapshot.overlay.bottom_margin != candidate.overlay.bottom_margin;
 
-        let persist = || -> Result<(), String> {
+        // Run Windows Registry and disk persistence completely OUTSIDE `state.settings` lock.
+        let res = (|| -> Result<(), String> {
             if startup_changed {
                 apply_auto_start(candidate.auto_start)?;
             }
@@ -266,10 +272,21 @@ pub fn update_settings(
                 return Err(err);
             }
             Ok(())
-        };
+        })();
 
-        if let Err(err) = persist() {
-            drop(live);
+        match res {
+            Ok(()) => {
+                let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+                *live = candidate.clone();
+                Ok((candidate, directory_changed, language_changed, pin_changed))
+            }
+            Err(err) => Err(err),
+        }
+    };
+
+    let (saved, directory_changed, language_changed, pin_changed) = match persist_outcome {
+        Ok(tuple) => tuple,
+        Err(err) => {
             if shortcut_changed {
                 if let Err(rb) = apply_global_shortcut(&app, prev_shortcut) {
                     eprintln!("Global shortcut rollback failed: {rb}");
@@ -277,10 +294,8 @@ pub fn update_settings(
             }
             return Err(err);
         }
-
-        *live = candidate.clone();
-        (candidate, dir_changed, lang_changed, pinned_changed)
     };
+
 
     state
         .player
@@ -309,9 +324,8 @@ pub fn update_settings(
         state
             .track_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "idle".into();
-        emit_ui(&app, "song-status", "idle");
-        crate::commands::broadcast_library_and_song(&app, &state, None);
+        crate::commands::set_song_and_status(&state, "idle", None);
+        crate::commands::refresh_library(&app);
         *state
             .last_loaded_track_key
             .lock()
@@ -321,7 +335,7 @@ pub fn update_settings(
     Ok(saved)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn toggle_overlay_lock(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
     let updated = save_window_settings(&app, &state, |next| {
         next.overlay.locked = !next.overlay.locked;
@@ -332,7 +346,7 @@ pub fn toggle_overlay_lock(app: AppHandle, state: State<'_, AppState>) -> Result
     Ok(updated.overlay.locked)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn toggle_overlay_visible(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
     set_overlay_visibility(app, state, None)
 }

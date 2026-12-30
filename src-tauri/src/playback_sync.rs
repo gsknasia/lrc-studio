@@ -226,16 +226,21 @@ pub fn start(tick_handle: tauri::AppHandle) {
             } else {
                 pending_track = None;
                 let reset_loading = {
+                    let _current = state
+                        .current_song
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let mut st = state.fetch_status.lock().unwrap_or_else(|e| e.into_inner());
                     if st.as_str() == "loading" {
                         *st = "idle".to_string();
+                        state.song_broadcast.seq.fetch_add(1, Ordering::SeqCst);
                         true
                     } else {
                         false
                     }
                 };
                 if reset_loading {
-                    commands::emit_ui(&tick_handle, "song-status", "idle");
+                    state.song_broadcast.notify.notify_one();
                 }
             }
         }

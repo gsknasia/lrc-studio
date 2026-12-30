@@ -7,7 +7,8 @@ use super::{
 };
 use crate::model::lrc::{
     apply_ruby_lrc_strict, merge_companion_lines, parse_companion_lrc, parse_lrc,
-    serialize_companion_lrc, serialize_elrc, serialize_ruby_lrc,
+    parse_ruby_companion_lrc, patch_single_line_ruby_lrc, serialize_companion_lrc, serialize_elrc,
+    serialize_ruby_lrc,
 };
 use crate::model::{
     LoadedSong, LyricLine, LyricType, RawFilesPresent, RubyValidationStatus, SongMeta,
@@ -42,15 +43,18 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
             return Err("No valid lyric lines".into());
         }
         updated_offset = Some((orig_parsed.offset_ms, parsed.offset_ms, parsed.lyric_type));
+    } else if path.ends_with(RUBY_FILE) {
+        let pairs = parse_ruby_companion_lrc(content);
+        if pairs.is_empty() {
+            return Err("No timestamped text".into());
+        }
+        for (_, text) in pairs {
+            crate::model::lrc::parse_inline_ruby_expr(&text)?;
+        }
     } else {
         let pairs = parse_companion_lrc(content);
         if pairs.is_empty() {
             return Err("No timestamped text".into());
-        }
-        if path.ends_with(RUBY_FILE) {
-            for (_, text) in pairs {
-                crate::model::lrc::parse_inline_ruby_expr(&text)?;
-            }
         }
     }
     let _guard = transaction::WRITER
@@ -357,6 +361,24 @@ pub fn save_bundle(
 pub fn save_ruby_file(folder: &Path, lines: &[LyricLine]) -> Result<(), String> {
     let content = serialize_ruby_lrc(lines);
     atomic_write(folder.join(RUBY_FILE), content).map_err(|e| format!("写入 ruby.lrc 失败: {e}"))
+}
+
+/// Update ONLY `line_index` inside an existing `ruby.lrc` atomically under `WRITER`, preserving
+/// all other lines (including lines with unresolved `Mismatch` status).
+pub fn save_single_line_ruby_file(
+    folder: &Path,
+    lines: &[LyricLine],
+    line_index: usize,
+) -> Result<(), String> {
+    let ruby_path = folder.join(RUBY_FILE);
+    let _guard = transaction::WRITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    transaction::recover(folder).map_err(|e| e.to_string())?;
+    let existing = read_optional(&ruby_path)?;
+    let content = patch_single_line_ruby_lrc(existing.as_deref(), lines, line_index);
+    transaction::commit(&[(ruby_path, content.as_bytes())])
+        .map_err(|e| format!("写入 ruby.lrc 失败: {e}"))
 }
 
 /// Write only `roma.lrc` for a song folder.

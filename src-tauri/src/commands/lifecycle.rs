@@ -12,6 +12,7 @@ use tauri::{AppHandle, Manager};
 pub struct WindowLifecycle {
     hidden: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
+    geometry_revision: Arc<AtomicU64>,
     moved: Arc<Mutex<Option<Instant>>>,
     flushing: Arc<AtomicBool>,
 }
@@ -25,12 +26,14 @@ impl WindowLifecycle {
     pub fn current(&self, id: u64) -> bool {
         self.epoch.load(Ordering::SeqCst) == id
     }
+    pub fn geometry_revision(&self) -> u64 {
+        self.geometry_revision.load(Ordering::SeqCst)
+    }
     pub fn geometry_changed(&self) {
+        self.geometry_revision.fetch_add(1, Ordering::SeqCst);
         *self.moved.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
-    pub fn clear_pending_geometry(&self) {
-        *self.moved.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
+    // Only the debounced writer consumes pending changes. Other saves may have older snapshots.
     fn take_due(&self, now: Instant) -> bool {
         let mut last = self.moved.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(500)) {
@@ -64,8 +67,10 @@ pub fn flush_geometry_if_due(app: &AppHandle) {
         }
         let _reset = Reset(lifecycle.flushing.clone());
         let state = handle.state::<AppState>();
+        // Query live overlay geometry BEFORE locking `state.settings_update` to prevent AB-BA
+        // deadlocks with the Win32 main UI thread.
         let apply_geometry = read_geometry(&handle);
-        let mut settings = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
         if lifecycle
             .moved
             .lock()
@@ -74,10 +79,13 @@ pub fn flush_geometry_if_due(app: &AppHandle) {
         {
             return;
         }
-        let mut next = settings.clone();
+        let mut next = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         apply_geometry(&mut next);
+        // Write settings.json outside `state.settings` lock so `playback_sync` never blocks.
         match crate::storage::save_settings(&state.data_root, &next) {
-            Ok(()) => *settings = next,
+            Ok(()) => {
+                *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
+            }
             Err(err) => eprintln!("Overlay geometry save failed: {err}"),
         }
     });
@@ -147,4 +155,15 @@ mod tests {
         assert!(s.take_due(t + Duration::from_millis(900)));
         assert!(!s.take_due(t + Duration::from_secs(2)));
     }
+}
+
+#[test]
+fn later_geometry_survives_an_older_snapshot() {
+    let lifecycle = WindowLifecycle::default();
+    lifecycle.geometry_changed();
+    let snapshot = lifecycle.geometry_revision();
+    lifecycle.geometry_changed();
+    assert_ne!(snapshot, lifecycle.geometry_revision());
+    assert!(lifecycle.take_due(Instant::now() + Duration::from_secs(1)));
+    assert_ne!(snapshot, lifecycle.geometry_revision());
 }

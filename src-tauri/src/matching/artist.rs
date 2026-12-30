@@ -38,16 +38,50 @@ pub fn is_generic_artist_placeholder(token: &str) -> bool {
     )
 }
 
-fn strip_guest_suffix(artist: &str) -> &str {
+fn guest_marker_re() -> &'static Regex {
     static GUEST: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"(?i)(?:feat(?:uring)?|ft|prod)\.?\s+").unwrap());
-    for m in GUEST.find_iter(artist) {
-        let prev = artist[..m.start()].chars().next_back();
-        if prev.is_none_or(|c| !c.is_ascii_alphanumeric()) {
-            return &artist[..m.start()];
+    &GUEST
+}
+
+fn find_guest_split(s: &str) -> Option<(usize, usize)> {
+    for m in guest_marker_re().find_iter(s) {
+        if m.start() == 0 {
+            continue;
+        }
+        let head = &s[..m.start()];
+        let prev = head.chars().next_back();
+        let has_head = !head
+            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '（' | '【'))
+            .is_empty();
+        if has_head && prev.is_none_or(|c| !c.is_ascii_alphanumeric()) {
+            return Some((m.start(), m.end()));
         }
     }
-    artist
+    None
+}
+
+fn strip_guest_suffix(artist: &str) -> &str {
+    match find_guest_split(artist) {
+        Some((start, _)) => &artist[..start],
+        None => artist,
+    }
+}
+
+fn split_artist_with_guests(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = s.trim();
+    while let Some((start, end)) = find_guest_split(rest) {
+        let head = rest[..start].trim();
+        if !head.is_empty() {
+            out.push(head);
+        }
+        rest = rest[end..].trim();
+    }
+    if !rest.is_empty() {
+        out.push(rest);
+    }
+    out
 }
 
 fn split_outside_parens(s: &str) -> Vec<&str> {
@@ -78,26 +112,44 @@ pub fn extract_artist_tokens(artist: &str, title: &str) -> Vec<String> {
         Regex::new(r"(?i)(?:feat\.?|ft\.?|featuring|prod\.?)\s+([^)\]）】]+)").unwrap()
     });
 
+    static LEADING_GUEST_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:feat(?:uring)?|ft|prod)\.?\s+").unwrap()
+    });
+
     let mut raw_parts: Vec<String> = Vec::new();
     for part in split_outside_parens(artist) {
         let stripped = PAREN_RE.replace_all(part, "");
-        let t = stripped.trim();
-        if !t.is_empty() && !is_generic_artist_placeholder(t) {
-            raw_parts.push(t.to_string());
+        for seg in split_artist_with_guests(&stripped) {
+            let t = seg.trim();
+            if !t.is_empty() && !is_generic_artist_placeholder(t) {
+                raw_parts.push(t.to_string());
+            }
         }
         for cap in PAREN_RE.find_iter(part) {
             let inner = cap
                 .as_str()
                 .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '（' | '）' | '【' | '】'))
                 .trim();
-            if !inner.is_empty()
-                && !inner.to_ascii_lowercase().starts_with("cv")
-                && !is_generic_artist_placeholder(inner)
-            {
+            if inner.is_empty() || inner.to_ascii_lowercase().starts_with("cv") {
+                continue;
+            }
+            if let Some(m) = LEADING_GUEST_RE.find(inner) {
+                let guest_tail = inner[m.end()..].trim();
+                for sub in guest_tail.split(['/', '、', '&', ',', ';', '×']) {
+                    for seg in split_artist_with_guests(sub) {
+                        let t = seg.trim();
+                        if !t.is_empty() && !is_generic_artist_placeholder(t) {
+                            raw_parts.push(t.to_string());
+                        }
+                    }
+                }
+            } else if !is_generic_artist_placeholder(inner) {
                 for alias in inner.split(['/', '、', ';']) {
-                    let alias = alias.trim();
-                    if !alias.is_empty() && !is_generic_artist_placeholder(alias) {
-                        raw_parts.push(alias.to_string());
+                    for seg in split_artist_with_guests(alias) {
+                        let alias = seg.trim();
+                        if !alias.is_empty() && !is_generic_artist_placeholder(alias) {
+                            raw_parts.push(alias.to_string());
+                        }
                     }
                 }
             }
@@ -135,11 +187,31 @@ fn ascii_words(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_word_subsequence(shorter: &[String], longer: &[String]) -> bool {
+fn is_artist_modifier_word(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "dj"
+            | "mc"
+            | "mr"
+            | "ms"
+            | "dr"
+            | "official"
+            | "music"
+            | "band"
+            | "project"
+            | "records"
+            | "sound"
+            | "orchestra"
+            | "ensemble"
+    )
+}
+
+fn word_subsequence_start(shorter: &[String], longer: &[String]) -> Option<usize> {
     if shorter.is_empty() || shorter.len() > longer.len() {
-        return false;
+        return None;
     }
-    longer.windows(shorter.len()).any(|win| win == shorter)
+    longer.windows(shorter.len()).position(|win| win == shorter)
 }
 
 /// Strictly compare two individual artist tokens.
@@ -173,7 +245,9 @@ pub fn artist_token_matches(expected: &str, cand: &str) -> bool {
                 return true;
             }
         }
-        // Whole-word subsequence only (never mid-word like "aika" inside "maika")
+        // Whole-word subsequence only (never mid-word like "aika" inside "maika").
+        // For single-word names (e.g. "Queen" vs "Queen Bee", "Drake" vs "Nick Drake"),
+        // only allow matching when every extra word is a generic artist modifier ("the", "dj", etc.).
         let (shorter, longer) = if ew.len() <= cw.len() {
             (&ew, &cw)
         } else {
@@ -181,9 +255,23 @@ pub fn artist_token_matches(expected: &str, cand: &str) -> bool {
         };
         let min_chars = ek.len().min(ck.len());
         let max_chars = ek.len().max(ck.len());
-        return min_chars >= 4
-            && (min_chars as f64) / (max_chars as f64) >= 0.55
-            && is_word_subsequence(shorter, longer);
+        if min_chars < 4 || (min_chars as f64) / (max_chars as f64) < 0.55 {
+            return false;
+        }
+        let Some(pos) = word_subsequence_start(shorter, longer) else {
+            return false;
+        };
+        if shorter.len() == 1 {
+            if is_artist_modifier_word(&shorter[0]) {
+                return false;
+            }
+            let extras_ok = longer[..pos]
+                .iter()
+                .chain(&longer[pos + 1..])
+                .all(|w| is_artist_modifier_word(w));
+            return extras_ok;
+        }
+        return true;
     }
 
     // Non-ASCII aliases must match an entire normalized token.
@@ -233,16 +321,16 @@ pub fn artist_match_ratio(
 /// Guest credits in the title or after "feat." are not evidence of a matching lead.
 fn leads(artist: &str) -> Vec<String> {
     let primary = strip_guest_suffix(artist);
-    extract_artist_tokens(primary.trim_end_matches([' ', '(', '（']), "")
+    extract_artist_tokens(primary.trim_end_matches([' ', '(', '（', '[', '【']), "")
 }
 
 /// Split lead artists into collaborator groups where parenthesized aliases belong
 /// to the same collaborator, deduplicating repeated collaborator groups.
 fn lead_groups(artist: &str) -> Vec<Vec<String>> {
-    let primary = strip_guest_suffix(artist).trim_end_matches([' ', '(', '（']);
+    let primary = strip_guest_suffix(artist).trim_end_matches([' ', '(', '（', '[', '【']);
     let mut groups: Vec<Vec<String>> = Vec::new();
     for part in split_outside_parens(primary) {
-        let tokens = extract_artist_tokens(part.trim_end_matches([' ', '(', '（']), "");
+        let tokens = extract_artist_tokens(part.trim_end_matches([' ', '(', '（', '[', '【']), "");
         if tokens.is_empty() {
             continue;
         }

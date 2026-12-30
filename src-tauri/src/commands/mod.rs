@@ -90,6 +90,22 @@ use crate::model::{AppSettings, LoadedSong, PlayerSnapshot, SongMeta};
 use crate::player::PlayerMonitor;
 use crate::storage::load_song_from_folder;
 
+pub struct SongBroadcastState {
+    pub seq: AtomicU64,
+    pub main_resync_epoch: AtomicU64,
+    pub notify: tokio::sync::Notify,
+}
+
+impl Default for SongBroadcastState {
+    fn default() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            main_resync_epoch: AtomicU64::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
 pub struct AppState {
     pub data_root: PathBuf,
     pub settings: Mutex<AppSettings>,
@@ -99,10 +115,12 @@ pub struct AppState {
     pub last_loaded_track_key: Mutex<crate::player::RecordingKey>,
     pub fetch_status: Mutex<String>,
     pub settings_update: Mutex<()>,
-    pub calibration: Mutex<()>,
+    pub calibration: Arc<Mutex<()>>,
     pub track_generation: AtomicU64,
+    pub cover_probe_generation: tokio::sync::watch::Sender<u64>,
     pub last_internal_write_at: Mutex<Instant>,
     pub main_zoom_override: Mutex<Option<f64>>,
+    pub song_broadcast: Arc<SongBroadcastState>,
 }
 
 pub fn mark_internal_write(state: &AppState) {
@@ -166,10 +184,18 @@ pub(crate) fn reload_after_edit(
         let mut live = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
         if live.as_ref().is_some_and(|s| s.folder_path == reloaded.folder_path) {
             *live = Some(reloaded.clone());
+            state
+                .song_broadcast
+                .seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             true
-        } else { false }
+        } else {
+            false
+        }
     };
-    if changed { emit_ui(app, "song-loaded", Some(&reloaded)); }
+    if changed {
+        state.song_broadcast.notify.notify_one();
+    }
     refresh_library(app);
     Ok(reloaded)
 }
@@ -220,11 +246,94 @@ pub fn broadcast_library_and_song(app: &AppHandle, state: &AppState, song: Optio
     refresh_library(app);
 }
 
-/// Emit only `song-loaded` when switching to an already-existing local song
-/// (avoids re-scanning 300+ lyric folders on disk on every track change!).
-pub fn broadcast_song_only(app: &AppHandle, state: &AppState, song: Option<LoadedSong>) {
-    *state.current_song.lock().unwrap_or_else(|e| e.into_inner()) = song.clone();
-    emit_ui(app, "song-loaded", &song);
+/// Emit only `song-loaded` / `song-status` via the single ordered broadcaster
+/// (avoids re-scanning 300+ lyric folders on disk on every track change and prevents
+/// out-of-order emissions across concurrent threads).
+pub fn broadcast_song_only(_app: &AppHandle, state: &AppState, song: Option<LoadedSong>) {
+    {
+        let mut current = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
+        *current = song;
+        state
+            .song_broadcast
+            .seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    state.song_broadcast.notify.notify_one();
+}
+
+/// Atomically clear/update both `current_song` and `fetch_status` and trigger the ordered broadcaster.
+pub fn set_song_and_status(state: &AppState, status: &str, song: Option<LoadedSong>) {
+    {
+        let mut current = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
+        *current = song;
+        *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = status.to_string();
+        state
+            .song_broadcast
+            .seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    state.song_broadcast.notify.notify_one();
+}
+
+/// Trigger the ordered broadcaster to push the latest `(song-status, song-loaded)` snapshot
+/// to the main window after resume from tray (guarded by `WindowLifecycle` epoch).
+pub fn request_main_song_resync(state: &AppState, epoch: u64) {
+    state
+        .song_broadcast
+        .main_resync_epoch
+        .fetch_max(epoch, std::sync::atomic::Ordering::SeqCst);
+    state.song_broadcast.notify.notify_one();
+}
+
+/// Single-consumer ordered broadcaster for `song-status` and `song-loaded`.
+/// Holds `current_song` + `fetch_status` only for an instant to clone the latest state,
+/// NEVER across `emit_ui`, while guaranteeing stale preempted threads can never emit
+/// an older track after a newer one.
+pub fn start_song_broadcaster(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_seq = 0u64;
+        let mut last_main_epoch = 0u64;
+        let notify_state = Arc::clone(&app.state::<AppState>().song_broadcast);
+        loop {
+            notify_state.notify.notified().await;
+            loop {
+                let state = app.state::<AppState>();
+                let target_seq = notify_state.seq.load(std::sync::atomic::Ordering::SeqCst);
+                let target_epoch = notify_state
+                    .main_resync_epoch
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let need_broadcast = target_seq != last_seq;
+                let need_main_resync = target_epoch != last_main_epoch;
+                if !need_broadcast && !need_main_resync {
+                    break;
+                }
+                let (song, status, snap_seq) = {
+                    let current = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
+                    let status = state
+                        .fetch_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let seq = notify_state.seq.load(std::sync::atomic::Ordering::SeqCst);
+                    (current.clone(), status, seq)
+                };
+                if need_broadcast {
+                    emit_ui(&app, "song-status", &status);
+                    emit_ui(&app, "song-loaded", &song);
+                    last_seq = snap_seq;
+                    if need_main_resync {
+                        last_main_epoch = target_epoch;
+                    }
+                } else if need_main_resync {
+                    if app.state::<WindowLifecycle>().current(target_epoch) {
+                        emit_main(&app, "song-status", &status);
+                        emit_main(&app, "song-loaded", &song);
+                    }
+                    last_main_epoch = target_epoch;
+                }
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -266,10 +375,10 @@ pub(crate) fn refresh_library(app: &AppHandle) {
     emit_main(app, "library-refresh-requested", ());
 }
 
-// Publish status and song together; never scan the library between checking
-// the generation and updating the selection.
+// Publish status and song together via the single ordered broadcaster; never scan
+// the library between checking the generation and updating the selection.
 pub(crate) fn publish_selection(
-    app: &AppHandle, state: &AppState, generation: u64, status: &str,
+    _app: &AppHandle, state: &AppState, generation: u64, status: &str,
     song: Option<LoadedSong>, manual: bool,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering::SeqCst;
@@ -283,8 +392,8 @@ pub(crate) fn publish_selection(
         }
         current.clone_from(&song);
         *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = status.into();
+        state.song_broadcast.seq.fetch_add(1, SeqCst);
     }
-    emit_ui(app, "song-status", status);
-    emit_ui(app, "song-loaded", song);
+    state.song_broadcast.notify.notify_one();
     Ok(())
 }

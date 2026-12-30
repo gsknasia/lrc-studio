@@ -5,9 +5,9 @@ pub use qrc::{
     extract_qrc_lyric_content, extract_qrc_meta_tags, looks_like_qrc, parse_qrc_content,
     sanitize_qq_qrc_text,
 };
-pub use search::search;
+pub use search::{search, search_manual};
 pub(crate) use search::{
-    search_album_cover_via_smartbox, search_album_covers_via_smartbox, SmartboxAlbumHit,
+    search_album_cover_and_hits_via_smartbox, search_album_covers_via_smartbox, SmartboxAlbumHit,
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};

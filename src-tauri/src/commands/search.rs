@@ -32,11 +32,14 @@ pub async fn search_lyrics_online(
 ) -> Result<Vec<SearchCandidate>, String> {
     let snap = state.player.snapshot_light();
     let (expected_title, expected_artist, expected_album, expected_duration_ms) =
-        if snap.connected && !snap.title.trim().is_empty() {
-            (snap.title, snap.artist, snap.album, snap.duration_ms)
-        } else {
-            (query.clone(), String::new(), String::new(), 0)
-        };
+        sources::manual_query_expected_meta(
+            &query,
+            snap.connected,
+            &snap.title,
+            &snap.artist,
+            &snap.album,
+            snap.duration_ms,
+        );
     let candidates = sources::search_all(
         &state.http,
         &query,
@@ -173,13 +176,16 @@ pub async fn apply_search_candidate(
         && detect_song_language(&fetched.lines) == DetectedLanguage::Japanese
     {
         crate::annotator::init_annotator_async().await;
+        if !current() {
+            return Err("Track changed".into());
+        }
     }
 
     fetched.lines = annotate_off_thread(fetched.lines, lyrics_dir.clone(), settings.auto_generate_ruby,
         settings.auto_generate_romaji).await?;
 
     let folder_name = sanitize_folder_name(&target_artist, &target_title);
-    let mut meta = SongMeta {
+    let meta = SongMeta {
         title: target_title,
         artist: target_artist,
         album: target_album,
@@ -199,20 +205,48 @@ pub async fn apply_search_candidate(
     if !current() {
         return Err("Track changed".into());
     }
-    mark_internal_write(&state);
-    let folder = save_bundle(
-        &lyrics_dir,
-        &mut meta,
-        &fetched.lines,
-        SaveMode::Search {
-            trans: replace_trans.unwrap_or_default(),
-            roma: replace_roma.unwrap_or_default(),
-            ruby: replace_ruby.unwrap_or_default(),
-            current: &current,
-        },
-    )?;
-    mark_internal_write(&state);
-    let loaded = load_song_from_folder(&folder)?;
+    let app_bg = app.clone();
+    let snap_app_id = snap.app_id.clone();
+    let snap_title = snap.title.clone();
+    let snap_artist = snap.artist.clone();
+    let snap_album = snap.album.clone();
+    let rep_trans = replace_trans.unwrap_or_default();
+    let rep_roma = replace_roma.unwrap_or_default();
+    let rep_ruby = replace_ruby.unwrap_or_default();
+    let lines_bg = fetched.lines;
+    let loaded = tokio::task::spawn_blocking(move || -> Result<LoadedSong, String> {
+        let st = app_bg.state::<AppState>();
+        let bg_current = || {
+            st.track_generation.load(Ordering::SeqCst) == generation
+                && (!bind_to_current_track
+                    || st.player.still_playing_track(
+                        &snap_app_id,
+                        &snap_title,
+                        &snap_artist,
+                        &snap_album,
+                    ))
+        };
+        if !bg_current() {
+            return Err("Track changed".into());
+        }
+        let mut meta_bg = meta;
+        mark_internal_write(&st);
+        let folder = save_bundle(
+            &lyrics_dir,
+            &mut meta_bg,
+            &lines_bg,
+            SaveMode::Search {
+                trans: rep_trans,
+                roma: rep_roma,
+                ruby: rep_ruby,
+                current: &bg_current,
+            },
+        )?;
+        mark_internal_write(&st);
+        load_song_from_folder(&folder)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     refresh_library(&app);
     if !current() {
         return Err("Track changed".into());
@@ -415,7 +449,7 @@ pub async fn import_local_lrc(
     let final_artist = if artist.trim().is_empty() && same_title { snap.artist.clone() } else { artist.trim().to_owned() };
     let same = same_title && final_artist.trim().eq_ignore_ascii_case(snap.artist.trim());
     let folder_name = sanitize_folder_name(&final_artist, &final_title);
-    let mut meta = SongMeta {
+    let meta = SongMeta {
         title: final_title,
         artist: final_artist,
         album: if same { snap.album.clone() } else { String::new() },
@@ -432,20 +466,40 @@ pub async fn import_local_lrc(
         no_lyrics: false,
     };
 
-    if state.track_generation.load(Ordering::SeqCst) != generation
-        || state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir != settings.lyrics_dir
-        || (same && !state.player.still_playing_track(&snap.app_id, &snap.title, &snap.artist, &snap.album)) {
-        return Err("Track or library changed".into());
-    }
-    mark_internal_write(&state);
-    let folder = save_bundle(
-        &lyrics_dir,
-        &mut meta,
-        &lines,
-        SaveMode::Import { trans, roma },
-    )?;
-    mark_internal_write(&state);
-    let loaded = load_song_from_folder(&folder)?;
+    let app_bg = app.clone();
+    let expected_lyrics_dir = settings.lyrics_dir.clone();
+    let loaded = tokio::task::spawn_blocking(move || -> Result<LoadedSong, String> {
+        let st = app_bg.state::<AppState>();
+        if st.track_generation.load(Ordering::SeqCst) != generation
+            || st
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lyrics_dir
+                != expected_lyrics_dir
+            || (same
+                && !st.player.still_playing_track(
+                    &snap.app_id,
+                    &snap.title,
+                    &snap.artist,
+                    &snap.album,
+                ))
+        {
+            return Err("Track or library changed".into());
+        }
+        let mut meta_bg = meta;
+        mark_internal_write(&st);
+        let folder = save_bundle(
+            &lyrics_dir,
+            &mut meta_bg,
+            &lines,
+            SaveMode::Import { trans, roma },
+        )?;
+        mark_internal_write(&st);
+        load_song_from_folder(&folder)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     refresh_library(&app);
     publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true)?;
     Ok(loaded)
@@ -485,8 +539,17 @@ pub async fn handle_track_changed(
         .clone();
     let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
 
-    // 1. Always check local library first (user/AI edits take highest priority!)
-    let local = load_local_recording(&lyrics_dir, &artist, &title, &album, duration_ms);
+    // 1. Always check local library first (user/AI edits take highest priority!) off async workers.
+    let dir_local = lyrics_dir.clone();
+    let artist_local = artist.clone();
+    let title_local = title.clone();
+    let album_local = album.clone();
+    let local = tokio::task::spawn_blocking(move || {
+        load_local_recording(&dir_local, &artist_local, &title_local, &album_local, duration_ms)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|res| res);
     if !is_current() {
         return;
     }
@@ -496,10 +559,9 @@ pub async fn handle_track_changed(
             return;
         }
         Err(err) => {
-            append_search_log(
-                &state.data_root,
-                &format!("Local match rejected: {artist:?} / {title:?}: {err}"),
-            );
+            let root_log = state.data_root.clone();
+            let msg_log = format!("Local match rejected: {artist:?} / {title:?}: {err}");
+            let _ = tokio::task::spawn_blocking(move || append_search_log(&root_log, &msg_log)).await;
             let _ = publish_selection(app, &state, generation, &format!("error: {err}"), None, false);
             return;
         }
@@ -519,7 +581,9 @@ pub async fn handle_track_changed(
         &settings.preferred_lyric_source,
     )
     .await;
-    append_search_log(&state.data_root, &outcome.diagnostic_log);
+    let root_log = state.data_root.clone();
+    let diag_log = outcome.diagnostic_log;
+    tokio::task::spawn_blocking(move || append_search_log(&root_log, &diag_log));
 
     if !is_current() {
         return;
@@ -550,13 +614,17 @@ pub async fn handle_track_changed(
                 && detect_song_language(&fetched.lines) == DetectedLanguage::Japanese
             {
                 crate::annotator::init_annotator_async().await;
+                if !is_current() {
+                    return;
+                }
             }
-            let custom_readings = load_custom_readings(&lyrics_dir);
-            // Run CPU-bound Lindera/JMdict annotation off the async worker thread
+            // Load custom readings & run CPU-bound Lindera/JMdict annotation off async worker thread
             let lines_in = std::mem::take(&mut fetched.lines);
+            let dir_ann = lyrics_dir.clone();
             let auto_ruby = settings.auto_generate_ruby;
             let auto_roma = settings.auto_generate_romaji;
             let annotated_lines = tokio::task::spawn_blocking(move || {
+                let custom_readings = load_custom_readings(&dir_ann);
                 let mut l = lines_in;
                 let _ = annotate_song_lines(
                     &mut l,
@@ -581,7 +649,7 @@ pub async fn handle_track_changed(
             };
 
             let folder_name = sanitize_folder_name(&artist, &title);
-            let mut meta = SongMeta {
+            let meta = SongMeta {
                 title: title.clone(),
                 artist: artist.clone(),
                 album: if album.is_empty() {
@@ -609,15 +677,41 @@ pub async fn handle_track_changed(
             if !is_current() {
                 return;
             }
-            mark_internal_write(&state);
-            let saved = save_bundle(
-                &lyrics_dir,
-                &mut meta,
-                &fetched.lines,
-                SaveMode::Auto(&is_current),
-            )
-            .and_then(|folder| load_song_from_folder(&folder));
-            mark_internal_write(&state);
+            let app_bg = app.clone();
+            let app_id_bg = source_app_id.clone();
+            let title_bg = title.clone();
+            let artist_bg = artist.clone();
+            let album_bg = album.clone();
+            let lines_bg = fetched.lines;
+            let saved = tokio::task::spawn_blocking(move || -> Result<LoadedSong, String> {
+                let st = app_bg.state::<AppState>();
+                let bg_current = || {
+                    st.track_generation.load(Ordering::SeqCst) == generation
+                        && st.player.still_playing_track(
+                            &app_id_bg,
+                            &title_bg,
+                            &artist_bg,
+                            &album_bg,
+                        )
+                };
+                if !bg_current() {
+                    return Err("Track changed".into());
+                }
+                let mut meta_bg = meta;
+                mark_internal_write(&st);
+                let out = save_bundle(
+                    &lyrics_dir,
+                    &mut meta_bg,
+                    &lines_bg,
+                    SaveMode::Auto(&bg_current),
+                )
+                .and_then(|folder| load_song_from_folder(&folder));
+                mark_internal_write(&st);
+                out
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|res| res);
 
             if !is_current() {
                 return;

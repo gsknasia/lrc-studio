@@ -233,4 +233,5 @@ export interface CachedCoverPayload {
   height: number;
   cached: boolean;
   manual: boolean;
+  source_url?: string | null;
 }

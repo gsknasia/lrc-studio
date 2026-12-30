@@ -4,13 +4,18 @@ use crate::commands::AppState;
 use crate::model::AppSettings;
 
 // Window queries may dispatch to the UI thread. Never hold settings while waiting.
-pub(super) fn read_geometry(app: &AppHandle) -> impl FnOnce(&mut AppSettings) {
+pub(crate) fn read_geometry(app: &AppHandle) -> impl FnOnce(&mut AppSettings) + Send + 'static {
+    let lifecycle = app.state::<super::WindowLifecycle>().inner().clone();
+    let revision = lifecycle.geometry_revision();
     let window = app.get_webview_window("overlay");
     let position = window.as_ref().and_then(|w| w.outer_position().ok())
         .filter(|p| p.x > -10000 && p.y > -10000 && p.x < 20000 && p.y < 20000);
     let size = window.as_ref().and_then(|w| w.inner_size().ok())
         .filter(|s| (300..=8000).contains(&s.width) && (80..=4000).contains(&s.height));
     move |settings| {
+        if lifecycle.geometry_revision() != revision {
+            return;
+        }
         if let Some(pos) = position {
             settings.overlay.window_x = Some(pos.x);
             settings.overlay.window_y = Some(pos.y);
@@ -22,8 +27,25 @@ pub(super) fn read_geometry(app: &AppHandle) -> impl FnOnce(&mut AppSettings) {
     }
 }
 
-pub fn capture_overlay_geometry(app: &AppHandle, settings: &mut AppSettings) {
-    read_geometry(app)(settings);
+pub(crate) fn save_window_settings_with_geometry(
+    state: &AppState,
+    apply_geometry: impl FnOnce(&mut AppSettings),
+    edit: impl FnOnce(&mut AppSettings) -> Result<(), String>,
+) -> Result<AppSettings, String> {
+    let next = {
+        let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        apply_geometry(&mut next);
+        edit(&mut next)?;
+        // Persist completely outside `state.settings` lock so `playback_sync` and UI reads never stall.
+        crate::storage::save_settings(&state.data_root, &next)?;
+        {
+            let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+            *live = next.clone();
+        }
+        next
+    };
+    Ok(next)
 }
 
 pub(crate) fn save_window_settings(
@@ -31,18 +53,10 @@ pub(crate) fn save_window_settings(
     state: &AppState,
     edit: impl FnOnce(&mut AppSettings) -> Result<(), String>,
 ) -> Result<AppSettings, String> {
+    // Capture live window geometry BEFORE acquiring `state.settings_update` so a worker thread
+    // NEVER waits on the Win32 main UI thread while holding `settings_update`.
     let apply_geometry = read_geometry(app);
-    let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-    let mut next = live.clone();
-    apply_geometry(&mut next);
-    edit(&mut next)?;
-    crate::storage::save_settings(&state.data_root, &next)?;
-    *live = next.clone();
-    drop(live);
-    if let Some(lifecycle) = app.try_state::<super::WindowLifecycle>() {
-        lifecycle.clear_pending_geometry();
-    }
-    Ok(next)
+    save_window_settings_with_geometry(state, apply_geometry, edit)
 }
 
 pub fn restore_overlay_geometry(app: &AppHandle, settings: &AppSettings) {
@@ -320,21 +334,22 @@ pub fn trim_process_working_set() {
 /// Suspend the hidden Main Window's WebView2 renderer process to release RAM while
 /// minimized to system tray (Desktop Overlay continues running undisturbed).
 pub fn suspend_main_webview(app: &AppHandle) {
-    set_main_active(app, false);
+    let _ = set_main_active(app, false);
 }
 
-fn set_main_active(app: &AppHandle, active: bool) {
+fn set_main_active(app: &AppHandle, active: bool) -> u64 {
     let lifecycle = app.state::<super::WindowLifecycle>().inner().clone();
     lifecycle.set_hidden(!active);
     let id = lifecycle.transition();
     #[cfg(windows)]
     if let Some(win) = app.get_webview_window("main") {
+        let lc_cb = lifecycle.clone();
         let result = win.with_webview(move |wv| unsafe {
             use webview2_com::{
                 Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler,
             };
             use windows_core::Interface;
-            if !lifecycle.current(id) {
+            if !lc_cb.current(id) {
                 return;
             }
             let controller = wv.controller();
@@ -358,9 +373,9 @@ fn set_main_active(app: &AppHandle, active: bool) {
             if let Ok(c) = core {
                 let resume = c.clone();
                 let handler = TrySuspendCompletedHandler::create(Box::new(move |status, ok| {
-                    if status.is_ok() && ok && !lifecycle.hidden() {
+                    if status.is_ok() && ok && !lc_cb.hidden() {
                         resume.Resume()?;
-                    } else if lifecycle.current(id) {
+                    } else if lc_cb.current(id) {
                         if status.is_ok() && ok {
                             trim_process_working_set();
                         } else {
@@ -378,24 +393,28 @@ fn set_main_active(app: &AppHandle, active: bool) {
             eprintln!("WebView dispatch failed: {err}");
         }
     }
+    id
 }
 
 #[tauri::command]
 pub fn show_main_window(app: AppHandle) {
-    set_main_active(&app, true);
+    let epoch = set_main_active(&app, true);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
     }
     tauri::async_runtime::spawn_blocking(move || {
-        if app
-            .try_state::<super::WindowLifecycle>()
-            .is_some_and(|lc| lc.hidden())
-        {
+        let is_current = || {
+            app.try_state::<super::WindowLifecycle>()
+                .is_some_and(|lc| !lc.hidden() && lc.current(epoch))
+        };
+        if !is_current() {
             return;
         }
-        // Resync latest track metadata, loaded song & library in case changes happened while suspended
+        // Resync latest track metadata, loaded song & library in case changes happened while suspended.
+        // Song/status resync is routed through the single ordered broadcaster so it can never
+        // overwrite a newer `publish_selection` event.
         if let Some(state) = app.try_state::<AppState>() {
             let song = state
                 .current_song
@@ -423,21 +442,12 @@ pub fn show_main_window(app: AppHandle) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let status = state
-                .fetch_status
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if app
-                .try_state::<super::WindowLifecycle>()
-                .is_some_and(|lc| lc.hidden())
-            {
+            if !is_current() {
                 return;
             }
             let _ = app.emit_to("main", "settings-updated", &settings);
-            let _ = app.emit_to("main", "song-status", &status);
             let _ = app.emit_to("main", "player-meta-updated", &snap);
-            let _ = app.emit_to("main", "song-loaded", &song);
+            super::request_main_song_resync(&state, epoch);
             let _ = app.emit_to("main", "library-refresh-requested", ());
         }
     });

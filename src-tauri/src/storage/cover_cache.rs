@@ -70,6 +70,8 @@ pub struct CachedCoverData {
     pub height: u32,
     pub cached: bool,
     pub manual: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -92,10 +94,41 @@ struct CoverIndexEntry {
     height: u32,
     #[serde(default)]
     manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_url: Option<String>,
 }
 
 pub fn covers_cache_dir(data_root: &Path) -> PathBuf {
     data_root.join("cache").join("covers")
+}
+
+fn safe_cover_cache_hierarchy(data_root: &Path) -> bool {
+    let cache_parent = data_root.join("cache");
+    let covers_dir = covers_cache_dir(data_root);
+    safe_dir(data_root) && safe_dir(&cache_parent) && safe_dir(&covers_dir)
+}
+
+fn ensure_safe_cover_cache_dir(data_root: &Path) -> Result<PathBuf, String> {
+    if data_root.exists() && !safe_dir(data_root) {
+        return Err("Unsafe data root directory".into());
+    }
+    fs::create_dir_all(data_root).map_err(|e| format!("Failed to create data root: {e}"))?;
+    if !safe_dir(data_root) {
+        return Err("Unsafe data root directory".into());
+    }
+    let cache_parent = data_root.join("cache");
+    if cache_parent.exists() && !safe_dir(&cache_parent) {
+        return Err("Unsafe cache directory".into());
+    }
+    let dir = covers_cache_dir(data_root);
+    if dir.exists() && !safe_dir(&dir) {
+        return Err("Unsafe cover cache directory".into());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create cover cache dir: {e}"))?;
+    if !safe_cover_cache_hierarchy(data_root) {
+        return Err("Unsafe cover cache directory".into());
+    }
+    Ok(dir)
 }
 
 fn valid_dims(width: u32, height: u32) -> bool {
@@ -116,6 +149,29 @@ pub fn inspect_image_bytes(bytes: &[u8]) -> Option<ImageInfo> {
         return Some(info);
     }
     parse_jpeg(bytes)
+}
+
+/// Stricter complete-file validation used for full network downloads (rejects truncated payloads
+/// missing JPEG EOI, PNG IEND, or declared WebP RIFF byte length).
+pub fn validate_complete_image_bytes(bytes: &[u8]) -> Option<ImageInfo> {
+    let info = inspect_image_bytes(bytes)?;
+    match info.format {
+        ImageFormat::Jpeg => {
+            let tail = &bytes[bytes.len().saturating_sub(64)..];
+            tail.windows(2).any(|w| w == [0xff, 0xd9]).then_some(info)
+        }
+        ImageFormat::Png => {
+            let tail = &bytes[bytes.len().saturating_sub(64)..];
+            tail.windows(4).any(|w| w == b"IEND").then_some(info)
+        }
+        ImageFormat::Webp => {
+            if bytes.len() < 12 {
+                return None;
+            }
+            let riff_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+            (bytes.len() >= riff_len.saturating_add(8)).then_some(info)
+        }
+    }
 }
 
 fn parse_png(bytes: &[u8]) -> Option<ImageInfo> {
@@ -358,17 +414,39 @@ pub fn cover_cache_id(
     let clean_fp = thumb_fp.map(str::trim).filter(|fp| !fp.is_empty());
     let payload = if !is_generic_album_key(&al) {
         if let Some(fp) = clean_fp {
-            format!("v3|alfp|al={al}|fp={fp}")
+            format!("v4|alfp|{:?}", (al.as_str(), fp))
         } else {
-            format!("v3|al|a={primary_artist}|al={al}")
+            format!("v4|al|{:?}", (primary_artist.as_str(), al.as_str()))
         }
     } else if let Some(fp) = clean_fp {
-        format!("v3|fp|a={primary_artist}|fp={fp}")
+        format!("v4|fp|{:?}", (primary_artist.as_str(), t.as_str(), fp))
     } else {
-        format!("v3|tr|s={s}|t={t}|a={primary_artist}|nothumb")
+        format!(
+            "v4|tr|{:?}",
+            (s.as_str(), t.as_str(), primary_artist.as_str(), "nothumb")
+        )
     };
     let digest = sha256(payload.as_bytes());
     hex::encode(&digest[..16])
+}
+
+/// Stable player scope for manual cover bindings so switching `preferred_lyric_source`
+/// (e.g. for Apple Music) never invalidates previously chosen manual covers.
+pub fn canonical_cover_player_scope(app_id: Option<&str>, fallback_source: &str) -> String {
+    if let Some(raw) = app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("qqmusic") {
+            return "qqmusic".to_string();
+        }
+        if lower.contains("cloudmusic") || lower.contains("netease") {
+            return "netease".to_string();
+        }
+        if lower.contains("applemusic") || lower.contains("appleinc.applemusic") {
+            return "applemusic".to_string();
+        }
+        return lower;
+    }
+    fallback_source.trim().to_ascii_lowercase()
 }
 
 fn is_valid_cache_id(id: &str) -> bool {
@@ -423,15 +501,40 @@ fn atomic_stage_and_rename(dir: &Path, target_name: &str, bytes: &[u8]) -> Resul
     Ok(())
 }
 
-fn load_index_locked(dir: &Path) -> BTreeMap<String, CoverIndexEntry> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlobReadError {
+    MissingOrCorrupt,
+    TransientIo,
+}
+
+fn load_index_locked(dir: &Path) -> Result<BTreeMap<String, CoverIndexEntry>, String> {
     let path = dir.join(COVER_INDEX_FILE);
-    if ensure_regular(&path).is_err() {
-        return BTreeMap::new();
+    ensure_regular(&path)?;
+    match fs::read_to_string(&path) {
+        Ok(s) => match serde_json::from_str::<BTreeMap<String, CoverIndexEntry>>(&s) {
+            Ok(map) => Ok(map),
+            Err(parse_err) => {
+                // Quarantine corrupt index instead of silently wiping user mappings & orphaning blobs.
+                let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+                let dest = dir.join(format!("{COVER_INDEX_FILE}.corrupt-{stamp}"));
+                if dest.try_exists().map_err(|e| e.to_string())? {
+                    return Err(format!(
+                        "Cover cache index is corrupt ({parse_err}) and quarantine path already exists"
+                    ));
+                }
+                fs::rename(&path, &dest).map_err(|e| {
+                    format!("Cover cache index is corrupt ({parse_err}) and could not be quarantined: {e}")
+                })?;
+                eprintln!(
+                    "Quarantined corrupt cover cache index to {} ({parse_err})",
+                    dest.display()
+                );
+                Ok(BTreeMap::new())
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("Failed to read cover cache index: {e}")),
     }
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<BTreeMap<String, CoverIndexEntry>>(&s).ok())
-        .unwrap_or_default()
 }
 
 fn save_index_locked(dir: &Path, index: &BTreeMap<String, CoverIndexEntry>) -> Result<(), String> {
@@ -439,31 +542,44 @@ fn save_index_locked(dir: &Path, index: &BTreeMap<String, CoverIndexEntry>) -> R
     atomic_stage_and_rename(dir, COVER_INDEX_FILE, &json)
 }
 
-fn read_blob_locked(dir: &Path, entry: &CoverIndexEntry) -> Option<CachedCoverData> {
+fn read_blob_locked(dir: &Path, entry: &CoverIndexEntry) -> Result<CachedCoverData, BlobReadError> {
     if !is_valid_blob_filename(&entry.blob) {
-        return None;
+        return Err(BlobReadError::MissingOrCorrupt);
     }
     let path = dir.join(&entry.blob);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(BlobReadError::MissingOrCorrupt);
+        }
+        Err(_) => return Err(BlobReadError::TransientIo),
+    };
     if ensure_regular(&path).is_err() {
-        return None;
+        return Err(BlobReadError::MissingOrCorrupt);
     }
-    let meta = fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_COVER_BYTES as u64 {
         let _ = fs::remove_file(&path);
-        return None;
+        return Err(BlobReadError::MissingOrCorrupt);
     }
-    let bytes = fs::read(&path).ok()?;
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(BlobReadError::MissingOrCorrupt);
+        }
+        Err(_) => return Err(BlobReadError::TransientIo),
+    };
     let Some(info) = inspect_image_bytes(&bytes) else {
         let _ = fs::remove_file(&path);
-        return None;
+        return Err(BlobReadError::MissingOrCorrupt);
     };
-    Some(CachedCoverData {
+    Ok(CachedCoverData {
         data_url: encode_cover_data_url(info.format, &bytes),
         source_label: entry.source_label.clone(),
         width: info.width,
         height: info.height,
         cached: true,
         manual: entry.manual,
+        source_url: entry.source_url.clone(),
     })
 }
 
@@ -490,17 +606,22 @@ pub fn read_cached_cover(data_root: &Path, id: &str) -> Option<CachedCoverData> 
     }
     let dir = covers_cache_dir(data_root);
     let _guard = COVER_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !safe_dir(&dir) {
+    if !safe_cover_cache_hierarchy(data_root) {
         return None;
     }
-    let mut index = load_index_locked(&dir);
+    let Ok(mut index) = load_index_locked(&dir) else {
+        return None;
+    };
     if let Some(entry) = index.get(id).cloned() {
-        if let Some(data) = read_blob_locked(&dir, &entry) {
-            return Some(data);
+        match read_blob_locked(&dir, &entry) {
+            Ok(data) => return Some(data),
+            Err(BlobReadError::TransientIo) => return None,
+            Err(BlobReadError::MissingOrCorrupt) => {
+                // Self-heal dangling index entry ONLY when blob is definitively missing or corrupt.
+                index.remove(id);
+                let _ = save_index_locked(&dir, &index);
+            }
         }
-        // Self-heal dangling index entry if blob was deleted or corrupted.
-        index.remove(id);
-        let _ = save_index_locked(&dir, &index);
     }
     None
 }
@@ -523,6 +644,18 @@ pub fn write_cached_cover(
     bytes: &[u8],
     manual: bool,
 ) -> Result<CachedCoverData, String> {
+    write_cached_cover_with_options(data_root, id, source_tag, bytes, manual, None, &[])
+}
+
+pub fn write_cached_cover_with_options(
+    data_root: &Path,
+    id: &str,
+    source_tag: &str,
+    bytes: &[u8],
+    manual: bool,
+    source_url: Option<&str>,
+    protect_manual_ids: &[&str],
+) -> Result<CachedCoverData, String> {
     if !is_valid_cache_id(id) {
         return Err("Invalid cover cache ID".into());
     }
@@ -530,21 +663,24 @@ pub fn write_cached_cover(
     let info = inspect_image_bytes(bytes).ok_or("Invalid or unsupported cover image")?;
     let content_hash = hex::encode(&sha256(bytes)[..16]);
     let blob_name = format!("img_{content_hash}.{}", info.format.ext());
+    let clean_source_url = source_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
-    let dir = covers_cache_dir(data_root);
     {
         let _guard = COVER_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create cover cache dir: {e}"))?;
-        if !safe_dir(&dir) {
-            return Err("Unsafe cover cache directory".into());
-        }
-        let mut index = load_index_locked(&dir);
+        let dir = ensure_safe_cover_cache_dir(data_root)?;
+        let mut index = load_index_locked(&dir)?;
 
-        // Never allow an automatic fetch to overwrite a user's manually selected cover.
+        // Never allow an automatic fetch to overwrite a user's manually selected cover
+        // (checks both the target key and any separate manual binding keys).
         if !manual {
-            if let Some(existing) = index.get(id).filter(|e| e.manual).cloned() {
-                if let Some(data) = read_blob_locked(&dir, &existing) {
-                    return Ok(data);
+            for check_id in std::iter::once(id).chain(protect_manual_ids.iter().copied()) {
+                if let Some(existing) = index.get(check_id).filter(|e| e.manual).cloned() {
+                    if let Ok(data) = read_blob_locked(&dir, &existing) {
+                        return Ok(data);
+                    }
                 }
             }
         }
@@ -555,11 +691,13 @@ pub fn write_cached_cover(
         let already_valid = ensure_regular(&blob_path).is_ok()
             && fs::symlink_metadata(&blob_path)
                 .is_ok_and(|md| md.is_file() && md.len() == bytes.len() as u64);
+        let already_referenced = index.values().any(|e| e.blob == blob_name);
         if !already_valid {
             atomic_stage_and_rename(&dir, &blob_name, bytes)?;
         }
 
-        let prev_blob = index.get(id).map(|e| e.blob.clone());
+        let prev_entry = index.get(id).cloned();
+        let prev_blob = prev_entry.as_ref().map(|e| e.blob.clone());
         index.insert(
             id.to_string(),
             CoverIndexEntry {
@@ -568,9 +706,15 @@ pub fn write_cached_cover(
                 width: info.width,
                 height: info.height,
                 manual,
+                source_url: clean_source_url.clone(),
             },
         );
-        save_index_locked(&dir, &index)?;
+        if let Err(err) = save_index_locked(&dir, &index) {
+            if !already_valid && !already_referenced {
+                let _ = fs::remove_file(&blob_path);
+            }
+            return Err(err);
+        }
 
         if let Some(old_blob) = prev_blob.filter(|old| old != &blob_name) {
             gc_blob_if_unreferenced_locked(&dir, &index, &old_blob);
@@ -584,6 +728,7 @@ pub fn write_cached_cover(
         height: info.height,
         cached: true,
         manual,
+        source_url: clean_source_url,
     })
 }
 
@@ -596,10 +741,10 @@ pub fn remove_cached_cover(data_root: &Path, id: &str) -> Result<bool, String> {
     if !dir.exists() {
         return Ok(false);
     }
-    if !safe_dir(&dir) {
+    if !safe_cover_cache_hierarchy(data_root) {
         return Err("Unsafe cover cache directory".into());
     }
-    let mut index = load_index_locked(&dir);
+    let mut index = load_index_locked(&dir)?;
     let removed = index.remove(id);
     if let Some(entry) = removed {
         save_index_locked(&dir, &index)?;
@@ -617,7 +762,7 @@ fn is_cache_image_filename(name: &str) -> bool {
 pub fn get_cover_cache_stats(data_root: &Path) -> CoverCacheStats {
     let dir = covers_cache_dir(data_root);
     let _guard = COVER_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !safe_dir(&dir) {
+    if !safe_cover_cache_hierarchy(data_root) {
         return CoverCacheStats::default();
     }
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -649,7 +794,7 @@ pub fn clear_cover_cache(data_root: &Path) -> Result<CoverCacheClearResult, Stri
     if !dir.exists() {
         return Ok(CoverCacheClearResult::default());
     }
-    if !safe_dir(&dir) {
+    if !safe_cover_cache_hierarchy(data_root) {
         return Err("Unsafe cover cache directory".into());
     }
     let entries = fs::read_dir(&dir).map_err(|e| format!("Failed to read cover cache dir: {e}"))?;
@@ -875,5 +1020,90 @@ mod tests {
         let a1 = cover_cache_id("qqmusic", "Show", "Ado", "Show - Single", Some("fp_show"));
         let a2 = cover_cache_id("qqmusic", "Show", "Ado", "Show", Some("fp_show"));
         assert_eq!(a1, a2);
+
+        // M9: albumless tracks by the same artist stay separated by title even on matching flat fp.
+        let s1 = cover_cache_id("netease", "Track A", "Ado", "", Some("flat_fp"));
+        let s2 = cover_cache_id("netease", "Track B", "Ado", "", Some("flat_fp"));
+        assert_ne!(s1, s2);
+
+        // M9: Apple Music player scope is independent of preferred lyric source.
+        assert_eq!(
+            canonical_cover_player_scope(Some("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"), "netease"),
+            canonical_cover_player_scope(Some("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"), "qqmusic")
+        );
+    }
+
+    #[test]
+    fn corrupt_index_is_quarantined_and_manual_source_url_and_protection_work() {
+        let base = std::env::temp_dir().join(format!(
+            "lrcstudio_cover_corrupt_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir = covers_cache_dir(&base);
+        fs::create_dir_all(&dir).unwrap();
+
+        // H5: corrupt index.json is quarantined instead of silently overwritten.
+        fs::write(dir.join(COVER_INDEX_FILE), b"{broken json").unwrap();
+        let manual_id = manual_cover_id("applemusic", "Show", "Ado", "Show");
+        let auto_id = cover_cache_id("netease", "Show", "Ado", "Show", Some("fp1"));
+        let qq_img = make_jpeg(800, 800);
+        let ncm_img = make_jpeg(1600, 1600);
+        let src_url = "https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg";
+
+        let saved_manual = write_cached_cover_with_options(
+            &base,
+            &manual_id,
+            "qq",
+            &qq_img,
+            true,
+            Some(src_url),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(saved_manual.source_url.as_deref(), Some(src_url));
+        let quarantined = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("index.json.corrupt-"));
+        assert!(quarantined, "corrupt index.json must be preserved as backup");
+
+        // M4: source_url survives disk roundtrip.
+        let reloaded = read_cached_cover(&base, &manual_id).unwrap();
+        assert_eq!(reloaded.source_url.as_deref(), Some(src_url));
+        assert!(reloaded.manual);
+
+        // M3: automatic write under a separate `auto_id` respects `protect_manual_ids`.
+        let auto_res = write_cached_cover_with_options(
+            &base,
+            &auto_id,
+            "ncm",
+            &ncm_img,
+            false,
+            None,
+            &[manual_id.as_str()],
+        )
+        .unwrap();
+        assert!(auto_res.manual);
+        assert_eq!(auto_res.source_url.as_deref(), Some(src_url));
+        assert!(read_cached_cover(&base, &auto_id).is_none());
+
+        // Low #2: complete-file validation rejects truncated JPEG/PNG/WebP payloads.
+        let mut complete_png = make_png(800, 800);
+        assert!(validate_complete_image_bytes(&complete_png).is_none());
+        complete_png.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0, 0, 0, 0]);
+        assert!(validate_complete_image_bytes(&complete_png).is_some());
+
+        let trunc_jpg = &qq_img[..qq_img.len() - 2];
+        assert!(inspect_image_bytes(trunc_jpg).is_some());
+        assert!(validate_complete_image_bytes(trunc_jpg).is_none());
+        assert!(validate_complete_image_bytes(&qq_img).is_some());
+
+        let webp = make_webp_vp8x(800, 800);
+        assert!(validate_complete_image_bytes(&webp).is_some());
+        assert!(validate_complete_image_bytes(&webp[..webp.len() - 1]).is_none());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

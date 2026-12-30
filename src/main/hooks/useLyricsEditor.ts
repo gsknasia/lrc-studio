@@ -53,6 +53,9 @@ export function useLyricsEditor({
   // Ruby inline edit modal
   const [editingRuby, setEditingRuby] = useState<EditingRubyState | null>(null);
   const busy = useRef(false);
+  const reloadingRaw = useRef(false);
+  const rawKeyRef = useRef(rawKey);
+  rawKeyRef.current = rawKey;
   const folder = song?.folder_path;
   const context = useRef({ folder, tab });
   context.current = { folder, tab };
@@ -109,7 +112,10 @@ export function useLyricsEditor({
         title: null,
         artist: null,
       });
-      if (folder !== context.current.folder) return;
+      const sameTarget =
+        folder === context.current.folder ||
+        (!folder && context.current.folder === reloaded.folder_path);
+      if (!sameTarget) return;
       syncAfterEdit(reloaded);
       showToast(next ? t.toastMarkedNoLyrics : t.toastUnmarkedNoLyrics);
     } catch (e) {
@@ -286,16 +292,22 @@ export function useLyricsEditor({
   };
 
   const reloadRaw = () => {
-    if (saving) return;
-    const keyAtStart = rawKey;
+    if (saving || reloadingRaw.current) return;
+    const keyAtStart = rawKeyRef.current;
+    reloadingRaw.current = true;
     const run = async () => {
-      if (drafts.current.has(keyAtStart)) {
-        const ok = await confirmDialog(t.discardDraft, { kind: "warning" }).catch(() => false);
-        if (!ok || keyAtStart !== rawKey) return;
+      try {
+        if (drafts.current.has(keyAtStart)) {
+          const ok = await confirmDialog(t.discardDraft, { kind: "warning" }).catch(() => false);
+          if (!ok || keyAtStart !== rawKeyRef.current) return;
+        }
+        if (keyAtStart !== rawKeyRef.current) return;
+        updateDraft();
+        setRaw(null);
+        setReloadToken(n => n + 1);
+      } finally {
+        reloadingRaw.current = false;
       }
-      updateDraft();
-      setRaw(null);
-      setReloadToken(n => n + 1);
     };
     void run();
   };

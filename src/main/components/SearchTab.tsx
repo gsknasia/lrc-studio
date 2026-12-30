@@ -1,7 +1,7 @@
 import { ActionButton } from "./controls/ActionButton";
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
   Check,
@@ -98,6 +98,8 @@ export const SearchTab: React.FC<SearchTabProps> = ({
   } | null>(null);
   const [lightboxClosing, setLightboxClosing] = useState(false);
   const lightboxCloseTimer = useRef<number | null>(null);
+  const lightboxCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lightboxImgRef = useRef<HTMLImageElement | null>(null);
   const coverSearchRev = useRef(0);
 
   const clearLightboxTimer = () => {
@@ -119,7 +121,10 @@ export const SearchTab: React.FC<SearchTabProps> = ({
   }) => {
     clearLightboxTimer();
     setLightboxClosing(false);
-    setLightbox({ ...next, loaded: false });
+    setLightbox((prev) => ({
+      ...next,
+      loaded: Boolean(prev && prev.src === next.src && prev.loaded),
+    }));
   };
 
   const closeLightbox = () => {
@@ -133,13 +138,35 @@ export const SearchTab: React.FC<SearchTabProps> = ({
     }, 155);
   };
 
-  useEffect(() => clearLightboxTimer, []);
+  useEffect(() => {
+    return () => {
+      coverSearchRev.current++;
+      void invoke("cancel_cover_probes").catch(() => {});
+      clearLightboxTimer();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!lightbox || lightboxClosing) return;
+    lightboxCloseBtnRef.current?.focus();
+    const img = lightboxImgRef.current;
+    if (img && img.complete && img.naturalWidth > 0 && !lightbox.loaded) {
+      const w = img.naturalWidth;
+      const h = img.naturalHeight;
+      setLightbox((prev) =>
+        prev && prev.src === lightbox.src
+          ? { ...prev, loaded: true, width: w || prev.width, height: h || prev.height }
+          : prev,
+      );
+    }
+  }, [lightbox?.src, lightboxClosing]);
 
   useEffect(() => {
     if (player?.title) {
       setCoverQuery(buildCleanSearchBoxText(player.title, player.artist));
     }
     coverSearchRev.current++;
+    void invoke("cancel_cover_probes").catch(() => {});
     setCoverSearching(false);
     setCoverCandidates([]);
     setCoverResMap({});
@@ -165,6 +192,8 @@ export const SearchTab: React.FC<SearchTabProps> = ({
     setCoverSearching(true);
     setCoverResMap({});
     try {
+      const generation = await invoke<number>("cancel_cover_probes");
+      if (req !== coverSearchRev.current) return;
       const list = await invoke<CoverSearchCandidate[]>("search_covers_online", { query: q });
       if (req !== coverSearchRev.current) return;
       setCoverCandidates(list);
@@ -173,18 +202,16 @@ export const SearchTab: React.FC<SearchTabProps> = ({
         return;
       }
       // Probe each candidate's highest HD resolution in the background via header reads.
-      void invoke<CoverResolutionInfo[]>("probe_cover_resolutions", {
+      const onResult = new Channel<CoverResolutionInfo>();
+      onResult.onmessage = (info) => {
+        if (req !== coverSearchRev.current) return;
+        setCoverResMap((prev) => ({ ...prev, [info.cover_url]: info }));
+      };
+      void invoke<void>("probe_cover_resolutions", {
         urls: list.map((c) => c.cover_url),
-      })
-        .then((infos) => {
-          if (req !== coverSearchRev.current || !infos?.length) return;
-          const next: Record<string, CoverResolutionInfo> = {};
-          for (const item of infos) {
-            next[item.cover_url] = item;
-          }
-          setCoverResMap((prev) => ({ ...prev, ...next }));
-        })
-        .catch(() => {});
+        generation,
+        onResult,
+      }).catch(() => {});
     } catch (err) {
       if (req !== coverSearchRev.current) return;
       onShowToast(fmt(t.toastSearchFailed, { err: String(err) }));
@@ -716,6 +743,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                   onClick={(e) => e.stopPropagation()}
                 >
                   <button
+                    ref={lightboxCloseBtnRef}
                     type="button"
                     className="cover-lightbox-close"
                     aria-label={t.coverClosePreview}
@@ -726,6 +754,8 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                   </button>
                   <div className="cover-lightbox-img-wrap">
                     <img
+                      key={lightbox.src}
+                      ref={lightboxImgRef}
                       src={lightbox.src}
                       alt={lightbox.title}
                       className={lightbox.loaded ? "is-loaded" : ""}
@@ -734,8 +764,9 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                         const img = e.currentTarget;
                         const w = img.naturalWidth;
                         const h = img.naturalHeight;
+                        const currentSrc = lightbox.src;
                         setLightbox((prev) =>
-                          prev && prev.src === lightbox.src
+                          prev && prev.src === currentSrc
                             ? {
                                 ...prev,
                                 loaded: true,
@@ -753,7 +784,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                                   ...prev,
                                   [urlKey]: {
                                     cover_url: urlKey,
-                                    hd_url: lightbox.src,
+                                    hd_url: currentSrc,
                                     width: w,
                                     height: h,
                                   },
@@ -762,14 +793,18 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                         }
                       }}
                       onError={() => {
-                        if (lightbox.fallbackSrc && lightbox.src !== lightbox.fallbackSrc) {
+                        const failedSrc = lightbox.src;
+                        const fallbackSrc = lightbox.fallbackSrc;
+                        if (fallbackSrc && failedSrc !== fallbackSrc) {
                           setLightbox((prev) =>
-                            prev && prev.fallbackSrc
+                            prev && prev.src === failedSrc && prev.fallbackSrc
                               ? { ...prev, src: prev.fallbackSrc, fallbackSrc: undefined, loaded: false }
                               : prev,
                           );
                         } else {
-                          setLightbox((prev) => (prev ? { ...prev, loaded: true } : prev));
+                          setLightbox((prev) =>
+                            prev && prev.src === failedSrc ? { ...prev, loaded: true } : prev,
+                          );
                         }
                       }}
                     />

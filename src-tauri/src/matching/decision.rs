@@ -1,9 +1,85 @@
 use super::{
     artist::{extract_title_featured_artists, same_artist_with_aliases},
-    normalize::{clean_title_for_search, normalize_album_key, normalize_key},
+    normalize::{clean_title_for_search, normalize_album_key, normalize_key, strip_trailing_paren},
     versions_agree,
 };
 use crate::model::SearchCandidate;
+
+/// Canonical identity for a catalog cover URL so NetEase CDN shards (`p1`/`p2`, `http`/`https`,
+/// `?param=`) and QQ `mid` vs `pmid` (`002k2G8Z0j3wcO` vs `002k2G8Z0j3wcO_1`) compare equal.
+pub(crate) fn canonical_cover_asset_key(raw: &str) -> String {
+    if let Ok(url) = reqwest::Url::parse(raw) {
+        if let Some(host) = url.host_str() {
+            if host == "y.gtimg.cn" {
+                if let Some(id) = url
+                    .path()
+                    .strip_prefix("/music/photo_new/T002")
+                    .and_then(|s| s.strip_suffix(".jpg"))
+                    .and_then(|s| s.split_once("M000"))
+                    .map(|(_, id)| id)
+                {
+                    let base = id
+                        .rsplit_once('_')
+                        .filter(|(_, suf)| !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit()))
+                        .map(|(head, _)| head)
+                        .unwrap_or(id);
+                    return format!("qq:{}", base.to_ascii_lowercase());
+                }
+            } else if host
+                .strip_suffix(".music.126.net")
+                .and_then(|s| s.strip_prefix('p'))
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return format!("ncm:{}", url.path().to_ascii_lowercase());
+            }
+        }
+    }
+    raw.trim().to_ascii_lowercase()
+}
+
+fn candidate_title_pairs(cand: &SearchCandidate) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for t in std::iter::once(&cand.title).chain(&cand.title_aliases) {
+        let core = clean_title_for_search(t);
+        let full = normalize_key(&core);
+        if full.is_empty() {
+            continue;
+        }
+        let stripped = normalize_key(&strip_trailing_paren(&core));
+        let pair = (full, stripped);
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    pairs
+}
+
+fn non_year_digit_runs(s: &str) -> Vec<String> {
+    super::scoring::extract_digit_runs(s)
+        .into_iter()
+        .filter(|d| {
+            !(d.len() == 4
+                && d.parse::<u32>()
+                    .is_ok_and(|y| (1900..=2099).contains(&y)))
+        })
+        .collect()
+}
+
+fn title_pairs_match((af, a_stripped): &(String, String), (bf, b_stripped): &(String, String)) -> bool {
+    if af == bf {
+        return true;
+    }
+    // Allow unifying a bare title with a bilingual QQ title carrying a trailing translation
+    // parenthetical (e.g. `"JP"` vs `"JP (CN translation)"`), NEVER two distinct parenthetical
+    // titles (e.g. `"Song (Part 1)"` vs `"Song (Part 2)"` or `"(Opening)"` vs `"(Ending)"`),
+    // and never when non-year part/sequence numbers differ (e.g. `"Song"` vs `"Song (Part 2)"`).
+    let a_bare = af == a_stripped;
+    let b_bare = bf == b_stripped;
+    if (a_bare && af == b_stripped) || (b_bare && a_stripped == bf) {
+        return non_year_digit_runs(af) == non_year_digit_runs(bf);
+    }
+    false
+}
 
 fn with_title_feat(artist: &str, title: &str) -> Option<String> {
     let feats = extract_title_featured_artists(title);
@@ -17,13 +93,17 @@ fn same_recording(a: &SearchCandidate, b: &SearchCandidate) -> bool {
     if !versions_agree(&a.title, &b.title, a.duration_ms, b.duration_ms) {
         return false;
     }
-    let title_match = std::iter::once(&a.title).chain(&a.title_aliases).any(|t| {
-        let key = normalize_key(&clean_title_for_search(t));
-        !key.is_empty()
-            && std::iter::once(&b.title)
-                .chain(&b.title_aliases)
-                .any(|u| key == normalize_key(&clean_title_for_search(u)))
-    });
+    let a_pairs = candidate_title_pairs(a);
+    let b_pairs = candidate_title_pairs(b);
+    // A shared alias cannot undo an explicit conflict between primary titles.
+    if let (Some(ap), Some(bp)) = (a_pairs.first(), b_pairs.first()) {
+        if !ap.1.is_empty() && ap.1 == bp.1 && !title_pairs_match(ap, bp) {
+            return false;
+        }
+    }
+    let title_match = a_pairs
+        .iter()
+        .any(|ap| b_pairs.iter().any(|bp| title_pairs_match(ap, bp)));
     let artist_match =
         same_artist_with_aliases(&a.artist, &a.artist_aliases, &b.artist, &b.artist_aliases)
             || with_title_feat(&a.artist, &a.title).is_some_and(|af| {
@@ -103,7 +183,9 @@ pub(crate) fn album_cover(
         .filter_map(|item| item.cover_url.as_deref())
         .filter(|url| !url.is_empty());
     let first = urls.next()?;
-    urls.all(|url| url == first).then(|| first.to_owned())
+    let first_key = canonical_cover_asset_key(first);
+    urls.all(|url| canonical_cover_asset_key(url) == first_key)
+        .then(|| first.to_owned())
 }
 
 /// Direct fallback when no usable SMTC thumbnail is available for comparison.
@@ -127,8 +209,22 @@ pub(crate) fn track_cover_without_album(
             && (duration_ms == 0 || item.duration_ms == 0 || duration_ms.abs_diff(item.duration_ms) <= 3500)
     });
     let url = urls.first()?;
+    let url_key = canonical_cover_asset_key(url);
     let first = exact.next()?;
-    if first.cover_url.as_ref() != Some(url) || exact.any(|item| item.cover_url.as_ref() != Some(url)) {
+    if first
+        .cover_url
+        .as_deref()
+        .map(canonical_cover_asset_key)
+        .as_deref()
+        != Some(url_key.as_str())
+        || exact.any(|item| {
+            item.cover_url
+                .as_deref()
+                .map(canonical_cover_asset_key)
+                .as_deref()
+                != Some(url_key.as_str())
+        })
+    {
         return None;
     }
     Some(url.clone())
@@ -174,7 +270,8 @@ pub(crate) fn track_cover_candidates_without_album(
         let Some(url) = item.cover_url.as_deref().filter(|u| !u.is_empty()) else {
             continue;
         };
-        if urls.iter().any(|u| u == url) {
+        let key = canonical_cover_asset_key(url);
+        if urls.iter().any(|u| canonical_cover_asset_key(u) == key) {
             continue;
         }
         urls.push(url.to_owned());

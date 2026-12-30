@@ -121,8 +121,8 @@ pub async fn search_qq_and_netease(
     all
 }
 
-/// Manual search: prioritizes QQ Music & NetEase (fast), only includes LRCLIB if needed
-/// or within a short timeout so manual searches also feel snappy.
+/// Manual search: prioritizes QQ Music & NetEase (fast), never injects playing-track fallback
+/// queries into QQ smartbox, and only includes LRCLIB if needed within a short timeout.
 pub async fn search_all(
     client: &Client,
     query: &str,
@@ -131,15 +131,32 @@ pub async fn search_all(
     expected_album: &str,
     expected_duration_ms: u64,
 ) -> Vec<SearchCandidate> {
-    let mut all = search_qq_and_netease(
-        client,
-        query,
-        expected_title,
-        expected_artist,
-        expected_album,
-        expected_duration_ms,
-    )
-    .await;
+    let (qq_res, ncm_res) = tokio::join!(
+        qqmusic::search_manual(
+            client,
+            query,
+            expected_title,
+            expected_artist,
+            expected_album,
+            expected_duration_ms,
+        ),
+        netease::search(
+            client,
+            query,
+            expected_title,
+            expected_artist,
+            expected_album,
+            expected_duration_ms,
+        ),
+    );
+    let mut all = Vec::new();
+    if let Ok(mut list) = qq_res {
+        all.append(&mut list);
+    }
+    if let Ok(mut list) = ncm_res {
+        all.append(&mut list);
+    }
+    dedup_and_sort_candidates(&mut all);
 
     // Only query overseas LRCLIB as a fallback if QQ + NetEase returned very few results
     if all.len() < 3 {
@@ -162,6 +179,52 @@ pub async fn search_all(
     }
 
     all
+}
+
+/// Decide whether a user's manual query targets the currently playing SMTC track (so scoring
+/// can use the playing track's artist/album/duration as helpful tie-breakers), versus searching
+/// a different song (including another song by the same artist) where playing-track metadata
+/// would penalize the real hits.
+pub fn manual_query_expected_meta(
+    query: &str,
+    connected: bool,
+    playing_title: &str,
+    playing_artist: &str,
+    playing_album: &str,
+    playing_duration_ms: u64,
+) -> (String, String, String, u64) {
+    let q = query.trim();
+    if !connected || playing_title.trim().is_empty() {
+        return (q.to_string(), String::new(), String::new(), 0);
+    }
+    let q_norm = normalize_key(q);
+    // Only inherit metadata for an exact title/album or the same text paired with
+    // the current artist. Fuzzy matches and stripped chapter suffixes are unsafe here.
+    let artists = std::iter::once(playing_artist.to_owned())
+        .chain(crate::matching::artist::extract_artist_tokens(playing_artist, playing_title))
+        .map(|name| normalize_key(&name))
+        .filter(|key| !key.is_empty())
+        .collect::<Vec<_>>();
+    let matches_query = |key: String| {
+        !key.is_empty() && (q_norm == key || artists.iter().any(|artist| {
+            q_norm.strip_prefix(&key) == Some(artist.as_str())
+                || q_norm.strip_suffix(&key) == Some(artist.as_str())
+        }))
+    };
+    if matches_query(normalize_key(playing_title))
+        || matches_query(normalize_key(&clean_title_for_search(playing_title)))
+        || matches_query(normalize_key(playing_album))
+        || matches_query(normalize_album_key(playing_album))
+    {
+        (
+            playing_title.to_string(),
+            playing_artist.to_string(),
+            playing_album.to_string(),
+            playing_duration_ms,
+        )
+    } else {
+        (q.to_string(), String::new(), String::new(), 0)
+    }
 }
 
 fn dedup_and_sort_candidates(all: &mut Vec<SearchCandidate>) {
@@ -553,5 +616,66 @@ mod tests {
             261_000,
         );
         assert!(!passes_auto_match_gate(&va_bad, &va_titles, &va_pairs, "", 261_000));
+    }
+
+    #[test]
+    fn manual_query_expected_meta_isolates_unrelated_manual_searches() {
+        let unrelated = manual_query_expected_meta(
+            "Lemon 米津玄師",
+            true,
+            "Blush",
+            "AIKA",
+            "Blush",
+            277_000,
+        );
+        assert_eq!(unrelated, ("Lemon 米津玄師".to_string(), String::new(), String::new(), 0));
+
+        for (playing, query) in [("Night", "Light"), ("Song (Part 1)", "Song (Part 2)"),
+            ("Show", "Show Me Ado")] {
+            let meta = manual_query_expected_meta(query, true, playing, "Ado", playing, 189_000);
+            assert_eq!(meta, (query.into(), String::new(), String::new(), 0));
+        }
+
+        // Same artist, DIFFERENT song must NOT inherit the playing song's title/duration.
+        let other_song_same_artist = manual_query_expected_meta(
+            "Usseewa Ado",
+            true,
+            "Show",
+            "Ado",
+            "Show - Single",
+            189_000,
+        );
+        assert_eq!(
+            other_song_same_artist,
+            ("Usseewa Ado".to_string(), String::new(), String::new(), 0)
+        );
+
+        // Short artist/title substring traps ("shadow" contains "ado", "seven" contains "eve").
+        for q in ["Shadow", "Seven"] {
+            let res = manual_query_expected_meta(q, true, "Blush", "Ado / Eve", "Blush", 200_000);
+            assert_eq!(res, (q.to_string(), String::new(), String::new(), 0));
+        }
+
+        // Prefilled search query (`title + artist`) and album search DO inherit playing metadata.
+        let same_track = manual_query_expected_meta(
+            "md (ay) ² NEXTLIGHT",
+            true,
+            "md (ay) ² (feat. 花隈千冬)",
+            "NEXTLIGHT/purini",
+            "NX WIRED",
+            155_343,
+        );
+        assert_eq!(same_track.0, "md (ay) ² (feat. 花隈千冬)");
+
+        let same_album = manual_query_expected_meta(
+            "NX WIRED",
+            true,
+            "md (ay) ² (feat. 花隈千冬)",
+            "NEXTLIGHT/purini",
+            "NX WIRED",
+            155_343,
+        );
+        assert_eq!(same_album.0, "md (ay) ² (feat. 花隈千冬)");
+        assert_eq!(same_album.2, "NX WIRED");
     }
 }

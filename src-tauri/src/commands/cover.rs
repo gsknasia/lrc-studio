@@ -8,13 +8,15 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::commands::{emit_main, AppState};
+use crate::matching::decision::canonical_cover_asset_key;
 use crate::model::SearchCandidate;
 use crate::sources;
 use crate::storage::{
-    clear_cover_cache as clear_disk_cover_cache, cover_cache_id,
-    get_cover_cache_stats as read_disk_cover_cache_stats, inspect_image_bytes, manual_cover_id, read_track_cover,
-    remove_cached_cover, write_cached_cover, CachedCoverData, CoverCacheClearResult,
-    CoverCacheStats, ImageInfo, MAX_COVER_BYTES,
+    canonical_cover_player_scope, clear_cover_cache as clear_disk_cover_cache, cover_cache_id,
+    get_cover_cache_stats as read_disk_cover_cache_stats, inspect_image_bytes, manual_cover_id,
+    read_cached_cover, remove_cached_cover, validate_complete_image_bytes,
+    write_cached_cover_with_options, CachedCoverData, CoverCacheClearResult, CoverCacheStats,
+    ImageInfo, MAX_COVER_BYTES,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,11 +98,26 @@ fn sample_url(raw: &str) -> Option<reqwest::Url> {
         if !valid_qq_art_id(id) || url.query().is_some() {
             return None;
         }
-    } else if !valid_netease_host(host)
-        || !valid_image_path_ext(url.path())
-        || url.query() != Some("param=64y64")
-    {
-        return None;
+    } else {
+        if !valid_netease_host(host) || !valid_image_path_ext(url.path()) {
+            return None;
+        }
+        let query = url.query()?;
+        if query.len() > 256 {
+            return None;
+        }
+        let mut saw_param = false;
+        for (k, v) in url.query_pairs() {
+            if k == "param" {
+                if v != "64y64" {
+                    return None;
+                }
+                saw_param = true;
+            }
+        }
+        if !saw_param {
+            return None;
+        }
     }
     Some(url)
 }
@@ -278,43 +295,12 @@ async fn search_qq_for_cover(
         if clean_album.is_empty() {
             (None, Vec::new())
         } else {
-            let strict =
-                sources::qqmusic::search_album_cover_via_smartbox(http, clean_album, artist).await;
-            let raw_hits =
-                sources::qqmusic::search_album_covers_via_smartbox(http, clean_album).await;
-            (strict, raw_hits)
+            sources::qqmusic::search_album_cover_and_hits_via_smartbox(http, clean_album, artist)
+                .await
         }
     };
     let (song_res, (strict_album, fuzzy_albums)) = tokio::join!(song_fut, album_fut);
     (song_res.unwrap_or_default(), strict_album, fuzzy_albums)
-}
-
-/// Canonical identity for a catalog cover URL so NetEase CDN shards (`p1`/`p2`, `http`/`https`,
-/// `?param=`) and QQ `mid` vs `pmid` (`002k2G8Z0j3wcO` vs `002k2G8Z0j3wcO_1`) deduplicate cleanly.
-fn canonical_cover_asset_key(raw: &str) -> String {
-    if let Ok(url) = reqwest::Url::parse(raw) {
-        if let Some(host) = url.host_str() {
-            if host == "y.gtimg.cn" {
-                if let Some(id) = url
-                    .path()
-                    .strip_prefix("/music/photo_new/T002")
-                    .and_then(|s| s.strip_suffix(".jpg"))
-                    .and_then(|s| s.split_once("M000"))
-                    .map(|(_, id)| id)
-                {
-                    let base = id
-                        .rsplit_once('_')
-                        .filter(|(_, suf)| !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit()))
-                        .map(|(head, _)| head)
-                        .unwrap_or(id);
-                    return format!("qq:{}", base.to_ascii_lowercase());
-                }
-            } else if valid_netease_host(host) {
-                return format!("ncm:{}", url.path().to_ascii_lowercase());
-            }
-        }
-    }
-    raw.trim().to_ascii_lowercase()
 }
 
 fn cover_album_dedup_key(source: &str, album: &str, artist: &str) -> Option<String> {
@@ -400,7 +386,7 @@ async fn query_both_catalogs_for_covers(
     clean_album: &str,
     duration_ms: u64,
     has_thumb: bool,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let (ncm_list, (qq_list, qq_smartbox_cover, qq_fuzzy_albums)) = tokio::join!(
         search_netease_for_cover(http, title, artist, clean_album, duration_ms, has_thumb),
         search_qq_for_cover(http, title, artist, clean_album, duration_ms),
@@ -453,7 +439,8 @@ async fn query_both_catalogs_for_covers(
                 push_unique_url(&mut urls, u);
             }
         }
-        return urls;
+        let strong = !urls.is_empty();
+        return (urls, strong);
     }
 
     // With a live SMTC thumbnail, frontend performs strict pixel + spatial-correlation matching.
@@ -462,6 +449,7 @@ async fn query_both_catalogs_for_covers(
     // be resolved reliably via visual similarity!
     let mut ncm_urls: Vec<String> = Vec::new();
     let mut qq_urls: Vec<String> = Vec::new();
+    let mut has_strong_match = false;
 
     if !clean_album.is_empty() {
         if let Some(u) = crate::matching::decision::album_cover(
@@ -472,6 +460,7 @@ async fn query_both_catalogs_for_covers(
             clean_album,
             duration_ms,
         ) {
+            has_strong_match = true;
             push_unique_url(&mut ncm_urls, u);
         }
         if let Some(u) = crate::matching::decision::album_cover(
@@ -484,6 +473,7 @@ async fn query_both_catalogs_for_covers(
         )
         .or(qq_smartbox_cover)
         {
+            has_strong_match = true;
             push_unique_url(&mut qq_urls, u);
         }
     }
@@ -498,6 +488,7 @@ async fn query_both_catalogs_for_covers(
     .into_iter()
     .take(3)
     {
+        has_strong_match = true;
         push_unique_url(&mut ncm_urls, u);
     }
     for u in crate::matching::decision::track_cover_candidates_without_album(
@@ -510,6 +501,7 @@ async fn query_both_catalogs_for_covers(
     .into_iter()
     .take(3)
     {
+        has_strong_match = true;
         push_unique_url(&mut qq_urls, u);
     }
 
@@ -531,7 +523,16 @@ async fn query_both_catalogs_for_covers(
         if qq_urls.len() >= 5 {
             break;
         }
-        push_unique_url(&mut qq_urls, hit.cover_url);
+        let al_sim = if !clean_album.is_empty() && !hit.name.is_empty() {
+            sources::title_similarity(clean_album, &hit.name)
+        } else {
+            0.0
+        };
+        let artist_sim =
+            sources::artist_match_ratio(artist, title, &hit.artist, &hit.name, &[]).unwrap_or(0.0);
+        if al_sim >= 0.45 || artist_sim >= 0.5 {
+            push_unique_url(&mut qq_urls, hit.cover_url);
+        }
     }
 
     // Interleave NetEase and QQ candidates (up to 10 total) so both catalogs are fairly evaluated.
@@ -548,7 +549,7 @@ async fn query_both_catalogs_for_covers(
         }
     }
     urls.truncate(10);
-    urls
+    (urls, has_strong_match)
 }
 
 #[tauri::command]
@@ -584,7 +585,7 @@ pub async fn resolve_album_cover(
     let effective_dur = snap.duration_ms;
     let has_thumb = has_thumbnail.unwrap_or(false);
 
-    let mut urls = query_both_catalogs_for_covers(
+    let (mut urls, has_strong_match) = query_both_catalogs_for_covers(
         &state.http,
         &title,
         &artist,
@@ -600,8 +601,9 @@ pub async fn resolve_album_cover(
         return Ok(Vec::new());
     }
 
-    // Apple Music / romanized fallback: resolve canonical JP/CN title & album when direct lookup missed.
-    if urls.is_empty()
+    // Apple Music / romanized fallback: resolve canonical JP/CN title & album whenever direct
+    // lookup did not yield a strong metadata match (not only when fuzzy list is empty).
+    if !has_strong_match
         && (sources::apple_resolve::is_apple_music_app(&app_id)
             || sources::apple_resolve::looks_latin_only(&title)
             || sources::apple_resolve::looks_latin_only(&artist))
@@ -627,7 +629,7 @@ pub async fn resolve_album_cover(
                 resolved.album.trim()
             };
             if resolved.title != title || resolved.artist != artist || r_album != clean_album {
-                urls = query_both_catalogs_for_covers(
+                let (canon_urls, _) = query_both_catalogs_for_covers(
                     &state.http,
                     &resolved.title,
                     &resolved.artist,
@@ -641,6 +643,16 @@ pub async fn resolve_album_cover(
                     .still_playing_track(&app_id, &title, &artist, &snap.album)
                 {
                     return Ok(Vec::new());
+                }
+                if !canon_urls.is_empty() {
+                    let mut merged = Vec::new();
+                    for u in canon_urls.into_iter().chain(urls.into_iter()) {
+                        push_unique_url(&mut merged, u);
+                        if merged.len() >= 10 {
+                            break;
+                        }
+                    }
+                    urls = merged;
                 }
             }
         }
@@ -661,11 +673,14 @@ pub async fn search_covers_online(
         return Ok(Vec::new());
     }
     let snap = state.player.snapshot_light();
-    let (exp_t, exp_a, exp_al, exp_dur) = if snap.connected && !snap.title.trim().is_empty() {
-        (snap.title, snap.artist, snap.album, snap.duration_ms)
-    } else {
-        (q.to_string(), String::new(), String::new(), 0)
-    };
+    let (exp_t, exp_a, exp_al, exp_dur) = sources::manual_query_expected_meta(
+        q,
+        snap.connected,
+        &snap.title,
+        &snap.artist,
+        &snap.album,
+        snap.duration_ms,
+    );
 
     let clean_q = crate::matching::normalize::strip_trailing_paren(
         &crate::matching::normalize::clean_title_for_search(q),
@@ -685,7 +700,7 @@ pub async fn search_covers_online(
         all
     };
     let qq_song_fut =
-        sources::qqmusic::search(&state.http, q, &exp_t, &exp_a, &exp_al, exp_dur);
+        sources::qqmusic::search_manual(&state.http, q, &exp_t, &exp_a, &exp_al, exp_dur);
     let qq_album_fut = sources::qqmusic::search_album_covers_via_smartbox(&state.http, q);
 
     let (ncm_songs, qq_songs_res, qq_albums) = tokio::join!(ncm_fut, qq_song_fut, qq_album_fut);
@@ -800,21 +815,28 @@ async fn probe_image_header(client: &Client, url: &reqwest::Url) -> Option<Image
         if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
             return None;
         }
+        // If CDN ignores Range and sends 200 OK, stream up to 256 KiB directly on this connection
+        // so JPEGs with large EXIF/ICC profiles before SOF still resolve cleanly.
+        let cap = if status == reqwest::StatusCode::OK {
+            262_144usize
+        } else {
+            max_read
+        };
         let mut buf = Vec::with_capacity(16 * 1024);
         while let Ok(Some(chunk)) = response.chunk().await {
-            let take = chunk.len().min(max_read.saturating_sub(buf.len()));
+            let take = chunk.len().min(cap.saturating_sub(buf.len()));
             buf.extend_from_slice(&chunk[..take]);
             if let Some(info) = inspect_image_bytes(&buf) {
                 return Some(info);
             }
-            if buf.len() >= max_read {
+            if buf.len() >= cap {
                 break;
             }
         }
         if let Some(info) = inspect_image_bytes(&buf) {
             return Some(info);
         }
-        // Only retry with a larger range if the server truncated at our 64 KiB boundary.
+        // Only retry with a larger range if the server truncated at our 64 KiB boundary via 206.
         if status != reqwest::StatusCode::PARTIAL_CONTENT || buf.len() < 65536 {
             return None;
         }
@@ -824,13 +846,33 @@ async fn probe_image_header(client: &Client, url: &reqwest::Url) -> Option<Image
 
 /// Probes the highest available HD resolution for search-result cover URLs by reading only
 /// image headers (typically <= 64 KiB per image, concurrency-capped at 6).
+// Advance before the search starts, including searches that fail or return no results.
 #[tauri::command]
-pub async fn probe_cover_resolutions(urls: Vec<String>) -> Vec<CoverResolutionInfo> {
+pub fn cancel_cover_probes(state: State<'_, AppState>) -> u64 {
+    let mut generation = 0;
+    state.cover_probe_generation.send_modify(|current| {
+        *current = current.wrapping_add(1);
+        generation = *current;
+    });
+    generation
+}
+
+#[tauri::command]
+pub async fn probe_cover_resolutions(
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+    generation: u64,
+    on_result: tauri::ipc::Channel<CoverResolutionInfo>,
+) -> Result<(), String> {
+    let changes = state.cover_probe_generation.subscribe();
+    if *changes.borrow() != generation {
+        return Ok(());
+    }
     let Some(http) = cover_http_client() else {
-        return Vec::new();
+        return Ok(());
     };
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
-    let mut handles = Vec::new();
+    let mut probes = tokio::task::JoinSet::new();
     let mut seen = HashSet::new();
 
     for raw in urls.into_iter().take(24) {
@@ -842,44 +884,70 @@ pub async fn probe_cover_resolutions(urls: Vec<String>) -> Vec<CoverResolutionIn
         };
         let permit_sem = sem.clone();
         let client = http.clone();
-        handles.push(tokio::spawn(async move {
+        probes.spawn(async move {
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return None;
             };
-            let mut best: Option<(reqwest::Url, ImageInfo)> = None;
-            for (idx, variant) in variants.into_iter().enumerate() {
-                let Some(info) = probe_image_header(&client, &variant).await else {
-                    continue;
-                };
-                if best
-                    .as_ref()
-                    .is_none_or(|(_, cur)| (info.min_edge(), info.area()) > (cur.min_edge(), cur.area()))
-                {
-                    best = Some((variant, info));
+            tokio::time::timeout(Duration::from_secs(7), async move {
+                let mut best: Option<(reqwest::Url, ImageInfo)> = None;
+                for (idx, variant) in variants.into_iter().enumerate() {
+                    let Some(info) = probe_image_header(&client, &variant).await else {
+                        continue;
+                    };
+                    if best.as_ref().is_none_or(|(_, cur)| {
+                        (info.min_edge(), info.area()) > (cur.min_edge(), cur.area())
+                    }) {
+                        best = Some((variant, info));
+                    }
+                    if (source_tag == "ncm" && idx == 0)
+                        || (source_tag == "qq"
+                            && ((idx == 0 && info.min_edge() >= 800) || info.min_edge() >= 1200))
+                    {
+                        break;
+                    }
                 }
-                if (source_tag == "ncm" && idx == 0)
-                    || (source_tag == "qq"
-                        && ((idx == 0 && info.min_edge() >= 800) || info.min_edge() >= 1200))
-                {
-                    break;
-                }
-            }
-            best.map(|(hd_url, info)| CoverResolutionInfo {
-                cover_url: raw,
-                hd_url: hd_url.to_string(),
-                width: info.width,
-                height: info.height,
+                best.map(|(hd_url, info)| CoverResolutionInfo {
+                    cover_url: raw,
+                    hd_url: hd_url.to_string(),
+                    width: info.width,
+                    height: info.height,
+                })
             })
-        }));
+            .await
+            .ok()
+            .flatten()
+        });
     }
 
-    let mut out = Vec::new();
-    for handle in handles {
-        if let Ok(Some(info)) = handle.await {
-            out.push(info);
+    stream_until_cancelled(changes, probes, |info| on_result.send(info).is_ok()).await;
+    Ok(())
+}
+
+async fn stream_until_cancelled(
+    mut changes: tokio::sync::watch::Receiver<u64>,
+    probes: tokio::task::JoinSet<Option<CoverResolutionInfo>>,
+    send: impl FnMut(CoverResolutionInfo) -> bool,
+) {
+    // Dropping the delivery future drops its JoinSet, including pending HTTP requests.
+    tokio::select! {
+        biased;
+        _ = changes.changed() => {}
+        _ = deliver_resolutions(probes, send) => {}
+    }
+}
+
+async fn deliver_resolutions(
+    mut probes: tokio::task::JoinSet<Option<CoverResolutionInfo>>,
+    mut send: impl FnMut(CoverResolutionInfo) -> bool,
+) {
+    // Dropping the set cancels unfinished probes when the receiver disconnects or is superseded.
+    while let Some(result) = probes.join_next().await {
+        if let Ok(Some(info)) = result {
+            if !send(info) {
+                break;
+            }
         }
     }
-    out
 }
 
 #[tauri::command]
@@ -890,6 +958,7 @@ pub async fn get_cached_cover(
     artist: String,
     album: String,
     thumb_fp: Option<String>,
+    app_id: Option<String>,
 ) -> Result<Option<CachedCoverData>, String> {
     if !matches!(source.as_str(), "qqmusic" | "netease")
         || title.trim().is_empty()
@@ -899,13 +968,22 @@ pub async fn get_cached_cover(
     }
     let cache_id = cover_cache_id(&source, &title, &artist, &album, thumb_fp.as_deref());
     let data_root = state.data_root.clone();
-    let manual_id = manual_cover_id(&source, &title, &artist, &album);
-    Ok(
-        tokio::task::spawn_blocking(move || read_track_cover(&data_root, &manual_id, &cache_id))
-            .await
-            .ok()
-            .flatten(),
-    )
+    let player_scope = canonical_cover_player_scope(app_id.as_deref(), &source);
+    let manual_id = manual_cover_id(&player_scope, &title, &artist, &album);
+    let legacy_manual_id = (player_scope != source)
+        .then(|| manual_cover_id(&source, &title, &artist, &album));
+    Ok(tokio::task::spawn_blocking(move || {
+        read_cached_cover(&data_root, &manual_id)
+            .or_else(|| {
+                legacy_manual_id
+                    .as_deref()
+                    .and_then(|mid| read_cached_cover(&data_root, mid))
+            })
+            .or_else(|| read_cached_cover(&data_root, &cache_id))
+    })
+    .await
+    .ok()
+    .flatten())
 }
 
 struct DownloadedCover {
@@ -924,7 +1002,7 @@ async fn download_best_variant_for_source(
         let Some(bytes) = download_bounded(http, url, MAX_COVER_BYTES).await else {
             continue;
         };
-        let Some(info) = inspect_image_bytes(&bytes) else {
+        let Some(info) = validate_complete_image_bytes(&bytes) else {
             continue;
         };
         let is_better = best.as_ref().is_none_or(|cur| {
@@ -1039,21 +1117,55 @@ pub async fn download_best_cover(
     if best.info.min_edge() <= min_edge {
         return Ok(None);
     }
+    if !state
+        .player
+        .still_playing_track(&app_id, &title, &artist, &album)
+    {
+        return Ok(None);
+    }
 
     let cache_id = cover_cache_id(&source, &title, &artist, &album, thumb_fp.as_deref());
+    let player_scope = canonical_cover_player_scope(Some(&app_id), &source);
+    let manual_id = manual_cover_id(&player_scope, &title, &artist, &album);
+    let legacy_manual_id = (player_scope != source)
+        .then(|| manual_cover_id(&source, &title, &artist, &album));
     let data_root = state.data_root.clone();
     let source_tag = best.source_tag;
     let bytes = best.bytes;
+    let player = state.player.clone();
+    let app_id_chk = app_id.clone();
+    let title_chk = title.clone();
+    let artist_chk = artist.clone();
+    let album_chk = album.clone();
     let Some(saved) = tokio::task::spawn_blocking(move || {
-        write_cached_cover(&data_root, &cache_id, source_tag, &bytes, false)
+        if !player.still_playing_track(&app_id_chk, &title_chk, &artist_chk, &album_chk) {
+            return Ok(None);
+        }
+        let mut protect = vec![manual_id.as_str()];
+        if let Some(ref legacy) = legacy_manual_id {
+            protect.push(legacy.as_str());
+        }
+        write_cached_cover_with_options(
+            &data_root,
+            &cache_id,
+            source_tag,
+            &bytes,
+            false,
+            None,
+            &protect,
+        )
+        .map(Some)
     })
     .await
     .ok()
-    .and_then(Result::ok) else {
+    .and_then(Result::ok)
+    .flatten() else {
         return Ok(None);
     };
 
-    emit_main(&app, "cover-cache-updated", ());
+    if !saved.manual {
+        emit_main(&app, "cover-cache-updated", ());
+    }
 
     if !state
         .player
@@ -1097,15 +1209,25 @@ pub async fn apply_manual_cover(
         .await
         .ok_or("封面图片下载或解析失败")?;
 
-    let cache_id = manual_cover_id(&source, &title, &artist, &album);
+    let player_scope = canonical_cover_player_scope(Some(&app_id), &source);
+    let cache_id = manual_cover_id(&player_scope, &title, &artist, &album);
     let data_root = state.data_root.clone();
     let bytes = downloaded.bytes;
     let player = state.player.clone();
+    let source_url_saved = url;
     let saved = tokio::task::spawn_blocking(move || {
         if !player.still_playing_track(&app_id, &title, &artist, &album) {
             return Err("当前播放曲目已切换".into());
         }
-        write_cached_cover(&data_root, &cache_id, source_tag, &bytes, true)
+        write_cached_cover_with_options(
+            &data_root,
+            &cache_id,
+            source_tag,
+            &bytes,
+            true,
+            Some(&source_url_saved),
+            &[],
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1123,6 +1245,7 @@ pub async fn clear_track_cover_cache(
     artist: String,
     album: String,
     thumb_fp: Option<String>,
+    app_id: Option<String>,
 ) -> Result<bool, String> {
     if !matches!(source.as_str(), "qqmusic" | "netease")
         || title.trim().is_empty()
@@ -1131,15 +1254,30 @@ pub async fn clear_track_cover_cache(
         return Ok(false);
     }
     let cache_id = cover_cache_id(&source, &title, &artist, &album, thumb_fp.as_deref());
+    let cache_id_no_fp = thumb_fp
+        .as_deref()
+        .filter(|fp| !fp.trim().is_empty())
+        .map(|_| cover_cache_id(&source, &title, &artist, &album, None));
+    let player_scope = canonical_cover_player_scope(app_id.as_deref(), &source);
+    let manual_id = manual_cover_id(&player_scope, &title, &artist, &album);
+    let legacy_manual_id = (player_scope != source)
+        .then(|| manual_cover_id(&source, &title, &artist, &album));
     let data_root = state.data_root.clone();
-    let manual_id = manual_cover_id(&source, &title, &artist, &album);
     let removed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
-        let manual = remove_cached_cover(&data_root, &manual_id)?;
-        let automatic = remove_cached_cover(&data_root, &cache_id)?;
-        Ok(manual || automatic)
+        let mut any = remove_cached_cover(&data_root, &manual_id)?;
+        if let Some(ref legacy) = legacy_manual_id {
+            any |= remove_cached_cover(&data_root, legacy)?;
+        }
+        any |= remove_cached_cover(&data_root, &cache_id)?;
+        if let Some(ref no_fp) = cache_id_no_fp {
+            if no_fp != &cache_id {
+                any |= remove_cached_cover(&data_root, no_fp)?;
+            }
+        }
+        Ok(any)
     })
-        .await
-        .map_err(|e| e.to_string())??;
+    .await
+    .map_err(|e| e.to_string())??;
     if removed {
         emit_main(&app, "cover-cache-updated", ());
     }
@@ -1171,10 +1309,57 @@ pub async fn clear_cover_cache(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn cancellation_interrupts_a_pending_probe() {
+        let (tx, rx) = tokio::sync::watch::channel(0);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (mut dropped, hold) = tokio::sync::oneshot::channel::<()>();
+        let mut probes = tokio::task::JoinSet::new();
+        probes.spawn(async move {
+            started.send(()).unwrap();
+            let _ = hold.await;
+            None
+        });
+        let task = tokio::spawn(stream_until_cancelled(rx, probes, |_| panic!("stale probe")));
+        ready.await.unwrap();
+        tx.send(1).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            task.await.unwrap();
+            dropped.closed().await;
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_first_probe_does_not_block_later_badges() {
+        let mut probes = tokio::task::JoinSet::new();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        probes.spawn(async move {
+            wait.await.unwrap();
+            None
+        });
+        probes.spawn(async {
+            Some(CoverResolutionInfo {
+                cover_url: "fast".into(),
+                hd_url: "hd".into(),
+                width: 800,
+                height: 800,
+            })
+        });
+        let mut gate = Some(release);
+        let delivery = deliver_resolutions(probes, |info| {
+            assert_eq!(info.cover_url, "fast");
+            gate.take().unwrap().send(()).unwrap();
+            true
+        });
+        tokio::time::timeout(Duration::from_secs(2), delivery).await.unwrap();
+        assert!(gate.is_none());
+    }
+
     #[test]
     fn only_catalog_thumbnails_can_be_sampled() {
         assert!(sample_url("https://p2.music.126.net/abc/123.jpg?param=64y64").is_some());
         assert!(sample_url("https://p2.music.126.net/abc/123.png?param=64y64").is_some());
+        assert!(sample_url("https://p2.music.126.net/abc/123.jpg?token=xyz&param=64y64").is_some());
         assert!(sample_url("https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg").is_some());
         assert!(sample_url(
             "https://y.gtimg.cn/music/photo_new/T002R300x300M000002k2G8Z0j3wcO_1.jpg"
@@ -1183,6 +1368,8 @@ mod tests {
         for bad in [
             "https://example.org/abc.jpg?param=64y64",
             "https://p2.music.126.net/abc.jpg?param=1600y1600",
+            "https://p2.music.126.net/abc.jpg?token=xyz&param=1600y1600",
+            "https://p2.music.126.net/abc.jpg?token=xyz",
             "https://p2.music.126.net.example.org/abc.jpg?param=64y64",
             "http://p2.music.126.net/abc.jpg?param=64y64",
             "https://y.gtimg.cn/other.jpg",
