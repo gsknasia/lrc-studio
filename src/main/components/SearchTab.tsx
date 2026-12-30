@@ -387,9 +387,6 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                               ? t.sourceNetEase
                               : t.sourceLrclib}
                         </span>
-                        {c.has_verbatim_hint && (
-                          <span className="badge ok">{t.verbatimCapableBadge}</span>
-                        )}
                         {c.album && (
                           <span style={{ fontSize: 11, color: "var(--muted)" }}>
                             {t.albumPrefix}

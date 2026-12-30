@@ -117,7 +117,6 @@ export const ZH_HANT: Messages = {
   sourceQQ: "QQ 音樂",
   sourceNetEase: "網易雲",
   sourceLrclib: "LRCLIB",
-  verbatimCapableBadge: "支援逐字",
   albumPrefix: "專輯：",
   previewBtn: "預覽",
   hidePreviewBtn: "收起",

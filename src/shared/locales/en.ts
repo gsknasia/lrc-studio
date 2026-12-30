@@ -117,7 +117,6 @@ export const EN: Messages = {
   sourceQQ: "QQ Music",
   sourceNetEase: "NetEase",
   sourceLrclib: "LRCLIB",
-  verbatimCapableBadge: "Verbatim",
   albumPrefix: "Album: ",
   previewBtn: "Preview",
   hidePreviewBtn: "Hide",

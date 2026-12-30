@@ -153,7 +153,6 @@ export interface Messages {
   sourceQQ: string;
   sourceNetEase: string;
   sourceLrclib: string;
-  verbatimCapableBadge: string;
   albumPrefix: string;
   previewBtn: string;
   hidePreviewBtn: string;

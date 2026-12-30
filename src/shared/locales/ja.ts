@@ -117,7 +117,6 @@ export const JA: Messages = {
   sourceQQ: "QQ Music",
   sourceNetEase: "NetEase",
   sourceLrclib: "LRCLIB",
-  verbatimCapableBadge: "逐字対応",
   albumPrefix: "アルバム：",
   previewBtn: "プレビュー",
   hidePreviewBtn: "閉じる",

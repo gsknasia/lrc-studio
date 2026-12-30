@@ -117,7 +117,6 @@ export const ZH_HANS: Messages = {
   sourceQQ: "QQ 音乐",
   sourceNetEase: "网易云",
   sourceLrclib: "LRCLIB",
-  verbatimCapableBadge: "支持逐字",
   albumPrefix: "专辑：",
   previewBtn: "预览",
   hidePreviewBtn: "收起",
