@@ -102,6 +102,13 @@ pub fn looks_like_qrc(content: &str) -> bool {
     RE.is_match(content)
 }
 
+pub fn parse_qrc_content_checked(content: &str) -> Result<Vec<LyricLine>, String> {
+    crate::model::lrc::validate_native_lyric_input(content)?;
+    let lines = parse_qrc_content(content);
+    crate::model::lrc::validate_native_lyric_lines(&lines)?;
+    Ok(lines)
+}
+
 /// Parse QQ Music QRC content format:
 /// `[line_start_ms,line_dur_ms]字(word_start_ms,word_dur_ms)词(word_start_ms,word_dur_ms)...`
 pub fn parse_qrc_content(content: &str) -> Vec<LyricLine> {

@@ -327,22 +327,16 @@ pub(crate) fn commit_settings_revision(
     next: &mut AppSettings,
     effects: PendingSettingsEffects,
 ) {
-    let rev = state
-        .settings_broadcast
-        .seq
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        + 1;
+    // Same lock order as the consumer. Publish the sequence only after both
+    // the snapshot and pending effects are committed, so no wake can consume
+    // a revision with stale data or lose an effect.
+    let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = state.settings_broadcast.effects.lock().unwrap_or_else(|e| e.into_inner());
+    let rev = state.settings_broadcast.seq.load(std::sync::atomic::Ordering::SeqCst) + 1;
     next.revision = rev;
-    {
-        let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-        *live = next.clone();
-    }
-    state
-        .settings_broadcast
-        .effects
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .merge(effects);
+    *live = next.clone();
+    pending.merge(effects);
+    state.settings_broadcast.seq.store(rev, std::sync::atomic::Ordering::SeqCst);
 }
 
 pub(crate) fn notify_settings_applier(state: &AppState) {

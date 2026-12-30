@@ -777,3 +777,82 @@ fn corrupt_meta_json_emits_warning_recovers_backup_and_preserves_original() {
     assert_eq!(fs::read_to_string(dir.join(META_FILE)).unwrap(), "{corrupt json!!!", "original corrupt file must not be silently overwritten");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn provider_ids_separate_near_identical_recordings_but_lyric_formats_do_not() {
+    let root = fixture("provider_ids");
+    let dir = create_no_lyrics_song(&root, "Same", "Artist", "Album", 180_000).unwrap();
+    let mut a = load_song_from_folder(&dir).unwrap().meta;
+    a.no_lyrics = false;
+    a.source = "qqmusic-lrc".into();
+    a.source_id = Some("101:AAA".into());
+    let original = parse_lrc("[00:01]original").lines;
+    let first = save_song_bundle(&root, &mut a, &original).unwrap();
+    let mut b = a.clone();
+    b.source = "qqmusic-qrc".into();
+    b.source_id = Some("102:BBB".into());
+    b.duration_ms += 800;
+    let other = save_song_bundle(&root, &mut b, &parse_lrc("[00:01]other").lines).unwrap();
+    assert_ne!(first, other);
+    assert_eq!(load_song_from_folder(&first).unwrap().lines[0].text, "original");
+    a.source = "qqmusic-qrc".into();
+    assert_eq!(save_song_bundle(&root, &mut a, &original).unwrap(), first);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn generated_companions_share_main_timeline_with_nonzero_offset() {
+    let root = fixture("generated_companions");
+    let dir = create_no_lyrics_song(&root, "Example", "Artist", "", 0).unwrap();
+    let mut meta = load_song_from_folder(&dir).unwrap().meta;
+    meta.no_lyrics = false;
+    meta.offset_ms = 500;
+    meta.embedded_offset_ms = Some(500);
+    let mut lines = parse_lrc("[00:10.000]漢字").lines;
+    lines[0].translation = Some("译文".into());
+    lines[0].romaji = Some("kanji".into());
+    crate::model::lrc::apply_ruby_lrc_strict(&mut lines, "[00:10.000]{漢字|かんじ}");
+    save_song_bundle(&root, &mut meta, &lines).unwrap();
+    let loaded = load_song_from_folder(&dir).unwrap();
+    assert_eq!(loaded.lines[0].translation.as_deref(), Some("译文"));
+    assert_eq!(loaded.lines[0].romaji.as_deref(), Some("kanji"));
+    assert!(!loaded.lines[0].rubies.is_empty());
+    // Explicit zero is independent; it must be remapped exactly once.
+    fs::write(dir.join(TRANS_FILE), "[offset:0]\n[00:09.500]独立译文").unwrap();
+    assert_eq!(load_song_from_folder(&dir).unwrap().lines[0].translation.as_deref(), Some("独立译文"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn settings_revision_is_process_local_even_for_legacy_files() {
+    let root = fixture("settings_revision");
+    let mut settings = load_settings(&root);
+    settings.revision = 16;
+    save_settings(&root, &settings).unwrap();
+    let path = root.join("settings.json");
+    let mut json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(json.get("revision").is_none());
+    json["revision"] = 16.into();
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(load_settings(&root).revision, 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recoverable_metadata_is_used_for_lookup_and_not_overwritten() {
+    let root = fixture("backup_lookup");
+    let dir = create_no_lyrics_song(&root, "Song", "Artist", "Album", 180_000).unwrap();
+    let mut meta = load_song_from_folder(&dir).unwrap().meta;
+    meta.no_lyrics = false;
+    let lines = parse_lrc("[00:01]original").lines;
+    save_song_bundle(&root, &mut meta, &lines).unwrap();
+    update_song_offset(&dir, 250).unwrap();
+    fs::write(dir.join(META_FILE), "{broken").unwrap();
+    assert_eq!(find_local_song_folder(&root, "Artist", "Song"), Some(dir.clone()));
+    assert!(load_local_recording(&root, "Artist", "Song", "Album", 180_000).unwrap().is_some());
+    assert!(save_song_bundle(&root, &mut meta, &parse_lrc("[00:01]new").lines).is_err());
+    assert_eq!(fs::read_to_string(dir.join(META_FILE)).unwrap(), "{broken");
+    assert_eq!(load_song_from_folder(&dir).unwrap().lines[0].text, "original");
+    assert_eq!(list_local_songs(&root).len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}

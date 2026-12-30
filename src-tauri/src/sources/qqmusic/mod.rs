@@ -2,7 +2,7 @@ mod qrc;
 mod search;
 
 pub use qrc::{
-    extract_qrc_lyric_content, extract_qrc_meta_tags, looks_like_qrc, parse_qrc_content,
+    extract_qrc_lyric_content, extract_qrc_meta_tags, looks_like_qrc, parse_qrc_content, parse_qrc_content_checked,
     sanitize_qq_qrc_text,
 };
 pub use search::{search, search_manual};
@@ -15,8 +15,8 @@ use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::model::lrc::{
-    extract_lrc_offset_ms, has_valid_timeline, merge_companion_lines, parse_companion_lrc,
-    parse_lrc,
+    extract_lrc_offset_ms, has_valid_timeline, merge_companion_lines, parse_companion_lrc_checked, map_companion_pairs_offset,
+    parse_lrc_checked,
 };
 use crate::model::LyricType;
 
@@ -305,13 +305,13 @@ pub(super) fn build_qq_lyrics(
 ) -> Result<FetchedLyrics, String> {
     let content = extract_qrc_lyric_content(lyric_text);
     let (mut lines, lyric_type, source_label, offset_ms) = if looks_like_qrc(&content) {
-        let parsed = parse_qrc_content(&content);
+        let parsed = parse_qrc_content_checked(&content)?;
         if !parsed.is_empty() {
             let off = extract_lrc_offset_ms(&content);
             let off = off.or_else(|| extract_lrc_offset_ms(lyric_text));
             (parsed, LyricType::Verbatim, "qqmusic-qrc".to_string(), off)
         } else {
-            let lrc = parse_lrc(&content);
+            let lrc = parse_lrc_checked(&content)?;
             (
                 lrc.lines,
                 lrc.lyric_type.unwrap_or(LyricType::Line),
@@ -320,7 +320,7 @@ pub(super) fn build_qq_lyrics(
             )
         }
     } else {
-        let lrc = parse_lrc(&content);
+        let lrc = parse_lrc_checked(&content)?;
         (
             lrc.lines,
             lrc.lyric_type.unwrap_or(LyricType::Line),
@@ -345,13 +345,14 @@ pub(super) fn build_qq_lyrics(
     if !trans_text.trim().is_empty() {
         let trans_content = extract_qrc_lyric_content(trans_text);
         let trans_pairs = if looks_like_qrc(&trans_content) {
-            parse_qrc_content(&trans_content)
+            parse_qrc_content_checked(&trans_content)?
                 .into_iter()
                 .map(|l| (l.start_ms, l.text))
                 .collect::<Vec<_>>()
         } else {
-            parse_companion_lrc(&trans_content)
+            parse_companion_lrc_checked(&trans_content)?
         };
+        let trans_pairs = map_companion_pairs_offset(trans_pairs, extract_lrc_offset_ms(&trans_content), offset_ms);
         let filtered: Vec<(u64, String)> = trans_pairs
             .into_iter()
             .map(|(ts, t)| (ts, sanitize_qq_qrc_text(&t)))
@@ -364,13 +365,14 @@ pub(super) fn build_qq_lyrics(
     if !roma_text.trim().is_empty() {
         let roma_content = extract_qrc_lyric_content(roma_text);
         let roma_pairs = if looks_like_qrc(&roma_content) {
-            parse_qrc_content(&roma_content)
+            parse_qrc_content_checked(&roma_content)?
                 .into_iter()
                 .map(|l| (l.start_ms, l.text.trim().to_string()))
                 .collect::<Vec<_>>()
         } else {
-            parse_companion_lrc(&roma_content)
+            parse_companion_lrc_checked(&roma_content)?
         };
+        let roma_pairs = map_companion_pairs_offset(roma_pairs, extract_lrc_offset_ms(&roma_content), offset_ms);
         let filtered: Vec<(u64, String)> = roma_pairs
             .into_iter()
             .map(|(ts, t)| (ts, sanitize_qq_qrc_text(&t)))
@@ -391,4 +393,10 @@ pub(super) fn build_qq_lyrics(
         lines,
         cover_url: None,
     })
+}
+
+#[test]
+fn oversized_online_lrc_is_rejected_instead_of_truncated() {
+    let text = format!("[00:01]A\n[00:02]{}\n[00:03]B\n[00:07]C", "x".repeat(33_000));
+    assert!(build_qq_lyrics("1", "Song", "Artist", "", 0, &text, "", "").is_err());
 }

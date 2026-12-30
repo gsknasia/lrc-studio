@@ -3,7 +3,7 @@ use reqwest::Client;
 use serde_json::Value;
 
 use crate::model::lrc::{
-    extract_lrc_offset_ms, merge_companion_lines, parse_companion_lrc, parse_lrc,
+    extract_lrc_offset_ms, merge_companion_lines, parse_companion_lrc_for_target, parse_lrc_checked,
 };
 use crate::model::{LyricLine, LyricType, RubyValidationStatus, SearchCandidate, WordSpan};
 
@@ -324,7 +324,9 @@ pub async fn fetch_lyrics(
         .unwrap_or("");
 
     let (mut lines, lyric_type, source_label, offset_ms) = if !yrc.trim().is_empty() {
+        crate::model::lrc::validate_native_lyric_input(yrc)?;
         let parsed = parse_yrc_content(yrc);
+        crate::model::lrc::validate_native_lyric_lines(&parsed)?;
         let yrc_valid =
             !parsed.is_empty() && crate::model::lrc::has_valid_timeline(&parsed);
         if yrc_valid {
@@ -335,7 +337,7 @@ pub async fn fetch_lyrics(
                 extract_lrc_offset_ms(yrc),
             )
         } else if !lrc.trim().is_empty() {
-            let p = parse_lrc(lrc);
+            let p = parse_lrc_checked(lrc)?;
             if !p.lines.is_empty() && crate::model::lrc::has_valid_timeline(&p.lines) {
                 (
                     p.lines,
@@ -367,7 +369,7 @@ pub async fn fetch_lyrics(
             )
         }
     } else if !lrc.trim().is_empty() {
-        let p = parse_lrc(lrc);
+        let p = parse_lrc_checked(lrc)?;
         (
             p.lines,
             p.lyric_type.unwrap_or(LyricType::Line),
@@ -395,11 +397,11 @@ pub async fn fetch_lyrics(
     };
 
     if !tlyric.trim().is_empty() {
-        let pairs = parse_companion_lrc(tlyric);
+        let pairs = parse_companion_lrc_for_target(tlyric, offset_ms)?;
         merge_companion_lines(&mut lines, &pairs, true);
     }
     if !romalrc.trim().is_empty() {
-        let pairs = parse_companion_lrc(romalrc);
+        let pairs = parse_companion_lrc_for_target(romalrc, offset_ms)?;
         merge_companion_lines(&mut lines, &pairs, false);
     }
 

@@ -97,7 +97,9 @@ pub(crate) fn check_match_with_albums(
         return Err("low score");
     }
     let title = accepted_titles.first().ok_or("missing title")?;
-    if !versions_agree(title, &cand.title, expected_duration_ms, cand.duration_ms) {
+    if !versions_agree(title, &cand.title, expected_duration_ms, cand.duration_ms)
+        || super::decision::primary_title_conflict(title, &cand.title)
+    {
         return Err("version conflict");
     }
     let t_sim = candidate_best_title_sim(accepted_titles, cand);
@@ -167,6 +169,27 @@ pub(crate) fn check_match_with_albums(
         Ok(())
     } else {
         Err("insufficient evidence without artist")
+    }
+}
+
+/// Manual binding may be explicitly overridden, but it must not silently
+/// accept conflicting versions or weak/incomplete identity metadata.
+pub(crate) fn manual_bind_matches(
+    title: &str, artist: &str, album: &str, duration: u64, cand: &SearchCandidate,
+) -> bool {
+    let albums = album_match_status(album, &cand.album, title);
+    if !versions_agree(title, &cand.title, duration, cand.duration_ms)
+        || super::decision::primary_title_conflict(title, &cand.title)
+        || candidate_best_title_sim(&[title.to_owned()], cand) < MIN_AUTO_TITLE_SIM
+        || albums == Some(false)
+        || !duration_ok(duration, cand.duration_ms, albums)
+    {
+        return false;
+    }
+    match lead_agreement(artist, &cand.artist, &cand.artist_aliases) {
+        Some(true) => true,
+        Some(false) => false,
+        None => corroborated(duration, cand.duration_ms, albums),
     }
 }
 

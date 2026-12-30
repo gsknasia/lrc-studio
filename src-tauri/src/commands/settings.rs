@@ -300,16 +300,18 @@ pub fn update_settings(
         Ok(tuple) => tuple,
         Err(err) => {
             if shortcut_changed {
-                // Reconcile OS shortcut with the LATEST committed setting rather than a stale
-                // pre-lock snapshot so concurrent writers never get reverted!
-                let latest_shortcut = state
-                    .settings
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .global_shortcut_enabled;
-                if let Err(rb) = apply_global_shortcut(&app, latest_shortcut) {
-                    eprintln!("Global shortcut rollback failed: {rb}");
+                // A direct rollback can race with a newer successful writer.
+                // Queue reconciliation on the same ordered applier instead.
+                {
+                    let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut latest = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    commit_settings_revision(&state, &mut latest, PendingSettingsEffects {
+                        reconcile_shortcut: true,
+                        emit_ui: true,
+                        ..Default::default()
+                    });
                 }
+                notify_settings_applier(&state);
             }
             return Err(err);
         }

@@ -128,6 +128,8 @@ fn parse_settings(text: &str, defaults: &AppSettings) -> Option<AppSettings> {
     for (key, default) in fallback.as_object()? {
         obj.entry(key.clone()).or_insert_with(|| default.clone());
     }
+    // UI revisions are scoped to this process, never to a persisted file.
+    obj.insert("revision".into(), 0.into());
     let parsed: AppSettings = serde_json::from_value(value).ok()?;
     if parsed.lyrics_dir.trim().is_empty() {
         return None;
@@ -144,7 +146,11 @@ static SETTINGS_WRITER: Mutex<()> = Mutex::new(());
 pub fn save_settings(data_root: &Path, settings: &AppSettings) -> Result<(), String> {
     fs::create_dir_all(data_root).map_err(|e| format!("创建配置目录失败: {e}"))?;
     let settings_path = data_root.join("settings.json");
-    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    let mut persisted = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+    if let Some(obj) = persisted.as_object_mut() {
+        obj.remove("revision");
+    }
+    let json = serde_json::to_string_pretty(&persisted).map_err(|e| e.to_string())?;
     let _guard = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
     super::ensure_regular(&settings_path)?;
     match fs::read(&settings_path) {

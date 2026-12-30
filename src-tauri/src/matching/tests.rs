@@ -536,3 +536,19 @@ fn shared_alias_does_not_merge_distinct_parts() {
         assert!(select_recording(&[&a, &b]).is_none());
     }
 }
+
+#[test]
+fn manual_binding_rejects_conflicting_versions_even_with_aliases() {
+    use super::gate::manual_bind_matches;
+    let mut candidate = result("Song", "Artist", 100.0);
+    assert!(manual_bind_matches("Song", "Artist", "", 180_000, &candidate));
+    assert!(!manual_bind_matches("Song (Live)", "Artist", "", 180_000, &candidate));
+    candidate.title = "Song (Part 2)".into();
+    candidate.title_aliases.push("Song (Part 1)".into());
+    assert!(!manual_bind_matches("Song (Part 1)", "Artist", "", 180_000, &candidate));
+    assert!(check_match(&candidate, &["Song (Part 1)".into()],
+        &[("Artist".into(), "Song (Part 1)".into())], "", 180_000).is_err());
+    candidate.title = "Song".into();
+    candidate.album = "Live Album".into();
+    assert!(!manual_bind_matches("Song", "Artist", "Studio Album", 180_000, &candidate));
+}

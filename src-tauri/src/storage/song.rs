@@ -107,16 +107,26 @@ pub fn read_optional(path: &Path) -> Result<Option<String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+    use std::io::Read;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_LYRIC_FILE_BYTES as u64 + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() > MAX_LYRIC_FILE_BYTES {
+        return Err(format!("{}: 文件超过 4 MiB 安全读取上限", path.display()));
     }
+    String::from_utf8(bytes).map(Some).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn recover_meta_from_backups(
     meta_path: &Path,
     expected_title: Option<&str>,
+    expected_artist: Option<&str>,
+    expected_album: Option<&str>,
 ) -> Option<(serde_json::Value, SongMeta)> {
     for suffix in [".bak", ".bak.1", ".bak.2"] {
         let mut os = meta_path.as_os_str().to_owned();
@@ -131,8 +141,16 @@ fn recover_meta_from_backups(
         let Ok(meta) = serde_json::from_value::<SongMeta>(val.clone()) else {
             continue;
         };
-        if let Some(exp) = expected_title.filter(|s| !s.trim().is_empty()) {
-            if !meta.title.trim().eq_ignore_ascii_case(exp.trim()) {
+        if [(expected_title, meta.title.as_str()), (expected_artist, meta.artist.as_str()),
+            (expected_album, meta.album.as_str())].iter().any(|(expected, actual)|
+                expected.filter(|s| !s.trim().is_empty())
+                    .is_some_and(|exp| !actual.trim().eq_ignore_ascii_case(exp.trim())))
+        {
+            continue;
+        }
+        // Backups must belong to this directory, not to an unrelated recording.
+        if let Some(folder) = meta_path.parent().and_then(Path::file_name).and_then(|s| s.to_str()) {
+            if !meta.folder_name.is_empty() && meta.folder_name != folder {
                 continue;
             }
         }
@@ -200,7 +218,8 @@ pub(crate) fn load_song_locked(folder: &Path) -> Result<LoadedSong, String> {
                 Ok((m, has_field)) => (m, has_field),
                 Err(err) => {
                     if let Some((bak_val, bak_meta)) =
-                        recover_meta_from_backups(&meta_path, parsed.title.as_deref())
+                        recover_meta_from_backups(&meta_path, parsed.title.as_deref(),
+                            parsed.artist.as_deref(), parsed.album.as_deref())
                     {
                         read_warnings.push(format!(
                             "meta.json 已损坏（{err}），已临时从备份恢复元数据，原文件未覆盖"
@@ -218,7 +237,14 @@ pub(crate) fn load_song_locked(folder: &Path) -> Result<LoadedSong, String> {
         Ok(None) => (fallback_meta(), true),
         Err(err) => {
             read_warnings.push(format!("读取 meta.json 失败：{err}"));
-            (fallback_meta(), true)
+            if let Some((bak_val, bak_meta)) = recover_meta_from_backups(&meta_path,
+                parsed.title.as_deref(), parsed.artist.as_deref(), parsed.album.as_deref())
+            {
+                read_warnings.push("已临时从备份恢复元数据，原文件未覆盖".into());
+                (bak_meta, bak_val.get("embedded_offset_ms").is_some())
+            } else {
+                (fallback_meta(), true)
+            }
         }
     };
 
@@ -373,7 +399,8 @@ pub fn save_bundle(
 
     let previous = lyrics_dir.join(&folder_name).join(META_FILE);
     if let Some(json) = read_optional(&previous)? {
-        let old: SongMeta = serde_json::from_str(&json).map_err(|e| format!("meta.json: {e}"))?;
+        let old: SongMeta = serde_json::from_str(&json).map_err(|e|
+            format!("meta.json 已损坏；请先恢复备份，原歌词未覆盖: {e}"))?;
         // Legacy metadata stored only the total. Recover its base from the original LRC.
         let legacy = serde_json::from_str::<serde_json::Value>(&json).map_err(|e| e.to_string())?
             .get("embedded_offset_ms").is_none();

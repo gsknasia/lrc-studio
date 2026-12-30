@@ -25,6 +25,9 @@ static KIND: LazyLock<Regex> = LazyLock::new(|| {
  |(?P<game>\bgame[\s-]*(?:size|edit|ver(?:sion)?)\b)
  |(?P<extended>\bextended\b)
  |(?P<dj>\bdj\b)
+ |(?P<opening>\bopening\b)
+ |(?P<ending>\bending\b)
+ |(?P<part>\b(?:part|chapter|episode|pt\.?)\s*[0-9]+\b)
  |(?P<master>\bremaster(?:ed)?\b)
 ").unwrap()
 });
@@ -85,6 +88,7 @@ fn signature(title: &str) -> (Vec<String>, bool) {
             {
                 match name {
                     "master" => master = true,
+                    "part" => tags.push(format!("part:{}", super::scoring::extract_digit_runs(hit.get(0).unwrap().as_str()).join(","))),
                     "remix" => tags.push(format!(
                         "remix:{}",
                         normalize_key(&KIND.replace_all(label, ""))

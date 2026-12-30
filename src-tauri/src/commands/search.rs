@@ -17,7 +17,7 @@ use crate::model::lrc::{
 use crate::model::{LoadedSong, LyricType, SearchCandidate, SongMeta};
 use crate::sources;
 use crate::sources::qqmusic::{
-    extract_qrc_lyric_content, extract_qrc_meta_tags, looks_like_qrc, parse_qrc_content,
+    extract_qrc_lyric_content, extract_qrc_meta_tags, looks_like_qrc, parse_qrc_content_checked,
     sanitize_qq_qrc_text,
 };
 use crate::sources::qrc_decrypt::{decrypt_qrc_bytes, decrypt_qrc_hex};
@@ -113,24 +113,9 @@ fn candidate_matches_playing_track(
     if !snap.connected || snap.title.trim().is_empty() {
         return true;
     }
-    let titles = [snap.title.clone()];
-    let t_sim = crate::matching::gate::candidate_best_title_sim(&titles, cand);
-    if t_sim < 0.55 {
-        return false;
-    }
-    if !snap.artist.trim().is_empty()
-        && crate::matching::artist::lead_agreement(&snap.artist, &cand.artist, &cand.artist_aliases)
-            == Some(false)
-    {
-        return false;
-    }
-    if snap.duration_ms > 0
-        && cand.duration_ms > 0
-        && snap.duration_ms.abs_diff(cand.duration_ms) > 25_000
-    {
-        return false;
-    }
-    true
+    crate::matching::gate::manual_bind_matches(
+        &snap.title, &snap.artist, &snap.album, snap.duration_ms, cand,
+    )
 }
 
 #[tauri::command]
@@ -317,7 +302,7 @@ pub fn decrypt_local_qrc(bytes: Vec<u8>) -> Result<DecryptedQrcPayload, String> 
     let content = extract_qrc_lyric_content(&decrypted);
     let (title, artist, album) = extract_qrc_meta_tags(&content);
     let (line_count, is_verbatim) = if looks_like_qrc(&content) {
-        let lines = parse_qrc_content(&content);
+        let lines = parse_qrc_content_checked(&content)?;
         let has_words = lines.iter().any(|l| !l.words.is_empty());
         (lines.len(), has_words)
     } else {
@@ -400,7 +385,7 @@ fn parse_companion_qrc_or_lrc(
     let content = unwrap_qrc_or_text(raw);
     let comp_offset = extract_lrc_offset_ms(&content).or_else(|| extract_lrc_offset_ms(raw));
     let pairs = if looks_like_qrc(&content) {
-        parse_qrc_content(&content)
+        parse_qrc_content_checked(&content)?
             .into_iter()
             .map(|l| (l.start_ms, l.text))
             .collect::<Vec<_>>()
@@ -452,7 +437,7 @@ pub async fn import_local_lrc(
 
     let (mut lines, lyric_type, source_name, imported_offset_ms, untimed_count) =
         if looks_like_qrc(&unwrapped) {
-            let parsed_qrc = parse_qrc_content(&unwrapped);
+            let parsed_qrc = parse_qrc_content_checked(&unwrapped)?;
             let is_verbatim = parsed_qrc.iter().any(|l| !l.words.is_empty());
             let off = extract_lrc_offset_ms(&unwrapped);
             let off = off.or_else(|| extract_lrc_offset_ms(&raw_content));

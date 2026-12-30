@@ -231,6 +231,32 @@ pub async fn search_manual(
     .await
 }
 
+#[derive(Default)]
+struct SearchAttempts {
+    succeeded: bool,
+    errors: Vec<String>,
+}
+
+impl SearchAttempts {
+    fn record(&mut self, outcome: Result<Vec<SearchCandidate>, String>, results: &mut Vec<SearchCandidate>) {
+        match outcome {
+            Ok(extra) => {
+                self.succeeded = true;
+                results.extend(extra);
+            }
+            Err(err) => self.errors.push(err),
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.succeeded {
+            Ok(())
+        } else {
+            Err(format!("QQ音乐搜索失败: {}", self.errors.join("; ")))
+        }
+    }
+}
+
 async fn search_inner(
     client: &Client,
     query: &str,
@@ -240,16 +266,11 @@ async fn search_inner(
     expected_duration_ms: u64,
     manual: bool,
 ) -> Result<Vec<SearchCandidate>, String> {
-    let mut results = search_via_smartbox(
-        client,
-        query,
-        expected_title,
-        expected_artist,
-        expected_album,
-        expected_duration_ms,
-    )
-    .await
-    .unwrap_or_default();
+    let mut results = Vec::new();
+    let mut attempts = SearchAttempts::default();
+    attempts.record(search_via_smartbox(
+        client, query, expected_title, expected_artist, expected_album, expected_duration_ms,
+    ).await, &mut results);
 
     if manual {
         // Derive any smartbox cleanup strictly from the user's own query, never from a different playing track.
@@ -267,7 +288,7 @@ async fn search_inner(
                 }
             }
             for fq in extra_queries.into_iter().take(2) {
-                if let Ok(extra) = search_via_smartbox(
+                attempts.record(search_via_smartbox(
                     client,
                     &fq,
                     expected_title,
@@ -275,14 +296,11 @@ async fn search_inner(
                     expected_album,
                     expected_duration_ms,
                 )
-                .await
-                {
-                    results.extend(extra);
-                }
+                .await, &mut results);
             }
         }
         if results.len() < 4 {
-            if let Ok(Ok(extra)) = tokio::time::timeout(
+            attempts.record(tokio::time::timeout(
                 std::time::Duration::from_millis(2500),
                 search_via_musicu(
                     client,
@@ -293,10 +311,7 @@ async fn search_inner(
                     expected_duration_ms,
                 ),
             )
-            .await
-            {
-                results.extend(extra);
-            }
+            .await.unwrap_or_else(|_| Err("QQ音乐 musicu search timed out".into())), &mut results);
         }
     } else {
         // QQ Music `smartbox_new.fcg` is a title-centric prefix/substring lookup:
@@ -328,13 +343,10 @@ async fn search_inner(
                 futs.push(tokio::spawn(async move {
                     search_via_smartbox(&c, &fq, &et, &ea, &eal, expected_duration_ms)
                         .await
-                        .unwrap_or_default()
                 }));
             }
             for h in futs {
-                if let Ok(extra) = h.await {
-                    results.extend(extra);
-                }
+                attempts.record(h.await.unwrap_or_else(|err| Err(err.to_string())), &mut results);
             }
         }
 
@@ -342,7 +354,7 @@ async fn search_inner(
         // (e.g. common single-word titles like "Show"/"Stay"/"Home" where smartbox's 4 slots
         // are occupied by unrelated artists).
         if !has_promising_qq_hit(&results, expected_title, expected_artist) {
-            if let Ok(Ok(extra)) = tokio::time::timeout(
+            attempts.record(tokio::time::timeout(
                 std::time::Duration::from_millis(2500),
                 search_via_musicu(
                     client,
@@ -353,12 +365,13 @@ async fn search_inner(
                     expected_duration_ms,
                 ),
             )
-            .await
-            {
-                results.extend(extra);
-            }
+            .await.unwrap_or_else(|_| Err("QQ音乐 musicu search timed out".into())), &mut results);
         }
     }
+
+    // An empty result from a successful endpoint is not a network error; an
+    // entirely failed search must not be reported as a successful empty list.
+    attempts.check()?;
 
     // Deduplicate before enriching
     let mut seen = std::collections::HashSet::new();
@@ -510,6 +523,11 @@ async fn search_via_smartbox(
         .await
         .map_err(|e| format!("QQ音乐 smartbox JSON 解析失败: {e}"))?;
 
+    if val.get("code").and_then(Value::as_i64).is_some_and(|code| code != 0)
+        || !val.get("data").is_some_and(Value::is_object)
+    {
+        return Err("QQ音乐 smartbox returned an invalid response".into());
+    }
     let list = val
         .pointer("/data/song/itemlist")
         .and_then(|v| v.as_array())
@@ -620,6 +638,12 @@ pub(crate) async fn search_via_musicu(
         .await
         .map_err(|e| format!("QQ音乐搜索 JSON 解析失败: {e}"))?;
 
+    if val.get("code").and_then(Value::as_i64).is_some_and(|code| code != 0)
+        || val.pointer("/req/code").and_then(Value::as_i64).is_some_and(|code| code != 0)
+        || !val.pointer("/req/data/body/song/list").is_some_and(Value::is_array)
+    {
+        return Err("QQ音乐 musicu returned an invalid response".into());
+    }
     let list = val
         .pointer("/req/data/body/song/list")
         .and_then(|v| v.as_array())
@@ -739,4 +763,17 @@ mod tests {
         rank_for_details(&mut hits, "Alice");
         assert_eq!(hits[0].artist, "Alice");
     }
+}
+
+#[test]
+fn qq_search_attempts_distinguish_empty_success_from_total_failure() {
+    let mut attempts = SearchAttempts::default();
+    let mut results = Vec::new();
+    attempts.record(Err("429".into()), &mut results);
+    attempts.record(Err("timeout".into()), &mut results);
+    let err = attempts.check().unwrap_err();
+    assert!(err.contains("429") && err.contains("timeout"));
+    attempts.record(Ok(vec![]), &mut results);
+    assert!(attempts.check().is_ok());
+    assert!(results.is_empty());
 }

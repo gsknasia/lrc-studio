@@ -1,7 +1,7 @@
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::model::lrc::parse_lrc;
+use crate::model::lrc::parse_lrc_checked;
 use crate::model::{LyricType, SearchCandidate};
 
 use super::{score_candidate, FetchedLyrics};
@@ -135,7 +135,7 @@ pub async fn fetch_lyrics(
         return Err("LRCLIB 未包含歌词内容".to_string());
     };
 
-    let parsed = parse_lrc(content);
+    let parsed = parse_lrc_checked(content)?;
     if parsed.lines.is_empty() {
         return Err("LRCLIB 歌词解析为空".to_string());
     }

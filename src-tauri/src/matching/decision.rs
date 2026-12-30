@@ -81,6 +81,17 @@ fn title_pairs_match((af, a_stripped): &(String, String), (bf, b_stripped): &(St
     false
 }
 
+/// A shared stripped title/alias cannot hide conflicting primary qualifiers.
+pub(crate) fn primary_title_conflict(a: &str, b: &str) -> bool {
+    let pair = |title: &str| {
+        let core = clean_title_for_search(title);
+        (normalize_key(&core), normalize_key(&strip_trailing_paren(&core)))
+    };
+    let ap = pair(a);
+    let bp = pair(b);
+    !ap.1.is_empty() && ap.1 == bp.1 && !title_pairs_match(&ap, &bp)
+}
+
 fn with_title_feat(artist: &str, title: &str) -> Option<String> {
     let feats = extract_title_featured_artists(title);
     if feats.is_empty() {

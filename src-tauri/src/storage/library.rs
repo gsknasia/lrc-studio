@@ -3,7 +3,7 @@ use super::{
     atomic_write, is_pure_numeric_folder, parse_folder_number, read_optional, transaction,
     INDEX_FILE, LYRIC_FILE, META_FILE, ROMA_FILE, RUBY_FILE, TRANS_FILE,
 };
-use crate::model::lrc::{parse_companion_lrc, parse_lrc};
+use crate::model::lrc::parse_companion_lrc;
 use crate::model::{LyricType, SongMeta};
 use std::collections::BTreeMap;
 use std::fs;
@@ -52,6 +52,16 @@ pub fn sanitize_folder_name(artist: &str, title: &str) -> String {
     clean
 }
 
+/// Must be called under WRITER. Keep the normal lookup inexpensive, but use
+/// the same backup validation and legacy fallback as a direct song load.
+fn read_lookup_meta(path: &Path) -> Option<SongMeta> {
+    let meta = match read_optional(&path.join(META_FILE)) {
+        Ok(Some(raw)) => serde_json::from_str::<SongMeta>(&raw).ok(),
+        _ => None,
+    };
+    meta.or_else(|| super::load_song_locked(path).ok().map(|song| song.meta))
+}
+
 /// Write `data/lyrics/index.json` mapping every 5-digit folder ID (`00001`, `00002`, ...) to its
 /// song metadata and companion-file availability so AI tools and fast lookups can read one file.
 pub fn write_library_index(lyrics_dir: &Path) {
@@ -72,9 +82,7 @@ pub fn write_library_index(lyrics_dir: &Path) {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let num = parse_folder_number(&folder_name).unwrap_or(0);
-        let meta = fs::read_to_string(path.join(META_FILE))
-            .ok()
-            .and_then(|t| serde_json::from_str::<SongMeta>(&t).ok());
+        let meta = read_lookup_meta(&path);
         let (title, artist, album, source, lyric_type, no_lyrics, updated_at) = match meta {
             Some(m) => (
                 m.title,
@@ -152,25 +160,24 @@ pub(super) fn same_recording_meta(saved: &SongMeta, target: &SongMeta) -> bool {
         return false;
     }
 
-    // Same non-generic provider & source_id is a strong recording match.
+    // A provider's track ID is authoritative regardless of lyric format.
+    // Different IDs must NEVER authorize destructive replacement.
+    let provider = |source: &str| source.trim().to_ascii_lowercase();
+    let saved_source = provider(&saved.source);
+    let target_source = provider(&target.source);
+    fn family(source: &str) -> &str {
+        match source {
+        "qqmusic-qrc" | "qqmusic-lrc" => "qqmusic",
+        "netease-yrc" | "netease-lrc" => "netease",
+        other => other,
+        }
+    }
     if !is_generic_source(&saved.source)
-        && saved.source.eq_ignore_ascii_case(&target.source)
+        && family(&saved_source) == family(&target_source)
         && saved.source_id.as_deref().is_some_and(|s| !s.trim().is_empty())
         && target.source_id.as_deref().is_some_and(|s| !s.trim().is_empty())
     {
-        if saved.source_id == target.source_id {
-            return true;
-        }
-        // Distinct source_ids from the same provider with differing album or duration (>3.5s)
-        // represent distinct releases/recordings.
-        let albums = album_match_status(&target.album, &saved.album, &target.title);
-        if albums == Some(false)
-            || (target.duration_ms > 0
-                && saved.duration_ms > 0
-                && target.duration_ms.abs_diff(saved.duration_ms) > 3_500)
-        {
-            return false;
-        }
+        return saved.source_id == target.source_id;
     }
 
     if !versions_agree(&target.title, &saved.title, target.duration_ms, saved.duration_ms) {
@@ -179,6 +186,13 @@ pub(super) fn same_recording_meta(saved: &SongMeta, target: &SongMeta) -> bool {
     let albums = album_match_status(&target.album, &saved.album, &target.title);
     if albums == Some(false) {
         return false;
+    }
+    // Different catalogs cannot prove identity by their IDs. Require both
+    // album and tight duration agreement before reusing a provider recording.
+    if !is_generic_source(&saved.source) && !is_generic_source(&target.source) {
+        return albums == Some(true)
+            && saved.duration_ms > 0 && target.duration_ms > 0
+            && saved.duration_ms.abs_diff(target.duration_ms) <= 3_500;
     }
     if target.duration_ms > 0 && saved.duration_ms > 0 {
         let max_diff = if albums == Some(true) { 15_000 } else { 8_000 };
@@ -209,31 +223,7 @@ pub(super) fn matching_recording_folder(
         if !readable_folder(&dir) {
             continue;
         }
-        let saved_meta = match read_optional(&dir.join(META_FILE)) {
-            Ok(Some(raw)) => serde_json::from_str::<SongMeta>(&raw).ok(),
-            Ok(None) => read_optional(&dir.join(LYRIC_FILE)).ok().flatten().map(|raw| {
-                let v = parse_lrc(&raw);
-                SongMeta {
-                    title: v
-                        .title
-                        .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned()),
-                    artist: v.artist.unwrap_or_default(),
-                    album: v.album.unwrap_or_default(),
-                    duration_ms: 0,
-                    source: v.by.unwrap_or_else(|| "local".to_string()),
-                    source_id: None,
-                    offset_ms: v.offset_ms.unwrap_or_default(),
-                    embedded_offset_ms: v.offset_ms,
-                    lyric_type: v.lyric_type.unwrap_or(LyricType::Line),
-                    folder_name: entry.file_name().to_string_lossy().into_owned(),
-                    song_number: None,
-                    updated_at: String::new(),
-                    cover_url: None,
-                    no_lyrics: false,
-                }
-            }),
-            Err(_) => None,
-        };
+        let saved_meta = read_lookup_meta(&dir);
         let same = saved_meta
             .as_ref()
             .is_some_and(|saved| same_recording_meta(saved, target));
@@ -294,21 +284,10 @@ pub(crate) fn find_local_recording(
         if !readable_folder(&path) {
             return;
         }
-        let meta = match fs::read_to_string(path.join(META_FILE)) {
-            Ok(raw) => {
-                let Ok(meta) = serde_json::from_str::<SongMeta>(&raw) else {
-                    return;
-                };
-                meta
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let Ok(song) = super::load_song_locked(&path) else {
-                    return;
-                };
-                song.meta
-            }
-            Err(_) => return,
-        };
+        if transaction::recover(&path).is_err() {
+            return;
+        }
+        let Some(meta) = read_lookup_meta(&path) else { return; };
         if !matches_title(&meta.title) {
             return;
         }
@@ -378,13 +357,11 @@ pub fn list_local_songs(lyrics_dir: &Path) -> Vec<SongMeta> {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let parsed_num = parse_folder_number(&folder_name);
-        if let Ok(meta_text) = fs::read_to_string(path.join(META_FILE)) {
-            if let Ok(mut meta) = serde_json::from_str::<SongMeta>(&meta_text) {
-                meta.folder_name = folder_name;
-                meta.song_number = parsed_num.or(meta.song_number);
-                list.push(meta);
-                continue;
-            }
+        if let Some(mut meta) = read_lookup_meta(&path) {
+            meta.folder_name = folder_name;
+            meta.song_number = parsed_num.or(meta.song_number);
+            list.push(meta);
+            continue;
         }
         list.push(SongMeta {
             title: folder_name.clone(),

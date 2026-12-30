@@ -61,6 +61,27 @@ pub const MAX_LRC_EXPANDED_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_LRC_TOTAL_LINES: usize = 10_000;
 pub const MAX_LRC_TOTAL_WORD_SPANS: usize = 120_000;
 
+/// Validate raw native word-timed formats before regex parsing.
+pub(crate) fn validate_native_lyric_input(input: &str) -> Result<(), String> {
+    if input.len() > MAX_LYRIC_FILE_BYTES
+        || input.lines().any(|line| line.len() > MAX_LRC_LINE_BYTES)
+        || input.lines().count() > MAX_LRC_TOTAL_LINES
+    {
+        return Err("Lyric exceeds safe parser limits".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_native_lyric_lines(lines: &[LyricLine]) -> Result<(), String> {
+    if lines.len() > MAX_LRC_TOTAL_LINES
+        || lines.iter().map(|line| line.words.len()).sum::<usize>() > MAX_LRC_TOTAL_WORD_SPANS
+        || lines.iter().map(|line| line.text.len()).sum::<usize>() > MAX_LRC_EXPANDED_BYTES
+    {
+        return Err("Parsed lyric exceeds safe limits".into());
+    }
+    Ok(())
+}
+
 /// Map a timestamp from a companion file's `[offset]` coordinate space onto the primary lyric's
 /// `[offset]` coordinate space (`displayed_position = wall_clock + embedded_offset`).
 pub fn adjust_companion_timestamp(
@@ -78,7 +99,9 @@ pub fn map_companion_pairs_offset(
     companion_offset: Option<i64>,
     target_offset: Option<i64>,
 ) -> Vec<(u64, String)> {
-    if companion_offset.unwrap_or_default() == target_offset.unwrap_or_default() {
+    // Untagged companions (including older LrcStudio-generated files) are
+    // already expressed on the primary timeline. An explicit zero is independent.
+    if companion_offset.is_none() || companion_offset == target_offset {
         return pairs;
     }
     pairs
