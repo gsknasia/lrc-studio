@@ -32,6 +32,7 @@ export function useOffsetWriter(key: string, global: boolean, onError: (error: u
 export function useQueuedSettings(onError: (error: unknown) => void) {
   const [settings, render] = useState<AppSettings | null>(null);
   const confirmed = useRef<AppSettings | null>(null);
+  const confirmedRevision = useRef(0);
   const latestDisplay = useRef<AppSettings | null>(null);
   const queued = useRef<ReturnType<typeof collectSettings> | undefined>(undefined);
   const sending = useRef<typeof queued.current>(undefined);
@@ -50,8 +51,24 @@ export function useQueuedSettings(onError: (error: unknown) => void) {
     latestDisplay.current = display;
     render(display);
   };
-  const setSettings = (value: AppSettings | null) => {
+  const acceptConfirmed = (value: AppSettings | null) => {
+    if (!value) {
+      confirmed.current = null;
+      confirmedRevision.current = 0;
+      return;
+    }
+    const incomingRev = typeof value.revision === "number" ? value.revision : 0;
+    // Discard stale responses or out-of-order events whose revision lags behind confirmed state.
+    if (incomingRev > 0 && incomingRev < confirmedRevision.current) {
+      return;
+    }
+    if (incomingRev > confirmedRevision.current) {
+      confirmedRevision.current = incomingRev;
+    }
     confirmed.current = value;
+  };
+  const setSettings = (value: AppSettings | null) => {
+    acceptConfirmed(value);
     sync();
   };
   const flush = (): Promise<void> => {
@@ -67,7 +84,7 @@ export function useQueuedSettings(onError: (error: unknown) => void) {
           baseSettings: base,
           newSettings: next,
         });
-        if (saved) confirmed.current = saved;
+        if (saved) acceptConfirmed(saved);
         else if (confirmed.current === base) confirmed.current = next;
       } catch (error) {
         fail.current(error);

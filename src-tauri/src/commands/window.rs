@@ -35,14 +35,25 @@ pub(crate) fn save_window_settings_with_geometry(
     let next = {
         let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let prev_visible = next.overlay.visible;
         apply_geometry(&mut next);
         edit(&mut next)?;
+        let became_visible = !prev_visible && next.overlay.visible;
         // Persist completely outside `state.settings` lock so `playback_sync` and UI reads never stall.
         crate::storage::save_settings(&state.data_root, &next)?;
-        {
-            let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-            *live = next.clone();
-        }
+        super::commit_settings_revision(
+            state,
+            &mut next,
+            super::PendingSettingsEffects {
+                apply_full: false,
+                language_changed: false,
+                pin_changed: false,
+                restore_overlay_geometry: became_visible,
+                apply_overlay_state: true,
+                reconcile_shortcut: false,
+                emit_ui: true,
+            },
+        );
         next
     };
     Ok(next)

@@ -6,7 +6,8 @@ use crate::model::{LyricLine, LyricType, SearchCandidate};
 
 use super::{
     apple_resolve, build_smart_queries, companion_time, dedup_and_sort_candidates, fetch_candidate,
-    score_candidate_with_aliases, search_qq_and_netease, AutoFetchOutcome, FetchedLyrics,
+    score_candidate_with_aliases, search_qq_and_netease_with_stats, AutoFetchOutcome,
+    FetchFailureKind, FetchedLyrics, ProviderSearchStats,
 };
 
 fn has_meaningful_translation(lines: &[LyricLine]) -> bool {
@@ -76,26 +77,35 @@ async fn run_pass2_fallbacks(
     album: &str,
     duration_ms: u64,
     all_candidates: &mut Vec<SearchCandidate>,
+    stats: &mut ProviderSearchStats,
 ) {
     if queries.len() >= 4 {
-        let (b2, b3, b4) = tokio::join!(
-            search_qq_and_netease(client, &queries[1], title, artist, album, duration_ms),
-            search_qq_and_netease(client, &queries[2], title, artist, album, duration_ms),
-            search_qq_and_netease(client, &queries[3], title, artist, album, duration_ms),
+        let ((b2, s2), (b3, s3), (b4, s4)) = tokio::join!(
+            search_qq_and_netease_with_stats(client, &queries[1], title, artist, album, duration_ms),
+            search_qq_and_netease_with_stats(client, &queries[2], title, artist, album, duration_ms),
+            search_qq_and_netease_with_stats(client, &queries[3], title, artist, album, duration_ms),
         );
         all_candidates.extend(b2);
         all_candidates.extend(b3);
         all_candidates.extend(b4);
+        stats.merge(s2);
+        stats.merge(s3);
+        stats.merge(s4);
     } else if queries.len() >= 3 {
-        let (b2, b3) = tokio::join!(
-            search_qq_and_netease(client, &queries[1], title, artist, album, duration_ms),
-            search_qq_and_netease(client, &queries[2], title, artist, album, duration_ms),
+        let ((b2, s2), (b3, s3)) = tokio::join!(
+            search_qq_and_netease_with_stats(client, &queries[1], title, artist, album, duration_ms),
+            search_qq_and_netease_with_stats(client, &queries[2], title, artist, album, duration_ms),
         );
         all_candidates.extend(b2);
         all_candidates.extend(b3);
+        stats.merge(s2);
+        stats.merge(s3);
     } else if queries.len() >= 2 {
-        let b2 = search_qq_and_netease(client, &queries[1], title, artist, album, duration_ms).await;
+        let (b2, s2) =
+            search_qq_and_netease_with_stats(client, &queries[1], title, artist, album, duration_ms)
+                .await;
         all_candidates.extend(b2);
+        stats.merge(s2);
     }
     dedup_and_sort_candidates(all_candidates);
 }
@@ -112,6 +122,7 @@ async fn run_apple_canonical_pass(
     gate_albums: &mut Vec<String>,
     gate_duration: &mut u64,
     all_candidates: &mut Vec<SearchCandidate>,
+    stats: &mut ProviderSearchStats,
     log: &mut String,
 ) {
     let Some(resolved) =
@@ -154,7 +165,7 @@ async fn run_apple_canonical_pass(
     log.push_str(&format!("Canonical Queries: {:?}\n", canon_queries));
 
     if let Some(q0) = canon_queries.first() {
-        let cb1 = search_qq_and_netease(
+        let (cb1, s1) = search_qq_and_netease_with_stats(
             client,
             q0,
             &resolved.cjk_core_title,
@@ -164,9 +175,10 @@ async fn run_apple_canonical_pass(
         )
         .await;
         all_candidates.extend(cb1);
+        stats.merge(s1);
     }
     if let Some(q1) = canon_queries.get(1) {
-        let cb2 = search_qq_and_netease(
+        let (cb2, s2) = search_qq_and_netease_with_stats(
             client,
             q1,
             &resolved.title,
@@ -176,6 +188,7 @@ async fn run_apple_canonical_pass(
         )
         .await;
         all_candidates.extend(cb2);
+        stats.merge(s2);
     }
     // Re-score all candidates against canonical metadata too, keeping the higher score
     for c in all_candidates.iter_mut() {
@@ -278,6 +291,7 @@ pub async fn auto_fetch_best_with_options(
         log.push_str("Result: ABORT (empty title)\n");
         return AutoFetchOutcome {
             result: Err("歌曲标题为空，无法搜索歌词".to_string()),
+            failure_kind: Some(FetchFailureKind::NotFound),
             diagnostic_log: log,
         };
     }
@@ -285,6 +299,7 @@ pub async fn auto_fetch_best_with_options(
     log.push_str(&format!("Queries: {:?}\n", queries));
 
     let mut all_candidates: Vec<SearchCandidate> = Vec::new();
+    let mut search_stats = ProviderSearchStats::default();
     let mut gate_albums: Vec<String> = if album.trim().is_empty() {
         Vec::new()
     } else {
@@ -295,8 +310,11 @@ pub async fn auto_fetch_best_with_options(
     let mut accepted_pairs: Vec<(String, String)> = vec![(artist.to_string(), title.to_string())];
 
     // Pass 1: lean query (`core_title + primary_artist`) — hits 95%+ of songs in a single fast request!
-    let b1 = search_qq_and_netease(client, &queries[0], title, artist, album, duration_ms).await;
+    let (b1, s1) =
+        search_qq_and_netease_with_stats(client, &queries[0], title, artist, album, duration_ms)
+            .await;
     all_candidates.extend(b1);
+    search_stats.merge(s1);
     dedup_and_sort_candidates(&mut all_candidates);
 
     let best_after_p1 = all_candidates
@@ -316,6 +334,7 @@ pub async fn auto_fetch_best_with_options(
             album,
             duration_ms,
             &mut all_candidates,
+            &mut search_stats,
         )
         .await;
     }
@@ -343,6 +362,7 @@ pub async fn auto_fetch_best_with_options(
             &mut gate_albums,
             &mut gate_duration,
             &mut all_candidates,
+            &mut search_stats,
             &mut log,
         )
         .await;
@@ -395,23 +415,44 @@ pub async fn auto_fetch_best_with_options(
         log.push_str("Result: AMBIGUOUS (conflicting recordings within 5 points)\n");
         return AutoFetchOutcome {
             result: Err("存在多个相近版本，请手动选择歌词".into()),
+            failure_kind: Some(FetchFailureKind::Ambiguous),
             diagnostic_log: log,
         };
     };
 
     if verified.is_empty() {
+        if all_candidates.is_empty() && search_stats.succeeded == 0 {
+            let kind = if search_stats.rate_limited > 0 {
+                FetchFailureKind::RateLimited
+            } else {
+                FetchFailureKind::NetworkError
+            };
+            log.push_str(&format!(
+                "Result: {:?} (all search providers failed: {:?})\n",
+                kind, search_stats.last_error
+            ));
+            return AutoFetchOutcome {
+                result: Err(search_stats
+                    .last_error
+                    .unwrap_or_else(|| "网络请求失败或接口限流".to_string())),
+                failure_kind: Some(kind),
+                diagnostic_log: log,
+            };
+        }
         log.push_str(&format!(
             "Result: REJECTED (no QQ/NetEase candidate passed strict gate: score >= {}, title_sim >= {}, artist match, duration diff <= {}ms)\n",
             MIN_AUTO_MATCH_SCORE, MIN_AUTO_TITLE_SIM, MAX_AUTO_DURATION_DIFF_MS
         ));
         return AutoFetchOutcome {
             result: Err("QQ音乐与网易云均未找到高置信度匹配歌词（已暂停歌词展示），可手动搜词或导入".to_string()),
+            failure_kind: Some(FetchFailureKind::NotFound),
             diagnostic_log: log,
         };
     }
 
     let mut qq_best: Option<(FetchedLyrics, f64)> = None;
     let mut ncm_best: Option<(FetchedLyrics, f64)> = None;
+    let mut fetch_stats = ProviderSearchStats::default();
     let fetch_order: [&str; 2] = if pref_is_qq {
         ["qqmusic", "netease"]
     } else {
@@ -421,7 +462,9 @@ pub async fn auto_fetch_best_with_options(
     for &src_name in &fetch_order {
         let is_pref_src = src_name == pref_name;
         for cand in verified.iter().filter(|c| c.source == src_name).take(2) {
-            if let Ok(fetched) = fetch_candidate(client, cand).await {
+            let fetched_res = fetch_candidate(client, cand).await;
+            fetch_stats.record_result(&fetched_res);
+            if let Ok(fetched) = fetched_res {
                 if !has_valid_timeline(&fetched.lines) || fetched.lyric_type == LyricType::Plain {
                     log.push_str(&format!(
                         "Skipped: [{}] {} ({}) — 无有效时间轴/纯文本或纯音乐占位\n",
@@ -437,6 +480,7 @@ pub async fn auto_fetch_best_with_options(
                     ));
                     return AutoFetchOutcome {
                         result: Ok(fetched),
+                        failure_kind: None,
                         diagnostic_log: log,
                     };
                 }
@@ -532,13 +576,24 @@ pub async fn auto_fetch_best_with_options(
         ));
         return AutoFetchOutcome {
             result: Ok(best),
+            failure_kind: None,
             diagnostic_log: log,
         };
     }
 
-    log.push_str("Result: FAILED (no QQ/NetEase candidate had valid synced timeline)\n");
+    let failure_kind = if fetch_stats.succeeded == 0 && (fetch_stats.rate_limited > 0 || fetch_stats.network_errors > 0) {
+        if fetch_stats.rate_limited > 0 {
+            FetchFailureKind::RateLimited
+        } else {
+            FetchFailureKind::NetworkError
+        }
+    } else {
+        FetchFailureKind::NotFound
+    };
+    log.push_str(&format!("Result: FAILED ({failure_kind:?})\n"));
     AutoFetchOutcome {
         result: Err("QQ音乐与网易云均未返回带有效时间轴的歌词，可尝试手动搜索或导入本地 LRC".to_string()),
+        failure_kind: Some(failure_kind),
         diagnostic_log: log,
     }
 }

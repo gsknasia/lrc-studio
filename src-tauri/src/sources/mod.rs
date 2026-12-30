@@ -30,9 +30,77 @@ pub struct FetchedLyrics {
     pub cover_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchFailureKind {
+    NotFound,
+    Ambiguous,
+    RateLimited,
+    NetworkError,
+}
+
+impl FetchFailureKind {
+    pub fn as_status(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::Ambiguous => "ambiguous",
+            Self::RateLimited => "rate_limited",
+            Self::NetworkError => "network_error",
+        }
+    }
+}
+
+pub fn classify_provider_error(err: &str) -> FetchFailureKind {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("429")
+        || lower.contains("406")
+        || lower.contains("rate")
+        || lower.contains("limit")
+        || lower.contains("throttl")
+        || err.contains("限流")
+        || err.contains("频繁")
+    {
+        FetchFailureKind::RateLimited
+    } else {
+        FetchFailureKind::NetworkError
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ProviderSearchStats {
+    pub succeeded: usize,
+    pub rate_limited: usize,
+    pub network_errors: usize,
+    pub last_error: Option<String>,
+}
+
+impl ProviderSearchStats {
+    pub fn merge(&mut self, other: Self) {
+        self.succeeded += other.succeeded;
+        self.rate_limited += other.rate_limited;
+        self.network_errors += other.network_errors;
+        if other.last_error.is_some() {
+            self.last_error = other.last_error;
+        }
+    }
+
+    pub fn record_result<T>(&mut self, res: &Result<T, String>) {
+        match res {
+            Ok(_) => self.succeeded += 1,
+            Err(err) => {
+                match classify_provider_error(err) {
+                    FetchFailureKind::RateLimited => self.rate_limited += 1,
+                    _ => self.network_errors += 1,
+                }
+                self.last_error = Some(err.clone());
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AutoFetchOutcome {
     pub result: Result<FetchedLyrics, String>,
+    pub failure_kind: Option<FetchFailureKind>,
     pub diagnostic_log: String,
 }
 
@@ -60,8 +128,7 @@ async fn response_json<T: serde::de::DeserializeOwned>(response: reqwest::Respon
 
 // displayed_position = wall_clock + embedded_offset
 fn companion_time(time: u64, donor: Option<i64>, target: Option<i64>) -> Option<u64> {
-    let adjusted = time as i128 - donor.unwrap_or_default() as i128 + target.unwrap_or_default() as i128;
-    u64::try_from(adjusted).ok()
+    crate::model::lrc::adjust_companion_timestamp(time, donor, target)
 }
 
 #[test]
@@ -82,14 +149,14 @@ pub fn build_http_client() -> Client {
 
 /// Fast domestic-first concurrent search against QQ Music and NetEase Cloud Music only.
 /// Avoids slow overseas LRCLIB latency during automatic track switching!
-pub async fn search_qq_and_netease(
+pub async fn search_qq_and_netease_with_stats(
     client: &Client,
     query: &str,
     expected_title: &str,
     expected_artist: &str,
     expected_album: &str,
     expected_duration_ms: u64,
-) -> Vec<SearchCandidate> {
+) -> (Vec<SearchCandidate>, ProviderSearchStats) {
     let (qq_res, ncm_res) = tokio::join!(
         qqmusic::search(
             client,
@@ -109,6 +176,10 @@ pub async fn search_qq_and_netease(
         ),
     );
 
+    let mut stats = ProviderSearchStats::default();
+    stats.record_result(&qq_res);
+    stats.record_result(&ncm_res);
+
     let mut all = Vec::new();
     if let Ok(mut list) = qq_res {
         all.append(&mut list);
@@ -118,12 +189,10 @@ pub async fn search_qq_and_netease(
     }
 
     dedup_and_sort_candidates(&mut all);
-    all
+    (all, stats)
 }
 
-/// Manual search: prioritizes QQ Music & NetEase (fast), never injects playing-track fallback
-/// queries into QQ smartbox, and only includes LRCLIB if needed within a short timeout.
-pub async fn search_all(
+pub async fn search_qq_and_netease(
     client: &Client,
     query: &str,
     expected_title: &str,
@@ -131,6 +200,30 @@ pub async fn search_all(
     expected_album: &str,
     expected_duration_ms: u64,
 ) -> Vec<SearchCandidate> {
+    search_qq_and_netease_with_stats(
+        client,
+        query,
+        expected_title,
+        expected_artist,
+        expected_album,
+        expected_duration_ms,
+    )
+    .await
+    .0
+}
+
+/// Manual search: prioritizes QQ Music & NetEase (fast), never injects playing-track fallback
+/// queries into QQ smartbox, and only includes LRCLIB if needed within a short timeout.
+/// Returns `Err` when ALL queried providers fail (network/timeout/rate-limit) so callers can
+/// distinguish network/rate-limit errors from a genuine empty result.
+pub async fn search_all(
+    client: &Client,
+    query: &str,
+    expected_title: &str,
+    expected_artist: &str,
+    expected_album: &str,
+    expected_duration_ms: u64,
+) -> Result<Vec<SearchCandidate>, String> {
     let (qq_res, ncm_res) = tokio::join!(
         qqmusic::search_manual(
             client,
@@ -149,6 +242,10 @@ pub async fn search_all(
             expected_duration_ms,
         ),
     );
+    let mut stats = ProviderSearchStats::default();
+    stats.record_result(&qq_res);
+    stats.record_result(&ncm_res);
+
     let mut all = Vec::new();
     if let Ok(mut list) = qq_res {
         all.append(&mut list);
@@ -160,7 +257,7 @@ pub async fn search_all(
 
     // Only query overseas LRCLIB as a fallback if QQ + NetEase returned very few results
     if all.len() < 3 {
-        if let Ok(Ok(mut lrc_list)) = tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_millis(2500),
             lrclib::search(
                 client,
@@ -173,12 +270,37 @@ pub async fn search_all(
         )
         .await
         {
-            all.append(&mut lrc_list);
-            dedup_and_sort_candidates(&mut all);
+            Ok(Ok(mut lrc_list)) => {
+                stats.succeeded += 1;
+                all.append(&mut lrc_list);
+                dedup_and_sort_candidates(&mut all);
+            }
+            Ok(Err(err)) => {
+                stats.record_result::<()>(&Err(err));
+            }
+            Err(_) => {
+                stats.network_errors += 1;
+                if stats.last_error.is_none() {
+                    stats.last_error = Some("LRCLIB 请求超时".to_string());
+                }
+            }
         }
     }
 
-    all
+    if all.is_empty() && stats.succeeded == 0 {
+        if stats.rate_limited > 0 {
+            return Err(format!(
+                "歌词搜索服务触发限流，请稍后重试（{}）",
+                stats.last_error.unwrap_or_else(|| "429/406".into())
+            ));
+        }
+        return Err(format!(
+            "歌词搜索网络请求失败或超时，请检查网络连接（{}）",
+            stats.last_error.unwrap_or_else(|| "所有源均不可达".into())
+        ));
+    }
+
+    Ok(all)
 }
 
 /// Decide whether a user's manual query targets the currently playing SMTC track (so scoring

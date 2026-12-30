@@ -313,6 +313,8 @@ pub enum UiTheme {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
     pub ui_theme: UiTheme,
     #[serde(default)]
     pub force_smtc_seek: bool,

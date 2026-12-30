@@ -63,6 +63,15 @@ export const MainTopbar: React.FC<MainTopbarProps> = ({
         {fetchStatus === "loading" && (
           <span className="badge warn">{t.matchingBadge}</span>
         )}
+        {!song && fetchStatus === "ambiguous" && (
+          <span className="badge warn">{t.statusAmbiguousBadge}</span>
+        )}
+        {!song && fetchStatus === "rate_limited" && (
+          <span className="badge err">{t.statusRateLimitedBadge}</span>
+        )}
+        {!song && fetchStatus === "network_error" && (
+          <span className="badge err">{t.statusNetworkErrorBadge}</span>
+        )}
       </div>
 
       <div className="topbar-actions">

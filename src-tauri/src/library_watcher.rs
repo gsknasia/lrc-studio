@@ -1,8 +1,9 @@
-use crate::{commands::{emit_main, emit_ui, refresh_library, AppState}, storage, storage::load_song_from_folder};
+use crate::{commands::{emit_main, refresh_library, AppState}, storage, storage::load_song_from_folder};
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 use tauri::Manager;
@@ -108,12 +109,19 @@ pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
                 if !same_dir(&state, &target) {
                     continue;
                 }
-                let current_folder = state
-                    .current_song
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map(|s| PathBuf::from(&s.folder_path));
+                let (current_folder, before_seq, before_gen) = {
+                    let current = state
+                        .current_song
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let seq = state.song_broadcast.seq.load(Ordering::SeqCst);
+                    let gen = state.track_generation.load(Ordering::SeqCst);
+                    (
+                        current.as_ref().map(|s| PathBuf::from(&s.folder_path)),
+                        seq,
+                        gen,
+                    )
+                };
 
                 // Notify main window about any changed song folder so detached editing hot-reloads too
                 for parent in &folders {
@@ -134,11 +142,21 @@ pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
                             Err(_) => None, // Preserve current state on transient sharing errors.
                         };
                         if let Some(next) = next.filter(|_| same_dir(&state, &target)) {
-                            let mut current = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
-                            if current.as_ref().is_some_and(|s| Path::new(&s.folder_path) == folder) {
-                                *current = next.clone();
-                                drop(current);
-                                emit_ui(&watch_handle, "song-loaded", next);
+                            let should_notify = {
+                                let mut current = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
+                                let still_same = state.song_broadcast.seq.load(Ordering::SeqCst) == before_seq
+                                    && state.track_generation.load(Ordering::SeqCst) == before_gen
+                                    && current.as_ref().is_some_and(|s| Path::new(&s.folder_path) == folder);
+                                if still_same {
+                                    *current = next;
+                                    state.song_broadcast.seq.fetch_add(1, Ordering::SeqCst);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_notify {
+                                state.song_broadcast.notify.notify_one();
                             }
                         }
                     }

@@ -55,6 +55,7 @@ pub fn run() {
         last_internal_write_at: Mutex::new(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)),
         main_zoom_override: Mutex::new(None),
         song_broadcast: Default::default(),
+        settings_broadcast: Default::default(),
     };
 
     let lock_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
@@ -367,6 +368,7 @@ pub fn run() {
             //    keeping idle RAM low when playing already-saved or non-Japanese tracks!
 
             commands::start_song_broadcaster(handle.clone());
+            commands::start_settings_applier(handle.clone());
             playback_sync::start(handle.clone());
             library_watcher::start(handle)?;
 

@@ -152,6 +152,7 @@ export interface GpuAdapterInfo {
 }
 
 export interface AppSettings {
+  revision?: number;
   ui_theme: "dark" | "light" | "system";
   force_smtc_seek: boolean;
   lyrics_dir: string;

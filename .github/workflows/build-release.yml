@@ -37,8 +37,14 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Run frontend unit tests
+        run: npm test
+
       - name: Run Rust unit tests (release profile to share cache with release build)
         run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: Compile Rust integration tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --tests --no-run
 
       - name: Build Windows Release executable & NSIS Installer
         run: npm run tauri -- build --bundles nsis

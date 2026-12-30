@@ -205,3 +205,61 @@ fn offset_parsers_agree_on_spacing_duplicates_and_explicit_zero() {
         assert_eq!(extract_lrc_offset_ms(text), expected);
     }
 }
+
+#[test]
+fn lrc_checked_parsers_reject_multi_timestamp_amplification_bombs() {
+    // Audit H3: 64 leading timestamps x 65536-byte body (~66KB input -> ~4MB expanded).
+    let tags = "[00:01.00]".repeat(64);
+    let body = "A".repeat(65_536);
+    let bomb = format!("{tags}{body}");
+    assert!(parse_lrc_checked(&bomb).is_err());
+    assert!(parse_companion_lrc_checked(&bomb).is_err());
+
+    // Even with <=16 timestamps per line, cumulative expanded bytes beyond budget must fail.
+    let line_tags = "[00:01.00]".repeat(16);
+    let chunk = "B".repeat(20_000);
+    let multi = format!("{line_tags}{chunk}\n").repeat(12);
+    assert!(parse_lrc_checked(&multi).is_err());
+    assert!(parse_companion_lrc_checked(&multi).is_err());
+}
+
+#[test]
+fn bilingual_zero_timestamp_pairs_when_timeline_is_bilingual_but_keeps_all_zero_unmerged() {
+    // Audit M4: bilingual file starting at 00:00.000
+    let input = "[00:00.000]Sample\n[00:00.000]示例\n[00:04.000]Second\n[00:04.000]第二句\n";
+    let parsed = parse_lrc_checked(input).unwrap();
+    assert_eq!(parsed.lines.len(), 2);
+    assert_eq!(parsed.lines[0].text, "Sample");
+    assert_eq!(parsed.lines[0].translation.as_deref(), Some("示例"));
+    assert_eq!(parsed.lines[0].duration_ms, Some(4000));
+    assert_eq!(parsed.lines[1].text, "Second");
+    assert_eq!(parsed.lines[1].translation.as_deref(), Some("第二句"));
+
+    // All-zero pseudo-LRC must NOT merge lines into fake translations.
+    let pseudo = "[00:00.000]Line1\n[00:00.000]Line2\n[00:00.000]Line3\n";
+    let parsed_pseudo = parse_lrc_checked(pseudo).unwrap();
+    assert_eq!(parsed_pseudo.lines.len(), 3);
+    assert!(parsed_pseudo.lines[0].translation.is_none());
+}
+
+#[test]
+fn companion_offset_mapping_handles_positive_negative_and_zero_offsets() {
+    // Audit M6
+    let trans_pos = "[offset:500]\n[00:10.500]示例\n";
+    let pairs = parse_companion_lrc_for_target(trans_pos, Some(0)).unwrap();
+    assert_eq!(pairs, vec![(10_000, "示例".to_string())]);
+
+    let trans_neg = "[offset:-300]\n[00:09.700]负偏移\n";
+    let pairs_neg = parse_companion_lrc_for_target(trans_neg, Some(200)).unwrap();
+    assert_eq!(pairs_neg, vec![(10_200, "负偏移".to_string())]);
+}
+
+#[test]
+fn mixed_timeline_reports_untimed_lines_without_silently_hiding_them() {
+    // Audit L2
+    let input = "#Comment\n[00:01.000]Second line\nThird untimed line\n";
+    let parsed = parse_lrc_checked(input).unwrap();
+    assert_eq!(parsed.lines.len(), 1);
+    assert_eq!(parsed.lines[0].text, "Second line");
+    assert_eq!(parsed.untimed_lines, vec!["Third untimed line".to_string()]);
+}

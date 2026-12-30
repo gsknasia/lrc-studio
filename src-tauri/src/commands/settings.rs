@@ -1,12 +1,11 @@
 use std::path::{Component, Path};
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 
 use crate::commands::{
-    apply_auto_start, apply_global_shortcut, apply_main_window_title, apply_main_window_zoom,
-    apply_overlay_window_state, apply_pinned_position, emit_ui, read_geometry,
-    restore_overlay_geometry, save_window_settings, update_tray_menu_language, AppState,
-    InitialStatePayload, OverlayInitialStatePayload,
+    apply_auto_start, apply_global_shortcut, commit_settings_revision, notify_settings_applier,
+    read_geometry, save_window_settings, AppState, InitialStatePayload, OverlayInitialStatePayload,
+    PendingSettingsEffects,
 };
 use crate::gpu::GpuAdapterInfo;
 use crate::model::{AppSettings, PlayerSnapshot};
@@ -70,7 +69,7 @@ pub(crate) fn merge_settings_patch(
             let inc_obj = inc_v.as_object()?;
 
             for (key, inc_val) in inc_obj {
-                if matches!(key.as_str(), "player_offsets" | "global_offset_ms") {
+                if matches!(key.as_str(), "revision" | "player_offsets" | "global_offset_ms") {
                     continue;
                 }
                 if key == "overlay" {
@@ -103,6 +102,7 @@ pub(crate) fn merge_settings_patch(
     } else {
         incoming.clone()
     };
+    merged.revision = live.revision;
     merged.player_offsets = live.player_offsets.clone();
     merged.global_offset_ms = live.global_offset_ms;
     merged.overlay.window_x = live.overlay.window_x;
@@ -234,7 +234,6 @@ pub fn update_settings(
     let shortcut_changed =
         initial_live.global_shortcut_enabled != preview.global_shortcut_enabled;
     let want_shortcut = preview.global_shortcut_enabled;
-    let prev_shortcut = initial_live.global_shortcut_enabled;
     // Perform UI/OS shortcut registration & window geometry reads completely OUTSIDE
     // `state.settings_update` so worker threads never block on the Win32 main UI thread
     // while holding `settings_update`.
@@ -257,6 +256,8 @@ pub fn update_settings(
         let language_changed = live_snapshot.language != candidate.language;
         let pin_changed = live_snapshot.overlay.position_mode != candidate.overlay.position_mode
             || live_snapshot.overlay.bottom_margin != candidate.overlay.bottom_margin;
+        let final_shortcut_changed =
+            live_snapshot.global_shortcut_enabled != candidate.global_shortcut_enabled;
 
         // Run Windows Registry and disk persistence completely OUTSIDE `state.settings` lock.
         let res = (|| -> Result<(), String> {
@@ -276,19 +277,37 @@ pub fn update_settings(
 
         match res {
             Ok(()) => {
-                let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-                *live = candidate.clone();
-                Ok((candidate, directory_changed, language_changed, pin_changed))
+                commit_settings_revision(
+                    &state,
+                    &mut candidate,
+                    PendingSettingsEffects {
+                        apply_full: true,
+                        language_changed,
+                        pin_changed,
+                        restore_overlay_geometry: false,
+                        apply_overlay_state: true,
+                        reconcile_shortcut: shortcut_changed || final_shortcut_changed,
+                        emit_ui: true,
+                    },
+                );
+                Ok((candidate, directory_changed))
             }
             Err(err) => Err(err),
         }
     };
 
-    let (saved, directory_changed, language_changed, pin_changed) = match persist_outcome {
+    let (saved, directory_changed) = match persist_outcome {
         Ok(tuple) => tuple,
         Err(err) => {
             if shortcut_changed {
-                if let Err(rb) = apply_global_shortcut(&app, prev_shortcut) {
+                // Reconcile OS shortcut with the LATEST committed setting rather than a stale
+                // pre-lock snapshot so concurrent writers never get reverted!
+                let latest_shortcut = state
+                    .settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .global_shortcut_enabled;
+                if let Err(rb) = apply_global_shortcut(&app, latest_shortcut) {
                     eprintln!("Global shortcut rollback failed: {rb}");
                 }
             }
@@ -296,30 +315,6 @@ pub fn update_settings(
         }
     };
 
-
-    state
-        .player
-        .set_preferences(saved.preferred_player.clone(), saved.force_smtc_seek);
-    apply_main_window_zoom(&app, &saved);
-    apply_main_window_title(&app, &saved);
-    if language_changed {
-        update_tray_menu_language(&app, &saved.language);
-    }
-    if pin_changed
-        && matches!(
-            saved.overlay.position_mode.as_str(),
-            "bottom_center" | "top_center"
-        )
-    {
-        if let Some(overlay) = app.get_webview_window("overlay") {
-            apply_pinned_position(
-                &overlay,
-                &saved.overlay.position_mode,
-                saved.overlay.bottom_margin,
-            );
-        }
-    }
-    apply_overlay_window_state(&app, &saved);
     if directory_changed {
         state
             .track_generation
@@ -331,7 +326,7 @@ pub fn update_settings(
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Default::default();
     }
-    emit_ui(&app, "settings-updated", &saved);
+    notify_settings_applier(&state);
     Ok(saved)
 }
 
@@ -341,8 +336,7 @@ pub fn toggle_overlay_lock(app: AppHandle, state: State<'_, AppState>) -> Result
         next.overlay.locked = !next.overlay.locked;
         Ok(())
     })?;
-    apply_overlay_window_state(&app, &updated);
-    emit_ui(&app, "settings-updated", &updated);
+    notify_settings_applier(&state);
     Ok(updated.overlay.locked)
 }
 
@@ -360,11 +354,7 @@ pub fn set_overlay_visibility(
         next.overlay.visible = visible.unwrap_or(!next.overlay.visible);
         Ok(())
     })?;
-    if updated.overlay.visible {
-        restore_overlay_geometry(&app, &updated);
-    }
-    apply_overlay_window_state(&app, &updated);
-    emit_ui(&app, "settings-updated", &updated);
+    notify_settings_applier(&state);
     Ok(updated.overlay.visible)
 }
 

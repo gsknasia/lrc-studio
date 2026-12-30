@@ -146,7 +146,8 @@ pub async fn search(
     expected_album: &str,
     expected_duration_ms: u64,
 ) -> Result<Vec<SearchCandidate>, String> {
-    let resp = client
+    let mut first_err: Option<String> = None;
+    let mut songs: Vec<Value> = match client
         .post("https://music.163.com/api/cloudsearch/pc")
         .header("Referer", "https://music.163.com/")
         .header("Cookie", "os=pc")
@@ -154,21 +155,33 @@ pub async fn search(
         .form(&[("s", query), ("type", "1"), ("limit", "15"), ("offset", "0")])
         .send()
         .await
-        .map_err(|e| format!("网易云搜索请求失败: {e}"))?;
+    {
+        Ok(resp) => match super::response_json::<Value>(resp).await {
+            Ok(val) => {
+                if val.get("code").and_then(|v| v.as_i64()).is_some_and(|c| c == 406 || c == 429) {
+                    first_err = Some("网易云搜索触发限流 (HTTP 406/429)".to_string());
+                    Vec::new()
+                } else {
+                    val.pointer("/result/songs")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            }
+            Err(e) => {
+                first_err = Some(format!("网易云搜索 JSON 解析失败: {e}"));
+                Vec::new()
+            }
+        },
+        Err(e) => {
+            first_err = Some(format!("网易云搜索请求失败: {e}"));
+            Vec::new()
+        }
+    };
 
-    let val: Value = super::response_json(resp)
-        .await
-        .map_err(|e| format!("网易云搜索 JSON 解析失败: {e}"))?;
-
-    let mut songs = val
-        .pointer("/result/songs")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    // Fallback to classic `/api/search/get` if `/cloudsearch/pc` is throttled or empty.
+    // Fallback to classic `/api/search/get` if `/cloudsearch/pc` failed, was throttled, or returned empty.
     if songs.is_empty() {
-        if let Ok(resp2) = client
+        match client
             .post("https://music.163.com/api/search/get")
             .header("Referer", "https://music.163.com/")
             .header("Cookie", "os=pc")
@@ -177,13 +190,38 @@ pub async fn search(
             .send()
             .await
         {
-            if let Ok(val2) = super::response_json::<Value>(resp2).await {
-                songs = val2
-                    .pointer("/result/songs")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
+            Ok(resp2) => match super::response_json::<Value>(resp2).await {
+                Ok(val2) => {
+                    if val2.get("code").and_then(|v| v.as_i64()).is_some_and(|c| c == 406 || c == 429) {
+                        if first_err.is_none() {
+                            first_err = Some("网易云搜索触发限流 (HTTP 406/429)".to_string());
+                        }
+                    } else {
+                        songs = val2
+                            .pointer("/result/songs")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        first_err = None;
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("网易云备用搜索解析失败: {e}"));
+                    }
+                }
+            },
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("网易云备用搜索请求失败: {e}"));
+                }
             }
+        }
+    }
+
+    if songs.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
         }
     }
 

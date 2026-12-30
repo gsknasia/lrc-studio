@@ -1,5 +1,6 @@
 import type { SearchOverrides } from "../components/SearchTab";
 import React, { useEffect, useRef, useState } from "react";
+import { confirm as confirmBind } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 
 import { fmt, type Messages } from "../../shared/i18n";
@@ -105,24 +106,65 @@ export function useLyricsSearch({
     }
   };
 
-  const handleApplyCandidate = async (cand: SearchCandidate, overrides: SearchOverrides) => {
+  const handleApplyCandidate = async (
+    cand: SearchCandidate,
+    overrides: SearchOverrides,
+    bindToPlaying?: boolean,
+  ) => {
     if (applying.current) return;
     applying.current = true;
     const request = ++selectionId.current;
+    const shouldBind =
+      bindToPlaying !== undefined
+        ? bindToPlaying && Boolean(player?.connected && player?.title)
+        : Boolean(player?.connected && player?.title);
+    const expectedTrack =
+      shouldBind && player?.connected && player.title
+        ? {
+            app_id: player.app_id,
+            title: player.title,
+            artist: player.artist,
+            album: player.album,
+          }
+        : null;
     setApplyingId(`${cand.source}:${cand.source_id}`);
     try {
-      await invoke("apply_search_candidate", {
+      const args = {
         candidate: cand,
         ...overrides,
-        bindToCurrentTrack: Boolean(player?.connected && player?.title),
-        expectedTrack: player?.connected && player.title ? {
-          app_id: player.app_id, title: player.title, artist: player.artist, album: player.album,
-        } : null,
-      });
+        bindToCurrentTrack: shouldBind,
+        expectedTrack,
+      };
+      let loaded: LoadedSong;
+      try {
+        loaded = await invoke<LoadedSong>("apply_search_candidate", {
+          ...args,
+          forceBind: false,
+        });
+      } catch (err) {
+        const msg = String(err);
+        if (!msg.startsWith("MISMATCH_TARGET:")) throw err;
+        const playingLabel = msg.slice("MISMATCH_TARGET:".length);
+        const candLabel = cand.artist ? `${cand.title} — ${cand.artist}` : cand.title;
+        const ok = await confirmBind(
+          fmt(t.confirmBindMismatch, { candidate: candLabel, playing: playingLabel }),
+          { kind: "warning" },
+        );
+        if (!ok || request !== selectionId.current) return;
+        loaded = await invoke<LoadedSong>("apply_search_candidate", {
+          ...args,
+          forceBind: true,
+        });
+      }
       if (request !== selectionId.current) return;
-      setEditingSong(null);
-      setManualPlayingOverride(false);
-      showToast(fmt(t.toastSwitchedSource, { source: cand.source }));
+      if (shouldBind || !player?.connected) {
+        setEditingSong(null);
+        setManualPlayingOverride(false);
+        showToast(fmt(t.toastSwitchedSource, { source: cand.source }));
+      } else {
+        setEditingSong(loaded);
+        showToast(fmt(t.toastSavedToLibraryOnly, { title: loaded.meta.title }));
+      }
       setTab("lyrics");
     } catch (e) {
       if (request === selectionId.current) showToast(fmt(t.toastFetchFailed, { err: String(e) }));

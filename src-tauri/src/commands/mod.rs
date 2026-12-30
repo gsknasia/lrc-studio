@@ -106,6 +106,49 @@ impl Default for SongBroadcastState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PendingSettingsEffects {
+    pub apply_full: bool,
+    pub language_changed: bool,
+    pub pin_changed: bool,
+    pub restore_overlay_geometry: bool,
+    pub apply_overlay_state: bool,
+    pub reconcile_shortcut: bool,
+    pub emit_ui: bool,
+}
+
+impl PendingSettingsEffects {
+    pub fn merge(&mut self, other: Self) {
+        self.apply_full |= other.apply_full;
+        self.language_changed |= other.language_changed;
+        self.pin_changed |= other.pin_changed;
+        self.restore_overlay_geometry |= other.restore_overlay_geometry;
+        self.apply_overlay_state |= other.apply_overlay_state;
+        self.reconcile_shortcut |= other.reconcile_shortcut;
+        self.emit_ui |= other.emit_ui;
+    }
+
+    pub fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+}
+
+pub struct SettingsBroadcastState {
+    pub seq: AtomicU64,
+    pub effects: Mutex<PendingSettingsEffects>,
+    pub notify: tokio::sync::Notify,
+}
+
+impl Default for SettingsBroadcastState {
+    fn default() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            effects: Mutex::new(PendingSettingsEffects::default()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
 pub struct AppState {
     pub data_root: PathBuf,
     pub settings: Mutex<AppSettings>,
@@ -121,6 +164,7 @@ pub struct AppState {
     pub last_internal_write_at: Mutex<Instant>,
     pub main_zoom_override: Mutex<Option<f64>>,
     pub song_broadcast: Arc<SongBroadcastState>,
+    pub settings_broadcast: Arc<SettingsBroadcastState>,
 }
 
 pub fn mark_internal_write(state: &AppState) {
@@ -273,6 +317,106 @@ pub fn set_song_and_status(state: &AppState, status: &str, song: Option<LoadedSo
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     state.song_broadcast.notify.notify_one();
+}
+
+/// Commit a persisted `AppSettings` under `state.settings_update` with a monotonically
+/// increasing revision and enqueue ordered OS/UI application (caller must release
+/// `settings_update` before or right after calling `notify_settings_applier`).
+pub(crate) fn commit_settings_revision(
+    state: &AppState,
+    next: &mut AppSettings,
+    effects: PendingSettingsEffects,
+) {
+    let rev = state
+        .settings_broadcast
+        .seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    next.revision = rev;
+    {
+        let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+        *live = next.clone();
+    }
+    state
+        .settings_broadcast
+        .effects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .merge(effects);
+}
+
+pub(crate) fn notify_settings_applier(state: &AppState) {
+    state.settings_broadcast.notify.notify_one();
+}
+
+/// Single-consumer ordered applier for committed settings revisions.
+/// Ensures OS window state, tray language, shortcut registration, player preferences,
+/// and `settings-updated` UI events ALWAYS converge to the newest committed revision
+/// without holding `settings_update` across Win32/UI calls.
+pub fn start_settings_applier(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_seq = 0u64;
+        let broadcast = Arc::clone(&app.state::<AppState>().settings_broadcast);
+        loop {
+            broadcast.notify.notified().await;
+            loop {
+                let target_seq = broadcast.seq.load(std::sync::atomic::Ordering::SeqCst);
+                if target_seq == last_seq {
+                    break;
+                }
+                let state = app.state::<AppState>();
+                let (saved, effects, snap_seq) = {
+                    let live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+                    let eff = broadcast
+                        .effects
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    let seq = broadcast.seq.load(std::sync::atomic::Ordering::SeqCst);
+                    (live.clone(), eff, seq)
+                };
+                if effects.reconcile_shortcut {
+                    if let Err(err) = apply_global_shortcut(&app, saved.global_shortcut_enabled) {
+                        eprintln!("Global shortcut reconcile failed: {err}");
+                    }
+                }
+                if effects.apply_full {
+                    state
+                        .player
+                        .set_preferences(saved.preferred_player.clone(), saved.force_smtc_seek);
+                    apply_main_window_zoom(&app, &saved);
+                    apply_main_window_title(&app, &saved);
+                }
+                if effects.language_changed {
+                    update_tray_menu_language(&app, &saved.language);
+                }
+                if effects.restore_overlay_geometry && saved.overlay.visible {
+                    restore_overlay_geometry(&app, &saved);
+                }
+                if effects.pin_changed
+                    && matches!(
+                        saved.overlay.position_mode.as_str(),
+                        "bottom_center" | "top_center"
+                    )
+                {
+                    if let Some(overlay) = app.get_webview_window("overlay") {
+                        apply_pinned_position(
+                            &overlay,
+                            &saved.overlay.position_mode,
+                            saved.overlay.bottom_margin,
+                        );
+                    }
+                }
+                if effects.apply_full || effects.apply_overlay_state {
+                    apply_overlay_window_state(&app, &saved);
+                }
+                if effects.emit_ui {
+                    emit_ui(&app, "settings-updated", &saved);
+                }
+                last_seq = snap_seq;
+            }
+        }
+    });
 }
 
 /// Trigger the ordered broadcaster to push the latest `(song-status, song-loaded)` snapshot

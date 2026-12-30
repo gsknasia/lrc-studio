@@ -10,8 +10,9 @@ use crate::commands::{
     publish_selection, refresh_library, mark_internal_write, AppState,
 };
 use crate::model::lrc::{
-    classify_lyric_quality, extract_lrc_offset_ms, merge_companion_lines, parse_companion_lrc,
-    parse_lrc, LyricQualityIssue,
+    classify_lyric_quality, extract_lrc_offset_ms, map_companion_pairs_offset,
+    merge_companion_lines, parse_companion_lrc_checked, parse_lrc_checked, LyricQualityIssue,
+    MAX_LYRIC_FILE_BYTES,
 };
 use crate::model::{LoadedSong, LyricType, SearchCandidate, SongMeta};
 use crate::sources;
@@ -40,7 +41,7 @@ pub async fn search_lyrics_online(
             &snap.album,
             snap.duration_ms,
         );
-    let candidates = sources::search_all(
+    sources::search_all(
         &state.http,
         &query,
         &expected_title,
@@ -48,8 +49,7 @@ pub async fn search_lyrics_online(
         &expected_album,
         expected_duration_ms,
     )
-    .await;
-    Ok(candidates)
+    .await
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,12 +106,40 @@ pub async fn preview_search_candidate(
     })
 }
 
+fn candidate_matches_playing_track(
+    cand: &SearchCandidate,
+    snap: &crate::player::LightPlayerSnapshot,
+) -> bool {
+    if !snap.connected || snap.title.trim().is_empty() {
+        return true;
+    }
+    let titles = [snap.title.clone()];
+    let t_sim = crate::matching::gate::candidate_best_title_sim(&titles, cand);
+    if t_sim < 0.55 {
+        return false;
+    }
+    if !snap.artist.trim().is_empty()
+        && crate::matching::artist::lead_agreement(&snap.artist, &cand.artist, &cand.artist_aliases)
+            == Some(false)
+    {
+        return false;
+    }
+    if snap.duration_ms > 0
+        && cand.duration_ms > 0
+        && snap.duration_ms.abs_diff(cand.duration_ms) > 25_000
+    {
+        return false;
+    }
+    true
+}
+
 #[tauri::command]
 pub async fn apply_search_candidate(
     app: AppHandle,
     state: State<'_, AppState>,
     candidate: SearchCandidate,
     bind_to_current_track: bool,
+    force_bind: Option<bool>,
     expected_track: Option<crate::player::RecordingKey>,
     replace_trans: Option<bool>,
     replace_roma: Option<bool>,
@@ -121,6 +149,17 @@ pub async fn apply_search_candidate(
     let snap = state.player.snapshot_light();
     if bind_to_current_track && expected_track.as_ref() != Some(&crate::player::RecordingKey::from(&snap)) {
         return Err("Track changed".into());
+    }
+    if bind_to_current_track
+        && !force_bind.unwrap_or(false)
+        && !candidate_matches_playing_track(&candidate, &snap)
+    {
+        let label = if snap.artist.trim().is_empty() {
+            snap.title.clone()
+        } else {
+            format!("{} — {}", snap.title, snap.artist)
+        };
+        return Err(format!("MISMATCH_TARGET:{label}"));
     }
     let current = || {
         state.track_generation.load(Ordering::SeqCst) == generation
@@ -251,7 +290,9 @@ pub async fn apply_search_candidate(
     if !current() {
         return Err("Track changed".into());
     }
-    publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true)?;
+    if bind_to_current_track || !snap.connected {
+        publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true)?;
+    }
     Ok(loaded)
 }
 
@@ -269,7 +310,7 @@ pub struct DecryptedQrcPayload {
 /// raw 3DES + Zlib, hex-encoded QRC, or plaintext QRC/XML) and extract clean QRC text & metadata.
 #[tauri::command(async)]
 pub fn decrypt_local_qrc(bytes: Vec<u8>) -> Result<DecryptedQrcPayload, String> {
-    if bytes.len() > 4 * 1024 * 1024 {
+    if bytes.len() > MAX_LYRIC_FILE_BYTES {
         return Err("File exceeds 4 MiB".into());
     }
     let decrypted = decrypt_qrc_bytes(&bytes)?;
@@ -280,9 +321,12 @@ pub fn decrypt_local_qrc(bytes: Vec<u8>) -> Result<DecryptedQrcPayload, String> 
         let has_words = lines.iter().any(|l| !l.words.is_empty());
         (lines.len(), has_words)
     } else {
-        let parsed = parse_lrc(&content);
+        let parsed = parse_lrc_checked(&content)?;
         let is_v = matches!(parsed.lyric_type, Some(LyricType::Verbatim));
-        let cnt = parsed.lines.len().max(parse_companion_lrc(&content).len());
+        let cnt = parsed
+            .lines
+            .len()
+            .max(parse_companion_lrc_checked(&content)?.len());
         (cnt, is_v)
     };
     if line_count == 0 {
@@ -321,6 +365,7 @@ fn merge_imports(
     lines: &mut [crate::model::LyricLine],
     raw_trans: Option<&str>,
     raw_roma: Option<&str>,
+    target_offset: Option<i64>,
     allow_partial: bool,
 ) -> Result<(bool, bool), String> {
     let mut warnings = Vec::new();
@@ -328,7 +373,7 @@ fn merge_imports(
         let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
             return Ok(false);
         };
-        let pairs = parse_companion_qrc_or_lrc(raw);
+        let pairs = parse_companion_qrc_or_lrc(raw, target_offset)?;
         let label = if translation { "trans.lrc" } else { "roma.lrc" };
         let matched = merge_companion_lines(lines, &pairs, translation);
         if matched == 0 {
@@ -348,21 +393,26 @@ fn merge_imports(
     Ok((trans, roma))
 }
 
-fn parse_companion_qrc_or_lrc(raw: &str) -> Vec<(u64, String)> {
+fn parse_companion_qrc_or_lrc(
+    raw: &str,
+    target_offset: Option<i64>,
+) -> Result<Vec<(u64, String)>, String> {
     let content = unwrap_qrc_or_text(raw);
+    let comp_offset = extract_lrc_offset_ms(&content).or_else(|| extract_lrc_offset_ms(raw));
     let pairs = if looks_like_qrc(&content) {
         parse_qrc_content(&content)
             .into_iter()
             .map(|l| (l.start_ms, l.text))
             .collect::<Vec<_>>()
     } else {
-        parse_companion_lrc(&content)
+        parse_companion_lrc_checked(&content)?
     };
-    pairs
+    let mapped = map_companion_pairs_offset(pairs, comp_offset, target_offset);
+    Ok(mapped
         .into_iter()
         .map(|(ts, t)| (ts, sanitize_qq_qrc_text(&t)))
         .filter(|(_, t)| !t.is_empty() && t != "//")
-        .collect()
+        .collect())
 }
 
 #[tauri::command]
@@ -377,16 +427,16 @@ pub async fn import_local_lrc(
     allow_partial: Option<bool>,
 ) -> Result<LoadedSong, String> {
     let generation = state.track_generation.load(Ordering::SeqCst);
-    if raw_content.len() > 4 * 1024 * 1024 {
+    if raw_content.len() > MAX_LYRIC_FILE_BYTES {
         return Err("File exceeds 4 MiB".into());
     }
     if let Some(ref r) = raw_roma {
-        if r.len() > 4 * 1024 * 1024 {
+        if r.len() > MAX_LYRIC_FILE_BYTES {
             return Err("Romaji file exceeds 4 MiB".into());
         }
     }
     if let Some(ref tr) = raw_trans {
-        if tr.len() > 4 * 1024 * 1024 {
+        if tr.len() > MAX_LYRIC_FILE_BYTES {
             return Err("Translation file exceeds 4 MiB".into());
         }
     }
@@ -400,30 +450,34 @@ pub async fn import_local_lrc(
 
     let unwrapped = unwrap_qrc_or_text(&raw_content);
 
-    let (mut lines, lyric_type, source_name, imported_offset_ms) = if looks_like_qrc(&unwrapped) {
-        let parsed_qrc = parse_qrc_content(&unwrapped);
-        let is_verbatim = parsed_qrc.iter().any(|l| !l.words.is_empty());
-        let off = extract_lrc_offset_ms(&unwrapped);
-        let off = off.or_else(|| extract_lrc_offset_ms(&raw_content));
-        (
-            parsed_qrc,
-            if is_verbatim {
-                LyricType::Verbatim
-            } else {
-                LyricType::Line
-            },
-            "local-qrc".to_string(),
-            off,
-        )
-    } else {
-        let parsed = parse_lrc(&unwrapped);
-        (
-            parsed.lines,
-            parsed.lyric_type.unwrap_or(LyricType::Line),
-            "local-import".to_string(),
-            parsed.offset_ms,
-        )
-    };
+    let (mut lines, lyric_type, source_name, imported_offset_ms, untimed_count) =
+        if looks_like_qrc(&unwrapped) {
+            let parsed_qrc = parse_qrc_content(&unwrapped);
+            let is_verbatim = parsed_qrc.iter().any(|l| !l.words.is_empty());
+            let off = extract_lrc_offset_ms(&unwrapped);
+            let off = off.or_else(|| extract_lrc_offset_ms(&raw_content));
+            (
+                parsed_qrc,
+                if is_verbatim {
+                    LyricType::Verbatim
+                } else {
+                    LyricType::Line
+                },
+                "local-qrc".to_string(),
+                off,
+                0usize,
+            )
+        } else {
+            let parsed = parse_lrc_checked(&unwrapped)?;
+            let untimed = parsed.untimed_lines.len();
+            (
+                parsed.lines,
+                parsed.lyric_type.unwrap_or(LyricType::Line),
+                "local-import".to_string(),
+                parsed.offset_ms,
+                untimed,
+            )
+        };
 
     if lines.is_empty() {
         return Err("未能从导入内容中解析出任何歌词行".to_string());
@@ -433,6 +487,7 @@ pub async fn import_local_lrc(
         &mut lines,
         raw_trans.as_deref(),
         raw_roma.as_deref(),
+        imported_offset_ms,
         allow_partial.unwrap_or(false),
     )?;
 
@@ -468,7 +523,7 @@ pub async fn import_local_lrc(
 
     let app_bg = app.clone();
     let expected_lyrics_dir = settings.lyrics_dir.clone();
-    let loaded = tokio::task::spawn_blocking(move || -> Result<LoadedSong, String> {
+    let mut loaded = tokio::task::spawn_blocking(move || -> Result<LoadedSong, String> {
         let st = app_bg.state::<AppState>();
         if st.track_generation.load(Ordering::SeqCst) != generation
             || st
@@ -500,6 +555,11 @@ pub async fn import_local_lrc(
     })
     .await
     .map_err(|e| e.to_string())??;
+    if untimed_count > 0 {
+        loaded.read_warnings.push(format!(
+            "导入文件包含 {untimed_count} 行无时间戳文本，已忽略未打轴行"
+        ));
+    }
     refresh_library(&app);
     publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true)?;
     Ok(loaded)
@@ -729,7 +789,11 @@ pub async fn handle_track_changed(
             }
         }
         Err(_) => {
-            let _ = publish_selection(app, &state, generation, "not_found", None, false);
+            let status = outcome
+                .failure_kind
+                .unwrap_or(sources::FetchFailureKind::NotFound)
+                .as_status();
+            let _ = publish_selection(app, &state, generation, status, None, false);
         }
     }
 }
@@ -741,9 +805,9 @@ mod import_tests {
     #[test]
     fn refuses_unmatched_or_empty_even_if_partial_allowed() {
         for raw in ["invalid", "[00:01.151]miss"] {
-            let mut lines = parse_lrc("[00:01.000]one").lines;
+            let mut lines = parse_lrc_checked("[00:01.000]one").unwrap().lines;
             assert_eq!(
-                merge_imports(&mut lines, Some(raw), None, true).unwrap_err(),
+                merge_imports(&mut lines, Some(raw), None, None, true).unwrap_err(),
                 "NO_MATCH:trans.lrc"
             );
         }
@@ -753,14 +817,23 @@ mod import_tests {
     fn requires_confirmation_for_low_coverage() {
         let raw = Some("[00:01.000]one\n[00:10.000]two");
         for allowed in [false, true] {
-            let mut lines = parse_lrc("[00:01.000]text").lines;
-            let result = merge_imports(&mut lines, None, raw, allowed);
+            let mut lines = parse_lrc_checked("[00:01.000]text").unwrap().lines;
+            let result = merge_imports(&mut lines, None, raw, None, allowed);
             if allowed {
                 assert_eq!(result.unwrap(), (false, true));
             } else {
                 assert_eq!(result.unwrap_err(), "PARTIAL:roma.lrc 1/2");
             }
         }
+    }
+
+    #[test]
+    fn import_companion_honors_independent_offset() {
+        let mut lines = parse_lrc_checked("[offset:0]\n[00:10.000]Example").unwrap().lines;
+        let trans = "[offset:500]\n[00:10.500]示例";
+        let res = merge_imports(&mut lines, Some(trans), None, Some(0), false).unwrap();
+        assert_eq!(res, (true, false));
+        assert_eq!(lines[0].translation.as_deref(), Some("示例"));
     }
 }
 

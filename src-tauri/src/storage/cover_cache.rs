@@ -14,6 +14,7 @@ use crate::matching::normalize::{normalize_album_key, normalize_key};
 pub const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 const MIN_COVER_EDGE: u32 = 64;
 const MAX_COVER_EDGE: u32 = 16384;
+const MAX_COVER_PIXELS: u64 = 36_000_000;
 const COVER_INDEX_FILE: &str = "index.json";
 
 /// Dedicated lock for `data/cache/covers/` writes/clears. Never held across network IO
@@ -134,6 +135,7 @@ fn ensure_safe_cover_cache_dir(data_root: &Path) -> Result<PathBuf, String> {
 fn valid_dims(width: u32, height: u32) -> bool {
     (MIN_COVER_EDGE..=MAX_COVER_EDGE).contains(&width)
         && (MIN_COVER_EDGE..=MAX_COVER_EDGE).contains(&height)
+        && (width as u64).saturating_mul(height as u64) <= MAX_COVER_PIXELS
 }
 
 /// Pure-Rust magic-byte + header dimension parser for JPEG, PNG, and WebP.
@@ -542,6 +544,16 @@ fn save_index_locked(dir: &Path, index: &BTreeMap<String, CoverIndexEntry>) -> R
     atomic_stage_and_rename(dir, COVER_INDEX_FILE, &json)
 }
 
+fn blob_matches_content_hash(blob_name: &str, bytes: &[u8]) -> bool {
+    let Some(rest) = blob_name.strip_prefix("img_") else {
+        return false;
+    };
+    let Some((expected_hash, _)) = rest.split_once('.') else {
+        return false;
+    };
+    expected_hash.len() == 32 && hex::encode(&sha256(bytes)[..16]) == expected_hash
+}
+
 fn read_blob_locked(dir: &Path, entry: &CoverIndexEntry) -> Result<CachedCoverData, BlobReadError> {
     if !is_valid_blob_filename(&entry.blob) {
         return Err(BlobReadError::MissingOrCorrupt);
@@ -568,6 +580,10 @@ fn read_blob_locked(dir: &Path, entry: &CoverIndexEntry) -> Result<CachedCoverDa
         }
         Err(_) => return Err(BlobReadError::TransientIo),
     };
+    if !blob_matches_content_hash(&entry.blob, &bytes) {
+        let _ = fs::remove_file(&path);
+        return Err(BlobReadError::MissingOrCorrupt);
+    }
     let Some(info) = inspect_image_bytes(&bytes) else {
         let _ = fs::remove_file(&path);
         return Err(BlobReadError::MissingOrCorrupt);
@@ -685,12 +701,13 @@ pub fn write_cached_cover_with_options(
             }
         }
 
-        // Content-addressed blob write: skip rewriting if the exact image blob already exists
-        // and is valid on disk — guarantees zero duplicate image files across albums/singles!
+        // Content-addressed blob write: verify exact bytes/hash on disk before reusing so
+        // corrupted blobs with identical file length self-heal on re-download.
         let blob_path = dir.join(&blob_name);
         let already_valid = ensure_regular(&blob_path).is_ok()
             && fs::symlink_metadata(&blob_path)
-                .is_ok_and(|md| md.is_file() && md.len() == bytes.len() as u64);
+                .is_ok_and(|md| md.is_file() && md.len() == bytes.len() as u64)
+            && fs::read(&blob_path).ok().as_deref() == Some(bytes);
         let already_referenced = index.values().any(|e| e.blob == blob_name);
         if !already_valid {
             atomic_stage_and_rename(&dir, &blob_name, bytes)?;
@@ -1103,6 +1120,51 @@ mod tests {
         let webp = make_webp_vp8x(800, 800);
         assert!(validate_complete_image_bytes(&webp).is_some());
         assert!(validate_complete_image_bytes(&webp[..webp.len() - 1]).is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupted_blob_with_same_length_self_heals_on_read_and_rewrite_and_caps_pixel_area() {
+        // Audit M5: pixel-area cap rejects 16384x16384 RGBA bomb (~1 GiB decoded).
+        let huge_png = make_png(16384, 16384);
+        assert!(inspect_image_bytes(&huge_png).is_none());
+
+        let base = std::env::temp_dir().join(format!(
+            "lrcstudio_cover_m5_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let mut good_png = make_png(64, 64);
+        good_png.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0, 0, 0, 0]);
+        let manual_id = manual_cover_id("netease", "Track", "Artist", "Album");
+        let saved = write_cached_cover(&base, &manual_id, "ncm", &good_png, true).unwrap();
+        assert_eq!(saved.width, 64);
+
+        // Corrupt the trailing IEND bytes WITHOUT changing file length or IHDR.
+        let dir = covers_cache_dir(&base);
+        let idx_raw = fs::read_to_string(dir.join(COVER_INDEX_FILE)).unwrap();
+        let idx: BTreeMap<String, CoverIndexEntry> = serde_json::from_str(&idx_raw).unwrap();
+        let blob_path = dir.join(&idx[&manual_id].blob);
+        let mut corrupt = good_png.clone();
+        let n = corrupt.len();
+        corrupt[n - 8..n - 4].copy_from_slice(b"XXXX");
+        assert_eq!(corrupt.len(), good_png.len());
+        fs::write(&blob_path, &corrupt).unwrap();
+
+        // Reading detects SHA-256 mismatch, deletes corrupt blob, and clears dangling index entry.
+        assert!(read_cached_cover(&base, &manual_id).is_none());
+        assert!(!blob_path.exists());
+
+        // Even if corrupted blob exists on disk right before a re-write of the exact good bytes,
+        // byte verification refuses to reuse it and overwrites with the healthy image.
+        fs::write(&blob_path, &corrupt).unwrap();
+        let healed = write_cached_cover(&base, &manual_id, "ncm", &good_png, true).unwrap();
+        assert_eq!(healed.width, 64);
+        assert_eq!(fs::read(&blob_path).unwrap(), good_png);
+        assert!(read_cached_cover(&base, &manual_id).is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

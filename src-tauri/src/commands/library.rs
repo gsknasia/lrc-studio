@@ -283,20 +283,27 @@ pub fn set_song_no_lyrics(
 
 #[tauri::command(async)]
 pub fn set_player_global_offset(
-    app: AppHandle,
+    _app: AppHandle,
     state: State<'_, AppState>,
     player_key: String,
     offset_ms: i64,
 ) -> Result<AppSettings, String> {
-    let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
-    let mut next = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    next.set_player_offset(&player_key, offset_ms);
-    save_settings(&state.data_root, &next)?;
-    {
-        let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = next.clone();
-    }
-    super::emit_ui(&app, "settings-updated", &next);
+    let next = {
+        let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        next.set_player_offset(&player_key, offset_ms);
+        save_settings(&state.data_root, &next)?;
+        super::commit_settings_revision(
+            &state,
+            &mut next,
+            super::PendingSettingsEffects {
+                emit_ui: true,
+                ..Default::default()
+            },
+        );
+        next
+    };
+    super::notify_settings_applier(&state);
     Ok(next)
 }
 

@@ -45,7 +45,11 @@ interface SearchTabProps {
   previewLoadingKey: string | null;
   previewCache: Record<string, LyricPreviewPayload>;
   onTogglePreview: (c: SearchCandidate) => void;
-  onApplyCandidate: (c: SearchCandidate, overrides: SearchOverrides) => void;
+  onApplyCandidate: (
+    c: SearchCandidate,
+    overrides: SearchOverrides,
+    bindToPlaying?: boolean,
+  ) => void;
   player: PlayerSnapshot | null;
   coverInfo: CoverInfo;
   canBindCover: boolean;
@@ -415,12 +419,20 @@ export const SearchTab: React.FC<SearchTabProps> = ({
                         disabled={isPreviewLoading}
                         onClick={() => onTogglePreview(c)}
                       />
+                      {player?.connected && player.title && (
+                        <ActionButton
+                          icon={applyingId === key ? LoaderCircle : Save}
+                          label={t.saveToLibraryOnlyBtn}
+                          disabled={applyingId !== null || searching}
+                          onClick={() => onApplyCandidate(c, overrides, false)}
+                        />
+                      )}
                       <ActionButton
                         icon={applyingId === key ? LoaderCircle : Save}
                         label={applyingId === key ? t.fetchingBtn : t.applyAndSaveBtn}
                         className="primary"
                         disabled={applyingId !== null || searching}
-                        onClick={() => onApplyCandidate(c, overrides)}
+                        onClick={() => onApplyCandidate(c, overrides, true)}
                       />
                     </div>
                   </div>

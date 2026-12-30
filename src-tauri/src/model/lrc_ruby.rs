@@ -1,6 +1,10 @@
 use regex::Regex;
 
-use crate::model::lrc::{format_timestamp_ms, parse_timestamp_str};
+use crate::model::lrc::{
+    extract_lrc_offset_ms, format_timestamp_ms, map_companion_pairs_offset, parse_timestamp_str,
+    MAX_LRC_EXPANDED_BYTES, MAX_LRC_LINE_BYTES, MAX_LRC_TIMESTAMPS_PER_LINE, MAX_LRC_TOTAL_LINES,
+    MAX_LYRIC_FILE_BYTES,
+};
 use crate::model::{LyricLine, RubySpan, RubyValidationStatus};
 
 /// Serialize verified `RubySpan`s into the human & AI friendly `ruby.lrc` format:
@@ -124,31 +128,80 @@ pub fn parse_inline_ruby_expr(expr: &str) -> Result<(String, Vec<RubySpan>), Str
 /// WITHOUT trimming leading/trailing spaces of the lyric body (preserving exact Unicode character
 /// positions for verbatim lines).
 pub(crate) fn parse_ruby_companion_lrc(input: &str) -> Vec<(u64, String)> {
+    parse_ruby_companion_lrc_inner(input, false).unwrap_or_default()
+}
+
+pub(crate) fn parse_ruby_companion_lrc_checked(input: &str) -> Result<Vec<(u64, String)>, String> {
+    parse_ruby_companion_lrc_inner(input, true)
+}
+
+fn parse_ruby_companion_lrc_inner(
+    input: &str,
+    strict_limits: bool,
+) -> Result<Vec<(u64, String)>, String> {
     static LEADING_TS_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap()
     });
+    if input.len() > MAX_LYRIC_FILE_BYTES {
+        if strict_limits {
+            return Err("注音文件超出 4 MiB 上限".into());
+        }
+        return Ok(Vec::new());
+    }
     let input = input.trim_start_matches('\u{feff}');
     let mut pairs = Vec::new();
+    let mut expanded_bytes: usize = 0;
     for raw in input.lines() {
         let line = raw.trim_end_matches('\r');
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if line.len() > MAX_LRC_LINE_BYTES {
+            if strict_limits {
+                return Err(format!(
+                    "注音单行长度超出上限（{} > {} 字节）",
+                    line.len(),
+                    MAX_LRC_LINE_BYTES
+                ));
+            }
+            continue;
+        }
         let mut rest = line.trim_start();
         let mut timestamps = Vec::new();
         while let Some(caps) = LEADING_TS_RE.captures(rest) {
+            if timestamps.len() >= MAX_LRC_TIMESTAMPS_PER_LINE {
+                if strict_limits {
+                    return Err(format!(
+                        "注音单行时间戳数量超出上限（最多 {} 个）",
+                        MAX_LRC_TIMESTAMPS_PER_LINE
+                    ));
+                }
+                break;
+            }
             let Some(ms) = parse_timestamp_str(&caps[1]) else {
                 break;
             };
             timestamps.push(ms);
             rest = &rest[caps.get(0).unwrap().end()..];
         }
-        for ms in timestamps {
-            pairs.push((ms, rest.to_string()));
+        if !timestamps.is_empty() {
+            let add_bytes =
+                expanded_bytes.saturating_add(rest.len().saturating_mul(timestamps.len()));
+            let add_lines = pairs.len().saturating_add(timestamps.len());
+            if add_bytes > MAX_LRC_EXPANDED_BYTES || add_lines > MAX_LRC_TOTAL_LINES {
+                if strict_limits {
+                    return Err("注音文件展开后超出安全内存上限".into());
+                }
+                break;
+            }
+            expanded_bytes = add_bytes;
+            for ms in timestamps {
+                pairs.push((ms, rest.to_string()));
+            }
         }
     }
-    pairs
+    Ok(pairs)
 }
 
 /// Update ONLY `line_index`'s entry inside an existing `ruby.lrc`, preserving all other lines
@@ -256,7 +309,20 @@ pub fn patch_single_line_ruby_lrc(
 /// - If a mismatch is detected, `line.rubies` is cleared and `line.ruby_status` becomes
 ///   `Mismatch { expected, actual }` so NO character is ever mis-annotated.
 pub fn apply_ruby_lrc_strict(lines: &mut [LyricLine], ruby_lrc_content: &str) {
-    let pairs = parse_ruby_companion_lrc(ruby_lrc_content);
+    apply_ruby_lrc_strict_with_offset(lines, ruby_lrc_content, None);
+}
+
+pub fn apply_ruby_lrc_strict_with_offset(
+    lines: &mut [LyricLine],
+    ruby_lrc_content: &str,
+    target_offset: Option<i64>,
+) {
+    let ruby_offset = extract_lrc_offset_ms(ruby_lrc_content);
+    let pairs = map_companion_pairs_offset(
+        parse_ruby_companion_lrc(ruby_lrc_content),
+        ruby_offset,
+        target_offset,
+    );
     let matched_pair = super::match_rows(lines, &pairs, |_| false);
 
     for (li, line) in lines.iter_mut().enumerate() {

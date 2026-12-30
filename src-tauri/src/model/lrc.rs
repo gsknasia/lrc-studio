@@ -54,6 +54,41 @@ fn parse_frac_ms(frac: &str) -> Option<u64> {
     }
 }
 
+pub const MAX_LYRIC_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_LRC_LINE_BYTES: usize = 32 * 1024;
+pub const MAX_LRC_TIMESTAMPS_PER_LINE: usize = 16;
+pub const MAX_LRC_EXPANDED_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_LRC_TOTAL_LINES: usize = 10_000;
+pub const MAX_LRC_TOTAL_WORD_SPANS: usize = 120_000;
+
+/// Map a timestamp from a companion file's `[offset]` coordinate space onto the primary lyric's
+/// `[offset]` coordinate space (`displayed_position = wall_clock + embedded_offset`).
+pub fn adjust_companion_timestamp(
+    time: u64,
+    companion_offset: Option<i64>,
+    target_offset: Option<i64>,
+) -> Option<u64> {
+    let adjusted = time as i128 - companion_offset.unwrap_or_default() as i128
+        + target_offset.unwrap_or_default() as i128;
+    u64::try_from(adjusted).ok()
+}
+
+pub fn map_companion_pairs_offset(
+    pairs: Vec<(u64, String)>,
+    companion_offset: Option<i64>,
+    target_offset: Option<i64>,
+) -> Vec<(u64, String)> {
+    if companion_offset.unwrap_or_default() == target_offset.unwrap_or_default() {
+        return pairs;
+    }
+    pairs
+        .into_iter()
+        .filter_map(|(ts, text)| {
+            adjust_companion_timestamp(ts, companion_offset, target_offset).map(|mapped| (mapped, text))
+        })
+        .collect()
+}
+
 #[derive(Debug, Default)]
 pub struct ParsedLrc {
     pub title: Option<String>,
@@ -63,6 +98,8 @@ pub struct ParsedLrc {
     pub offset_ms: Option<i64>,
     pub lyric_type: Option<LyricType>,
     pub lines: Vec<LyricLine>,
+    /// Non-empty, non-comment untimed lines encountered inside a file that also has timestamps.
+    pub untimed_lines: Vec<String>,
 }
 
 /// Detect NetEase Cloud Music inline JSON credit metadata lines, e.g.:
@@ -141,6 +178,16 @@ pub fn extract_lrc_offset_ms(input: &str) -> Option<i64> {
 }
 
 pub fn parse_lrc(input: &str) -> ParsedLrc {
+    parse_lrc_inner(input, false).unwrap_or_default()
+}
+
+/// Bounded LRC parser that rejects pathological multi-timestamp / oversized inputs BEFORE
+/// allocating expanded copies.
+pub fn parse_lrc_checked(input: &str) -> Result<ParsedLrc, String> {
+    parse_lrc_inner(input, true)
+}
+
+fn parse_lrc_inner(input: &str, strict_limits: bool) -> Result<ParsedLrc, String> {
     static TS_RE: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap());
     static WORD_RE: std::sync::LazyLock<Regex> =
@@ -148,6 +195,12 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
     static TAG_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"(?i)^\[(ti|ar|al|by|offset)\s*:(.*)\]$").unwrap()
     });
+    if input.len() > MAX_LYRIC_FILE_BYTES {
+        if strict_limits {
+            return Err("歌词内容超出 4 MiB 上限".into());
+        }
+        return Ok(ParsedLrc::default());
+    }
     let input = input.trim_start_matches('\u{feff}');
     let ts_re = &*TS_RE;
     let word_re = &*WORD_RE;
@@ -157,10 +210,22 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
     let mut raw_entries: Vec<(u64, String, Vec<WordSpan>)> = Vec::new();
     let mut plain_lines: Vec<String> = Vec::new();
     let mut any_verbatim = false;
+    let mut expanded_bytes: usize = 0;
+    let mut total_word_spans: usize = 0;
 
     for raw_line in input.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || is_netease_json_meta_line(line) {
+            continue;
+        }
+        if line.len() > MAX_LRC_LINE_BYTES {
+            if strict_limits {
+                return Err(format!(
+                    "单行歌词长度超出上限（{} > {} 字节）",
+                    line.len(),
+                    MAX_LRC_LINE_BYTES
+                ));
+            }
             continue;
         }
 
@@ -188,6 +253,15 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
         let mut content_start = 0usize;
         for m in ts_re.find_iter(line) {
             if m.start() == content_start {
+                if timestamps.len() >= MAX_LRC_TIMESTAMPS_PER_LINE {
+                    if strict_limits {
+                        return Err(format!(
+                            "单行时间戳数量超出上限（最多 {} 个）",
+                            MAX_LRC_TIMESTAMPS_PER_LINE
+                        ));
+                    }
+                    break;
+                }
                 if let Some(caps) = ts_re.captures(m.as_str()) {
                     if let Some(ms) = parse_timestamp_str(&caps[1]) {
                         timestamps.push(ms);
@@ -200,6 +274,15 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
         }
 
         if timestamps.is_empty() {
+            if expanded_bytes.saturating_add(line.len()) > MAX_LRC_EXPANDED_BYTES
+                || plain_lines.len() >= MAX_LRC_TOTAL_LINES
+            {
+                if strict_limits {
+                    return Err("歌词展开后超出安全内存上限".into());
+                }
+                break;
+            }
+            expanded_bytes = expanded_bytes.saturating_add(line.len());
             plain_lines.push(line.to_string());
             continue;
         }
@@ -209,6 +292,26 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
         if !words.is_empty() {
             any_verbatim = true;
         }
+
+        // Check expanded resource budgets BEFORE cloning repeated entries.
+        let repeat_count = timestamps.len();
+        let add_lines = raw_entries.len().saturating_add(repeat_count);
+        let per_copy_bytes = plain_text.len().saturating_add(
+            words.iter().map(|w| w.text.len()).sum::<usize>(),
+        );
+        let add_bytes = expanded_bytes.saturating_add(per_copy_bytes.saturating_mul(repeat_count));
+        let add_spans = total_word_spans.saturating_add(words.len().saturating_mul(repeat_count));
+        if add_lines > MAX_LRC_TOTAL_LINES
+            || add_bytes > MAX_LRC_EXPANDED_BYTES
+            || add_spans > MAX_LRC_TOTAL_WORD_SPANS
+        {
+            if strict_limits {
+                return Err("歌词展开后超出安全内存上限（行数、字数或逐字标签过多）".into());
+            }
+            break;
+        }
+        expanded_bytes = add_bytes;
+        total_word_spans = add_spans;
 
         let origin = timestamps[0];
         for ts in timestamps {
@@ -250,18 +353,37 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
                 ruby_status: RubyValidationStatus::None,
             })
             .collect();
-        return result;
+        return Ok(result);
+    }
+
+    if !plain_lines.is_empty() {
+        result.untimed_lines = plain_lines;
     }
 
     // Sort by timestamp (stable sort preserves original order for dual-line translations)
     raw_entries.sort_by_key(|(ts, _, _)| *ts);
+
+    // Detect whether this file is a dual-line bilingual LRC (non-zero timestamps also appear in
+    // paired lines) AND whether `00:00.000` itself has an exact pair (count == 2), so genuine
+    // bilingual first lines at `00:00.000` merge cleanly without breaking all-zero pseudo-LRC
+    // or multi-line `[00:00]` credit headers.
+    let zero_count = raw_entries.iter().take_while(|(ts, _, _)| *ts == 0).count();
+    let has_nonzero_bilingual_pair = raw_entries.windows(2).any(|w| {
+        w[0].0 > 0
+            && w[0].0 == w[1].0
+            && !w[0].1.is_empty()
+            && !w[1].1.is_empty()
+            && w[1].2.is_empty()
+    });
+    let allow_zero_bilingual_pair = zero_count == 2 && has_nonzero_bilingual_pair;
 
     // Merge dual-line translations if two consecutive lines have identical timestamps
     // and the second line has no word spans (common in imported dual-language `.lrc` files).
     let mut lines: Vec<LyricLine> = Vec::new();
     for (ts, text, words) in raw_entries {
         if let Some(prev) = lines.last_mut() {
-            if prev.start_ms == ts && ts != 0
+            if prev.start_ms == ts
+                && (ts != 0 || allow_zero_bilingual_pair)
                 && prev.translation.is_none()
                 && !prev.text.is_empty()
                 && !text.is_empty()
@@ -319,7 +441,7 @@ pub fn parse_lrc(input: &str) -> ParsedLrc {
         LyricType::Line
     });
     result.lines = lines;
-    result
+    Ok(result)
 }
 
 fn parse_elrc_body(body: &str, word_re: &Regex, line_ms: u64) -> (String, Vec<WordSpan>) {
@@ -573,28 +695,82 @@ where
 
 /// Parse a simple `[mm:ss.xx]text` companion file into `(timestamp_ms, text)` pairs.
 pub fn parse_companion_lrc(input: &str) -> Vec<(u64, String)> {
+    parse_companion_lrc_inner(input, false).unwrap_or_default()
+}
+
+/// Bounded companion parser that rejects pathological multi-timestamp / oversized inputs.
+pub fn parse_companion_lrc_checked(input: &str) -> Result<Vec<(u64, String)>, String> {
+    parse_companion_lrc_inner(input, true)
+}
+
+/// Parse a companion file and map its own `[offset:ms]` into the primary lyric's timestamp space.
+pub fn parse_companion_lrc_for_target(
+    input: &str,
+    target_offset: Option<i64>,
+) -> Result<Vec<(u64, String)>, String> {
+    let companion_offset = extract_lrc_offset_ms(input);
+    let pairs = parse_companion_lrc_checked(input)?;
+    Ok(map_companion_pairs_offset(pairs, companion_offset, target_offset))
+}
+
+fn parse_companion_lrc_inner(input: &str, strict_limits: bool) -> Result<Vec<(u64, String)>, String> {
     static TS_RE: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap());
+    if input.len() > MAX_LYRIC_FILE_BYTES {
+        if strict_limits {
+            return Err("附属歌词文件超出 4 MiB 上限".into());
+        }
+        return Ok(Vec::new());
+    }
     let input = input.trim_start_matches('\u{feff}');
     let ts_re = &*TS_RE;
     let mut pairs = Vec::new();
+    let mut expanded_bytes: usize = 0;
     for raw in input.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || is_netease_json_meta_line(line) {
             continue;
         }
+        if line.len() > MAX_LRC_LINE_BYTES {
+            if strict_limits {
+                return Err(format!(
+                    "附属文件单行长度超出上限（{} > {} 字节）",
+                    line.len(),
+                    MAX_LRC_LINE_BYTES
+                ));
+            }
+            continue;
+        }
         let mut rest = line;
         let mut times = Vec::new();
         while let Some(caps) = ts_re.captures(rest) {
+            if times.len() >= MAX_LRC_TIMESTAMPS_PER_LINE {
+                if strict_limits {
+                    return Err(format!(
+                        "附属文件单行时间戳数量超出上限（最多 {} 个）",
+                        MAX_LRC_TIMESTAMPS_PER_LINE
+                    ));
+                }
+                break;
+            }
             if let Some(ms) = parse_timestamp_str(&caps[1]) { times.push(ms); }
             rest = &rest[caps.get(0).unwrap().end()..];
         }
         let text = rest.trim();
-        if !text.is_empty() {
+        if !text.is_empty() && !times.is_empty() {
+            let add_bytes = expanded_bytes.saturating_add(text.len().saturating_mul(times.len()));
+            let add_lines = pairs.len().saturating_add(times.len());
+            if add_bytes > MAX_LRC_EXPANDED_BYTES || add_lines > MAX_LRC_TOTAL_LINES {
+                if strict_limits {
+                    return Err("附属歌词展开后超出安全内存上限".into());
+                }
+                break;
+            }
+            expanded_bytes = add_bytes;
             pairs.extend(times.into_iter().map(|ms| (ms, text.to_owned())));
         }
     }
-    pairs
+    Ok(pairs)
 }
 
 // Reserve exact matches before looking at neighboring timestamps. Equal distances

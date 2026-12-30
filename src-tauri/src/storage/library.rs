@@ -136,14 +136,67 @@ pub(super) fn next_song_number(lyrics_dir: &Path) -> Result<u32, String> {
         .ok_or_else(|| "Song folder numbering exhausted".to_string())
 }
 
-// Recheck on disk. A fuzzy playback match or stale index must never authorize replacement.
-pub(super) fn exact_folder(
+fn is_generic_source(source: &str) -> bool {
+    let s = source.trim().to_ascii_lowercase();
+    s.is_empty() || matches!(s.as_str(), "local" | "no-lyrics" | "local-import" | "local-qrc")
+}
+
+/// Compare two `SongMeta` entries to determine whether they refer to the SAME recording
+/// (instead of different versions like Studio 180s vs Live 260s that share title & artist).
+pub(super) fn same_recording_meta(saved: &SongMeta, target: &SongMeta) -> bool {
+    use crate::matching::{scoring::album_match_status, versions_agree};
+
+    if !saved.artist.trim().eq_ignore_ascii_case(target.artist.trim())
+        || !saved.title.trim().eq_ignore_ascii_case(target.title.trim())
+    {
+        return false;
+    }
+
+    // Same non-generic provider & source_id is a strong recording match.
+    if !is_generic_source(&saved.source)
+        && saved.source.eq_ignore_ascii_case(&target.source)
+        && saved.source_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && target.source_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        if saved.source_id == target.source_id {
+            return true;
+        }
+        // Distinct source_ids from the same provider with differing album or duration (>3.5s)
+        // represent distinct releases/recordings.
+        let albums = album_match_status(&target.album, &saved.album, &target.title);
+        if albums == Some(false)
+            || (target.duration_ms > 0
+                && saved.duration_ms > 0
+                && target.duration_ms.abs_diff(saved.duration_ms) > 3_500)
+        {
+            return false;
+        }
+    }
+
+    if !versions_agree(&target.title, &saved.title, target.duration_ms, saved.duration_ms) {
+        return false;
+    }
+    let albums = album_match_status(&target.album, &saved.album, &target.title);
+    if albums == Some(false) {
+        return false;
+    }
+    if target.duration_ms > 0 && saved.duration_ms > 0 {
+        let max_diff = if albums == Some(true) { 15_000 } else { 8_000 };
+        if target.duration_ms.abs_diff(saved.duration_ms) > max_diff {
+            return false;
+        }
+    }
+    true
+}
+
+// Recheck on disk by recording identity (source/source_id + artist/title/album/duration/version)
+// so distinct versions (e.g. Studio vs Live) receive separate numbered folders instead of
+// overwriting each other.
+pub(super) fn matching_recording_folder(
     root: &Path,
-    artist: &str,
-    title: &str,
+    target: &SongMeta,
 ) -> Result<Option<PathBuf>, String> {
     let mut found = None;
-    let matches = |a: &str, t: &str| a.trim().eq_ignore_ascii_case(artist.trim()) && t.trim().eq_ignore_ascii_case(title.trim());
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
@@ -156,26 +209,39 @@ pub(super) fn exact_folder(
         if !readable_folder(&dir) {
             continue;
         }
-        let same = match read_optional(&dir.join(META_FILE)) {
-            Ok(Some(raw)) => {
-                serde_json::from_str::<SongMeta>(&raw).is_ok_and(|v| matches(&v.artist, &v.title))
-            }
-            Ok(None) => fs::read_to_string(dir.join(LYRIC_FILE)).is_ok_and(|raw| {
+        let saved_meta = match read_optional(&dir.join(META_FILE)) {
+            Ok(Some(raw)) => serde_json::from_str::<SongMeta>(&raw).ok(),
+            Ok(None) => read_optional(&dir.join(LYRIC_FILE)).ok().flatten().map(|raw| {
                 let v = parse_lrc(&raw);
-                matches(
-                    v.artist.as_deref().unwrap_or_default(),
-                    v.title
-                        .as_deref()
-                        .unwrap_or(&entry.file_name().to_string_lossy()),
-                )
+                SongMeta {
+                    title: v
+                        .title
+                        .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned()),
+                    artist: v.artist.unwrap_or_default(),
+                    album: v.album.unwrap_or_default(),
+                    duration_ms: 0,
+                    source: v.by.unwrap_or_else(|| "local".to_string()),
+                    source_id: None,
+                    offset_ms: v.offset_ms.unwrap_or_default(),
+                    embedded_offset_ms: v.offset_ms,
+                    lyric_type: v.lyric_type.unwrap_or(LyricType::Line),
+                    folder_name: entry.file_name().to_string_lossy().into_owned(),
+                    song_number: None,
+                    updated_at: String::new(),
+                    cover_url: None,
+                    no_lyrics: false,
+                }
             }),
-            Err(_) => false,
+            Err(_) => None,
         };
+        let same = saved_meta
+            .as_ref()
+            .is_some_and(|saved| same_recording_meta(saved, target));
         if same {
             recovery.map_err(|e| e.to_string())?;
         }
         if same && found.replace(dir).is_some() {
-            return Err("Multiple songs share this title and artist".into());
+            return Err("Multiple recordings share this title and artist".into());
         }
     }
     Ok(found)
@@ -252,7 +318,12 @@ pub(crate) fn find_local_recording(
             conflict |= exact;
             return;
         }
-        let priority = if exact { 2 } else { 1 };
+        let album_bonus = match crate::matching::scoring::album_match_status(album, &meta.album, title) {
+            Some(true) => 4,
+            None => 2,
+            Some(false) => 0,
+        };
+        let priority = (if exact { 2 } else { 1 }) + album_bonus;
         if priority > rank {
             best = Some(path);
             rank = priority;

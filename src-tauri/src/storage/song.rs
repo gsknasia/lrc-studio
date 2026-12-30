@@ -1,14 +1,14 @@
-use super::library::exact_folder;
-use super::library::next_song_number;
+use super::library::{matching_recording_folder, next_song_number};
 use super::migration::ensure_numbered_folders_once;
 use super::{
     atomic_write, format_numbered_folder, parse_folder_number, sanitize_folder_name, transaction,
     write_library_index, LYRIC_FILE, META_FILE, ROMA_FILE, RUBY_FILE, TRANS_FILE,
 };
 use crate::model::lrc::{
-    apply_ruby_lrc_strict, merge_companion_lines, parse_companion_lrc, parse_lrc,
-    parse_ruby_companion_lrc, patch_single_line_ruby_lrc, serialize_companion_lrc, serialize_elrc,
-    serialize_ruby_lrc,
+    apply_ruby_lrc_strict_with_offset, merge_companion_lines, parse_companion_lrc_checked,
+    parse_companion_lrc_for_target, parse_lrc_checked, parse_ruby_companion_lrc_checked,
+    patch_single_line_ruby_lrc, serialize_companion_lrc, serialize_elrc, serialize_ruby_lrc,
+    MAX_LYRIC_FILE_BYTES,
 };
 use crate::model::{
     LoadedSong, LyricLine, LyricType, RawFilesPresent, RubyValidationStatus, SongMeta,
@@ -24,13 +24,13 @@ fn replace_embedded_offset(meta: &mut SongMeta, old_tag: Option<i64>, new_tag: O
 }
 
 pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), String> {
-    if content.len() > 4 * 1024 * 1024 || content.trim().is_empty() {
+    if content.len() > MAX_LYRIC_FILE_BYTES || content.trim().is_empty() {
         return Err("Empty file or size exceeds 4 MiB".into());
     }
     let mut updated_offset = None;
     if path.ends_with(LYRIC_FILE) {
-        let parsed = parse_lrc(content);
-        let orig_parsed = parse_lrc(original);
+        let parsed = parse_lrc_checked(content)?;
+        let orig_parsed = parse_lrc_checked(original).unwrap_or_default();
         if matches!(parsed.lyric_type, Some(LyricType::Plain))
             && matches!(
                 orig_parsed.lyric_type,
@@ -44,7 +44,7 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
         }
         updated_offset = Some((orig_parsed.offset_ms, parsed.offset_ms, parsed.lyric_type));
     } else if path.ends_with(RUBY_FILE) {
-        let pairs = parse_ruby_companion_lrc(content);
+        let pairs = parse_ruby_companion_lrc_checked(content)?;
         if pairs.is_empty() {
             return Err("No timestamped text".into());
         }
@@ -52,7 +52,7 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
             crate::model::lrc::parse_inline_ruby_expr(&text)?;
         }
     } else {
-        let pairs = parse_companion_lrc(content);
+        let pairs = parse_companion_lrc_checked(content)?;
         if pairs.is_empty() {
             return Err("No timestamped text".into());
         }
@@ -99,11 +99,46 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
 
 pub fn read_optional(path: &Path) -> Result<Option<String>, String> {
     super::ensure_regular(path)?;
+    match fs::metadata(path) {
+        Ok(md) if md.len() > MAX_LYRIC_FILE_BYTES as u64 => {
+            return Err(format!("{}: 文件超过 4 MiB 安全读取上限", path.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+fn recover_meta_from_backups(
+    meta_path: &Path,
+    expected_title: Option<&str>,
+) -> Option<(serde_json::Value, SongMeta)> {
+    for suffix in [".bak", ".bak.1", ".bak.2"] {
+        let mut os = meta_path.as_os_str().to_owned();
+        os.push(suffix);
+        let bak_path = PathBuf::from(os);
+        let Ok(Some(text)) = read_optional(&bak_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_value::<SongMeta>(val.clone()) else {
+            continue;
+        };
+        if let Some(exp) = expected_title.filter(|s| !s.trim().is_empty()) {
+            if !meta.title.trim().eq_ignore_ascii_case(exp.trim()) {
+                continue;
+            }
+        }
+        return Some((val, meta));
+    }
+    None
 }
 
 /// Load the song and validate companion files against the original lyrics.
@@ -117,38 +152,86 @@ pub fn load_song_from_folder(folder: &Path) -> Result<LoadedSong, String> {
 
 pub(crate) fn load_song_locked(folder: &Path) -> Result<LoadedSong, String> {
     if !transaction::safe_dir(folder) { return Err("Invalid song directory".into()); }
-    super::ensure_regular(&folder.join(META_FILE))?;
-    super::ensure_regular(&folder.join(LYRIC_FILE))?;
+    let meta_path = folder.join(META_FILE);
     let lyric_path = folder.join(LYRIC_FILE);
-    let raw_lyric = fs::read_to_string(&lyric_path)
-        .map_err(|e| format!("读取 {} 失败: {e}", lyric_path.display()))?;
+    super::ensure_regular(&meta_path)?;
+    super::ensure_regular(&lyric_path)?;
+    let raw_lyric = read_optional(&lyric_path)?
+        .ok_or_else(|| format!("读取 {} 失败: 文件不存在", lyric_path.display()))?;
 
-    let parsed = parse_lrc(&raw_lyric);
+    let parsed = parse_lrc_checked(&raw_lyric)?;
     let mut lines = parsed.lines;
     let folder_name = folder
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    let mut meta = fs::read_to_string(folder.join(META_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str::<SongMeta>(&s).ok())
-        .unwrap_or_else(|| SongMeta {
-            title: parsed.title.clone().unwrap_or_else(|| folder_name.clone()),
-            artist: parsed.artist.clone().unwrap_or_default(),
-            album: parsed.album.clone().unwrap_or_default(),
-            duration_ms: 0,
-            source: parsed.by.clone().unwrap_or_else(|| "local".to_string()),
-            source_id: None,
-            offset_ms: parsed.offset_ms.unwrap_or_default(),
-            embedded_offset_ms: parsed.offset_ms,
-            lyric_type: parsed.lyric_type.unwrap_or(LyricType::Line),
-            folder_name: folder_name.clone(),
-            song_number: parse_folder_number(&folder_name),
-            updated_at: Utc::now().to_rfc3339(),
-            cover_url: None,
-            no_lyrics: false,
-        });
+    let mut read_warnings = Vec::new();
+    if !parsed.untimed_lines.is_empty() {
+        read_warnings.push(format!(
+            "lyric.lrc 包含 {} 行无时间戳文本，已忽略未打轴行",
+            parsed.untimed_lines.len()
+        ));
+    }
+
+    let fallback_meta = || SongMeta {
+        title: parsed.title.clone().unwrap_or_else(|| folder_name.clone()),
+        artist: parsed.artist.clone().unwrap_or_default(),
+        album: parsed.album.clone().unwrap_or_default(),
+        duration_ms: 0,
+        source: parsed.by.clone().unwrap_or_else(|| "local".to_string()),
+        source_id: None,
+        offset_ms: parsed.offset_ms.unwrap_or_default(),
+        embedded_offset_ms: parsed.offset_ms,
+        lyric_type: parsed.lyric_type.unwrap_or(LyricType::Line),
+        folder_name: folder_name.clone(),
+        song_number: parse_folder_number(&folder_name),
+        updated_at: Utc::now().to_rfc3339(),
+        cover_url: None,
+        no_lyrics: false,
+    };
+
+    let (mut meta, has_embedded_field) = match read_optional(&meta_path) {
+        Ok(Some(raw_meta)) => {
+            match serde_json::from_str::<serde_json::Value>(&raw_meta).and_then(|val| {
+                let has_field = val.get("embedded_offset_ms").is_some();
+                serde_json::from_value::<SongMeta>(val).map(|m| (m, has_field))
+            }) {
+                Ok((m, has_field)) => (m, has_field),
+                Err(err) => {
+                    if let Some((bak_val, bak_meta)) =
+                        recover_meta_from_backups(&meta_path, parsed.title.as_deref())
+                    {
+                        read_warnings.push(format!(
+                            "meta.json 已损坏（{err}），已临时从备份恢复元数据，原文件未覆盖"
+                        ));
+                        (bak_meta, bak_val.get("embedded_offset_ms").is_some())
+                    } else {
+                        read_warnings.push(format!(
+                            "meta.json 已损坏（{err}），已回退使用歌词内嵌信息，原文件未覆盖"
+                        ));
+                        (fallback_meta(), true)
+                    }
+                }
+            }
+        }
+        Ok(None) => (fallback_meta(), true),
+        Err(err) => {
+            read_warnings.push(format!("读取 meta.json 失败：{err}"));
+            (fallback_meta(), true)
+        }
+    };
+
+    // Reconcile external `[offset]` edits in `lyric.lrc` while preserving the user's manual
+    // calibration delta (`offset_ms - previous_embedded_offset`).
+    if has_embedded_field {
+        if parsed.offset_ms != meta.embedded_offset_ms {
+            let old_tag = meta.embedded_offset_ms;
+            replace_embedded_offset(&mut meta, old_tag, parsed.offset_ms);
+        }
+    } else {
+        meta.embedded_offset_ms = parsed.offset_ms;
+    }
 
     meta.lyric_type = parsed.lyric_type.unwrap_or(meta.lyric_type);
     meta.song_number = parse_folder_number(&folder_name).or(meta.song_number);
@@ -158,25 +241,50 @@ pub(crate) fn load_song_locked(folder: &Path) -> Result<LoadedSong, String> {
     let ruby_path = folder.join(RUBY_FILE);
     let roma_path = folder.join(ROMA_FILE);
 
-    let mut read_warnings = Vec::new();
-    let mut companion = |path: &Path| {
-        read_optional(path).unwrap_or_else(|err| {
+    let trans_text = match read_optional(&trans_path) {
+        Ok(v) => v,
+        Err(err) => {
             read_warnings.push(err);
             None
-        })
+        }
     };
-    if let Some(trans_text) = companion(&trans_path) {
-        let pairs = parse_companion_lrc(&trans_text);
-        merge_companion_lines(&mut lines, &pairs, true);
+    if let Some(trans_text) = trans_text {
+        match parse_companion_lrc_for_target(&trans_text, parsed.offset_ms) {
+            Ok(pairs) => {
+                merge_companion_lines(&mut lines, &pairs, true);
+            }
+            Err(err) => read_warnings.push(format!("trans.lrc: {err}")),
+        }
     }
 
-    if let Some(roma_text) = companion(&roma_path) {
-        let pairs = parse_companion_lrc(&roma_text);
-        merge_companion_lines(&mut lines, &pairs, false);
+    let roma_text = match read_optional(&roma_path) {
+        Ok(v) => v,
+        Err(err) => {
+            read_warnings.push(err);
+            None
+        }
+    };
+    if let Some(roma_text) = roma_text {
+        match parse_companion_lrc_for_target(&roma_text, parsed.offset_ms) {
+            Ok(pairs) => {
+                merge_companion_lines(&mut lines, &pairs, false);
+            }
+            Err(err) => read_warnings.push(format!("roma.lrc: {err}")),
+        }
     }
 
-    if let Some(ruby_text) = companion(&ruby_path) {
-        apply_ruby_lrc_strict(&mut lines, &ruby_text);
+    let ruby_text = match read_optional(&ruby_path) {
+        Ok(v) => v,
+        Err(err) => {
+            read_warnings.push(err);
+            None
+        }
+    };
+    if let Some(ruby_text) = ruby_text {
+        match parse_ruby_companion_lrc_checked(&ruby_text) {
+            Ok(_) => apply_ruby_lrc_strict_with_offset(&mut lines, &ruby_text, parsed.offset_ms),
+            Err(err) => read_warnings.push(format!("ruby.lrc: {err}")),
+        }
     }
 
     let has_ruby_warnings = lines
@@ -238,8 +346,8 @@ pub fn save_bundle(
         }
     }
 
-    // Reuse existing numbered folder if this song is already in the local library!
-    let existing = exact_folder(lyrics_dir, &meta.artist, &meta.title)?;
+    // Reuse existing numbered folder ONLY if this exact recording is already in the local library!
+    let existing = matching_recording_folder(lyrics_dir, meta)?;
     let new_folder = existing.is_none();
     let next = if new_folder { next_song_number(lyrics_dir)? } else { 0 };
     let guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
@@ -454,7 +562,23 @@ pub fn create_no_lyrics_song(
     ensure_numbered_folders_once(lyrics_dir);
     let allocation = transaction::ALLOCATOR.lock().unwrap_or_else(|e| e.into_inner());
 
-    let existing = exact_folder(lyrics_dir, artist, title)?;
+    let probe_meta = SongMeta {
+        title: title.trim().to_string(),
+        artist: artist.trim().to_string(),
+        album: album.trim().to_string(),
+        duration_ms,
+        source: "no-lyrics".to_string(),
+        source_id: None,
+        offset_ms: 0,
+        embedded_offset_ms: None,
+        lyric_type: LyricType::Plain,
+        folder_name: String::new(),
+        song_number: None,
+        updated_at: String::new(),
+        cover_url: None,
+        no_lyrics: true,
+    };
+    let existing = matching_recording_folder(lyrics_dir, &probe_meta)?;
     let new_folder = existing.is_none();
     let next = if new_folder { next_song_number(lyrics_dir)? } else { 0 };
     let guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());

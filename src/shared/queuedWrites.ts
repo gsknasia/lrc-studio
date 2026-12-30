@@ -16,6 +16,7 @@ function changes<T extends object>(base: T, next: T): Partial<T> {
 export function collectSettings(base: AppSettings, next: AppSettings, pending?: Patch): Patch {
   const settings = changes(base, next);
   delete settings.overlay;
+  delete settings.revision;
   return {
     settings: { ...pending?.settings, ...settings },
     overlay: { ...pending?.overlay, ...changes(base.overlay, next.overlay) },

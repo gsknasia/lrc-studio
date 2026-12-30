@@ -639,3 +639,141 @@ fn elrc_roundtrip_strips_header_newlines_and_preserves_word_pauses() {
     song.lines.clear();
     let _ = (meta, song);
 }
+
+#[test]
+fn distinct_recordings_with_same_title_and_artist_get_separate_folders_and_no_lyrics_isolation() {
+    // Audit H1: Studio (180s) vs Live (260s) share title & artist but must never overwrite each other.
+    use crate::model::{LyricType, SongMeta};
+    let root = fixture("audit_h1_distinct_recordings");
+    let studio_lines = parse_lrc("[00:01.000]original studio\n").lines;
+    let mut studio_meta = SongMeta {
+        title: "Same Title".into(),
+        artist: "Artist".into(),
+        album: "Studio".into(),
+        duration_ms: 180_000,
+        source: "netease".into(),
+        source_id: Some("1001".into()),
+        offset_ms: 150,
+        embedded_offset_ms: Some(0),
+        lyric_type: LyricType::Line,
+        folder_name: String::new(),
+        song_number: None,
+        updated_at: String::new(),
+        cover_url: None,
+        no_lyrics: false,
+    };
+    let studio_dir = save_song_bundle(&root, &mut studio_meta, &studio_lines).unwrap();
+
+    let live_lines = parse_lrc("[00:01.000]live lyrics\n").lines;
+    let mut live_meta = SongMeta {
+        title: "Same Title".into(),
+        artist: "Artist".into(),
+        album: "Live".into(),
+        duration_ms: 260_000,
+        source: "netease".into(),
+        source_id: Some("2002".into()),
+        offset_ms: 0,
+        embedded_offset_ms: Some(0),
+        lyric_type: LyricType::Line,
+        folder_name: String::new(),
+        song_number: None,
+        updated_at: String::new(),
+        cover_url: None,
+        no_lyrics: false,
+    };
+    let live_dir = save_song_bundle(&root, &mut live_meta, &live_lines).unwrap();
+    assert_ne!(studio_dir, live_dir, "Studio and Live must use distinct song folders");
+    assert_eq!(load_song_from_folder(&studio_dir).unwrap().lines[0].text, "original studio");
+    assert_eq!(load_song_from_folder(&live_dir).unwrap().lines[0].text, "live lyrics");
+
+    // Marking a 3rd acoustic/instrumental version as no-lyrics must not overwrite Studio or Live.
+    let inst_dir = create_no_lyrics_song(&root, "Same Title", "Artist", "Instrumental EP", 310_000).unwrap();
+    assert_ne!(inst_dir, studio_dir);
+    assert_ne!(inst_dir, live_dir);
+    assert!(!load_song_from_folder(&studio_dir).unwrap().meta.no_lyrics);
+    assert!(load_song_from_folder(&inst_dir).unwrap().meta.no_lyrics);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn external_offset_edit_and_companion_offset_sync_on_hot_reload() {
+    // Audit M3 + M6
+    use crate::model::{LyricType, SongMeta};
+    let root = fixture("audit_m3_m6_offset_reload");
+    let lines = parse_lrc("[offset:100]\n[00:10.000]Example\n").lines;
+    let mut meta = SongMeta {
+        title: "Offset Song".into(),
+        artist: "Tester".into(),
+        album: String::new(),
+        duration_ms: 180_000,
+        source: "local".into(),
+        source_id: None,
+        offset_ms: 300,
+        embedded_offset_ms: Some(100),
+        lyric_type: LyricType::Line,
+        folder_name: String::new(),
+        song_number: None,
+        updated_at: String::new(),
+        cover_url: None,
+        no_lyrics: false,
+    };
+    let dir = save_song_bundle(&root, &mut meta, &lines).unwrap();
+
+    // Externally change `[offset:100]` -> `[offset:500]` (manual calibration +200ms preserved -> 700ms).
+    fs::write(dir.join(LYRIC_FILE), "[offset:500]\n[00:10.000]Example\n").unwrap();
+    // Companion trans.lrc has independent `[offset:1000]` (+500ms relative to lyric's 500ms -> 10.5s matches 10.0s).
+    fs::write(dir.join(TRANS_FILE), "[offset:1000]\n[00:10.500]示例\n").unwrap();
+
+    let reloaded = load_song_from_folder(&dir).unwrap();
+    assert_eq!(reloaded.meta.embedded_offset_ms, Some(500));
+    assert_eq!(reloaded.meta.offset_ms, 700);
+    assert_eq!(reloaded.lines[0].translation.as_deref(), Some("示例"));
+
+    // Explicit `[offset:0]` restores manual calibration +200ms -> 200ms.
+    fs::write(dir.join(LYRIC_FILE), "[offset:0]\n[00:10.000]Example\n").unwrap();
+    let zeroed = load_song_from_folder(&dir).unwrap();
+    assert_eq!(zeroed.meta.embedded_offset_ms, Some(0));
+    assert_eq!(zeroed.meta.offset_ms, 200);
+
+    // Removing `[offset]` tag also leaves manual calibration +200ms intact.
+    fs::write(dir.join(LYRIC_FILE), "[00:10.000]Example\n").unwrap();
+    let removed = load_song_from_folder(&dir).unwrap();
+    assert_eq!(removed.meta.embedded_offset_ms, None);
+    assert_eq!(removed.meta.offset_ms, 200);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn corrupt_meta_json_emits_warning_recovers_backup_and_preserves_original() {
+    // Audit M8
+    use crate::model::{LyricType, SongMeta};
+    let root = fixture("audit_m8_corrupt_meta");
+    let lines = parse_lrc("[00:01.000]Hello\n").lines;
+    let mut meta = SongMeta {
+        title: "Meta Song".into(),
+        artist: "Tester".into(),
+        album: "Album A".into(),
+        duration_ms: 215_000,
+        source: "netease".into(),
+        source_id: Some("999".into()),
+        offset_ms: 250,
+        embedded_offset_ms: Some(0),
+        lyric_type: LyricType::Line,
+        folder_name: String::new(),
+        song_number: None,
+        updated_at: String::new(),
+        cover_url: None,
+        no_lyrics: false,
+    };
+    let dir = save_song_bundle(&root, &mut meta, &lines).unwrap();
+    // Create a `.bak` via an offset update, then corrupt `meta.json`.
+    super::update_song_offset(&dir, 350).unwrap();
+    fs::write(dir.join(META_FILE), "{corrupt json!!!").unwrap();
+
+    let loaded = load_song_from_folder(&dir).unwrap();
+    assert!(!loaded.read_warnings.is_empty(), "corrupt meta.json must produce a read warning");
+    assert_eq!(loaded.meta.duration_ms, 215_000, "backup meta.json should restore duration_ms");
+    assert_eq!(fs::read_to_string(dir.join(META_FILE)).unwrap(), "{corrupt json!!!", "original corrupt file must not be silently overwritten");
+    fs::remove_dir_all(root).unwrap();
+}

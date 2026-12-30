@@ -87,6 +87,9 @@ export interface Messages {
   noLyricsLoaded: string;
   rubyNeedsFixBadge: string;
   matchingBadge: string;
+  statusAmbiguousBadge: string;
+  statusRateLimitedBadge: string;
+  statusNetworkErrorBadge: string;
   openSongFolderTitle: string;
   uiZoomTooltip: string;
   uiZoomResetTooltip: string;
@@ -166,6 +169,9 @@ export interface Messages {
   previewNoLines: string;
   fetchingBtn: string;
   applyAndSaveBtn: string;
+  saveToLibraryOnlyBtn: string;
+  confirmBindMismatch: string;
+  toastSavedToLibraryOnly: string;
   libraryEditTitle: string;
   libraryPlayTitle: string;
   libraryPlayingTitle: string;

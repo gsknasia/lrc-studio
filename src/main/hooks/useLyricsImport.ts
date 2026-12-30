@@ -30,9 +30,23 @@ export function useLyricsImport({
   const [importText, setImportText] = useState("");
   const [importRoma, setImportRoma] = useState("");
   const [importTrans, setImportTrans] = useState("");
-  const [importTitle, setImportTitle] = useState("");
-  const [importArtist, setImportArtist] = useState("");
+  const [importTitle, setImportTitleRaw] = useState("");
+  const [importArtist, setImportArtistRaw] = useState("");
   const [importBusy, setImportBusy] = useState(false);
+
+  // Track whether the user explicitly typed title/artist vs. auto-prefilled from SMTC player,
+  // so uploaded file / QRC metadata overrides auto-prefill while explicit manual edits always win.
+  const titleEditedManually = useRef(false);
+  const artistEditedManually = useRef(false);
+
+  const setImportTitle = (val: string) => {
+    titleEditedManually.current = val.trim().length > 0;
+    setImportTitleRaw(val);
+  };
+  const setImportArtist = (val: string) => {
+    artistEditedManually.current = val.trim().length > 0;
+    setImportArtistRaw(val);
+  };
 
 
   const importing = useRef(false);
@@ -59,8 +73,9 @@ export function useLyricsImport({
         rawRoma: importRoma.trim() ? importRoma : null,
         rawTrans: importTrans.trim() ? importTrans : null,
       };
+      let loaded: LoadedSong;
       try {
-        await invoke("import_local_lrc", { ...args, allowPartial: false });
+        loaded = await invoke<LoadedSong>("import_local_lrc", { ...args, allowPartial: false });
       } catch (err) {
         const message = String(err);
         if (message.startsWith("NO_MATCH:")) {
@@ -70,17 +85,23 @@ export function useLyricsImport({
         if (!message.startsWith("PARTIAL:")) throw err;
         if (!await confirmImport(fmt(t.partialImport, { rows: message.slice(8) }), { kind: "warning" })) return;
         if (request !== selectionId.current) return;
-        await invoke("import_local_lrc", { ...args, allowPartial: true });
+        loaded = await invoke<LoadedSong>("import_local_lrc", { ...args, allowPartial: true });
       }
       if (request !== selectionId.current) return;
       setImportText("");
       setImportRoma("");
       setImportTrans("");
       setImportSlot("lyric");
+      titleEditedManually.current = false;
+      artistEditedManually.current = false;
       setEditingSong(null);
       setManualPlayingOverride(Boolean(player?.connected && player.title && !matchesPlayingTrack(player, { title, artist })));
       setTab("lyrics");
-      showToast(t.toastImported);
+      if (loaded.read_warnings?.length) {
+        showToast(`${t.toastImported}（${loaded.read_warnings.join("；")}）`);
+      } else {
+        showToast(t.toastImported);
+      }
     } catch (e) {
       showToast(fmt(t.toastImportFailed, { err: String(e) }));
     } finally {
@@ -101,6 +122,8 @@ export function useLyricsImport({
     const staged = new Map<ImportSlotKind, string>();
     let nextTitle = importTitle;
     let nextArtist = importArtist;
+    let fileInferredTitle = false;
+    let fileInferredArtist = false;
     const loadedLabels: string[] = [];
     let lastLoadedSlot: ImportSlotKind | null = null;
 
@@ -164,8 +187,14 @@ export function useLyricsImport({
         loadedLabels.push(targetSlot === "roma" ? t.importSlotRoma : targetSlot === "trans" ? t.importSlotTrans : t.importSlotLyric);
         lastLoadedSlot = targetSlot;
 
-        if (!nextTitle && metaTitle) nextTitle = metaTitle;
-        if (!nextArtist && metaArtist) nextArtist = metaArtist;
+        if (!titleEditedManually.current && !fileInferredTitle && metaTitle) {
+          nextTitle = metaTitle;
+          fileInferredTitle = true;
+        }
+        if (!artistEditedManually.current && !fileInferredArtist && metaArtist) {
+          nextArtist = metaArtist;
+          fileInferredArtist = true;
+        }
       }
 
       if (request !== uploadId.current) return;
@@ -174,8 +203,8 @@ export function useLyricsImport({
         else if (kind === "roma") setImportRoma(value);
         else setImportTrans(value);
       }
-      setImportTitle(nextTitle);
-      setImportArtist(nextArtist);
+      setImportTitleRaw(nextTitle);
+      setImportArtistRaw(nextArtist);
       if (picked.length > 1) {
         setImportSlot("lyric");
       } else if (lastLoadedSlot) {
@@ -230,8 +259,8 @@ export function useLyricsImport({
 
   useEffect(() => {
     if (!player?.connected || !player.title || importText || importTrans || importRoma || importBusy) return;
-    setImportTitle(player.title);
-    setImportArtist(player.artist);
+    if (!titleEditedManually.current) setImportTitleRaw(player.title);
+    if (!artistEditedManually.current) setImportArtistRaw(player.artist);
   }, [player?.connected, player?.title, player?.artist]);
 
   return {
