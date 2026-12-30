@@ -204,7 +204,8 @@ export default function OverlayApp() {
         if (!mounted) return;
         if (!seenSettings) setSettings(init.settings);
         if (!seenSong && (!lastTick || (lastTick.connected === init.connected &&
-            lastTick.app_id === init.app_id && lastTick.title === init.title && lastTick.artist === init.artist))) {
+            lastTick.app_id === init.app_id && lastTick.title === init.title && lastTick.artist === init.artist &&
+            lastTick.album === init.album))) {
           setSong(init.current_song);
         }
         if (lastTick) return;

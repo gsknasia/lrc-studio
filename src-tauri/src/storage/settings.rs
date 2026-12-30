@@ -95,9 +95,9 @@ pub fn load_settings(data_root: &Path) -> AppSettings {
         if super::ensure_regular(&path).is_err() {
             continue;
         }
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+        let text = match super::read_optional(&path) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
             Err(err) => {
                 eprintln!("{}: {err}", path.display());
                 continue;
@@ -153,7 +153,21 @@ pub fn save_settings(data_root: &Path, settings: &AppSettings) -> Result<(), Str
     let json = serde_json::to_string_pretty(&persisted).map_err(|e| e.to_string())?;
     let _guard = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
     super::ensure_regular(&settings_path)?;
-    match fs::read(&settings_path) {
+    use std::io::Read;
+    let read_bounded = || -> std::io::Result<Vec<u8>> {
+        let limit = crate::model::lrc::MAX_LYRIC_FILE_BYTES;
+        let file = fs::File::open(&settings_path)?;
+        if file.metadata()?.len() > limit as u64 {
+            return Err(std::io::Error::other("settings.json exceeds 4 MiB"));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(std::io::Error::other("settings.json exceeds 4 MiB"));
+        }
+        Ok(bytes)
+    };
+    match read_bounded() {
         Ok(raw) if std::str::from_utf8(&raw).ok().and_then(|s| parse_settings(s, settings)).is_none() => {
             // Quarantine before committing so corrupt bytes cannot evict valid backups.
             let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
@@ -201,7 +215,7 @@ fn load_readings_locked(lyrics_dir: &Path) -> BTreeMap<String, String> {
         return defaults;
     }
 
-    if let Ok(content) = fs::read_to_string(&path) {
+    if let Ok(Some(content)) = super::read_optional(&path) {
         if let Ok(parsed) = toml::from_str::<CustomReadingsFile>(&content) {
             return parsed.readings;
         }
@@ -217,14 +231,13 @@ pub fn upsert_custom_reading(
     let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let source = lyrics_dir.join(CUSTOM_READINGS_FILE);
     super::ensure_regular(&source)?;
-    let mut map = match fs::read_to_string(&source) {
-        Ok(text) => {
+    let mut map = match super::read_optional(&source)? {
+        Some(text) => {
             toml::from_str::<CustomReadingsFile>(&text)
                 .map_err(|e| e.to_string())?
                 .readings
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_readings_locked(lyrics_dir),
-        Err(e) => return Err(e.to_string()),
+        None => load_readings_locked(lyrics_dir),
     };
     map.insert(surface.to_string(), reading.to_string());
     let path = lyrics_dir.join(CUSTOM_READINGS_FILE);

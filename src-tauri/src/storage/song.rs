@@ -476,6 +476,20 @@ pub fn save_bundle(
         writes.push((roma_path, roma_content));
     }
 
+    // Never persist a generated bundle that our own strict loader cannot read.
+    // Validate all serialized output before staging any writes or backups.
+    for (path, text) in &writes {
+        if text.len() > MAX_LYRIC_FILE_BYTES {
+            return Err(format!("{} exceeds 4 MiB", path.display()));
+        }
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some(LYRIC_FILE) => { parse_lrc_checked(text)?; }
+            Some(TRANS_FILE | ROMA_FILE) => { parse_companion_lrc_checked(text)?; }
+            Some(RUBY_FILE) => { parse_ruby_companion_lrc_checked(text)?; }
+            _ => {}
+        }
+    }
+
     let files: Vec<_> = writes
         .iter()
         .map(|(path, text)| (path.clone(), text.as_bytes()))
@@ -565,10 +579,9 @@ pub fn update_song_no_lyrics(folder: &Path, no_lyrics: bool) -> Result<(), Strin
         .unwrap_or_else(|e| e.into_inner());
     transaction::recover(folder).map_err(|e| e.to_string())?;
     super::ensure_regular(&meta_path)?;
-    let mut meta: SongMeta = match fs::read_to_string(&meta_path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("meta.json: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => load_song_locked(folder)?.meta,
-        Err(e) => return Err(e.to_string()),
+    let mut meta: SongMeta = match read_optional(&meta_path)? {
+        Some(text) => serde_json::from_str(&text).map_err(|e| format!("meta.json: {e}"))?,
+        None => load_song_locked(folder)?.meta,
     };
     meta.no_lyrics = no_lyrics;
     meta.updated_at = Utc::now().to_rfc3339();

@@ -189,6 +189,7 @@ export interface OverlayInitialStatePayload {
   app_id: string;
   title: string;
   artist: string;
+  album: string;
   is_playing: boolean;
   position_ms: number;
   duration_ms: number;

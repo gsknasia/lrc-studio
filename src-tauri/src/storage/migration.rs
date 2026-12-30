@@ -47,7 +47,7 @@ fn folder_order_timestamp(path: &Path) -> u64 {
             }
         }
     }
-    if let Ok(text) = fs::read_to_string(path.join(META_FILE)) {
+    if let Ok(Some(text)) = super::read_optional(&path.join(META_FILE)) {
         if let Ok(meta) = serde_json::from_str::<SongMeta>(&text) {
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&meta.updated_at) {
                 return dt.timestamp().max(0) as u64;
@@ -186,7 +186,7 @@ fn rename_and_update_meta(
         }
         Ok(None) => {
             let Ok(Some(raw)) = super::read_optional(&old_path.join(LYRIC_FILE)) else { return false };
-            let parsed = crate::model::lrc::parse_lrc(&raw);
+            let Ok(parsed) = crate::model::lrc::parse_lrc_checked(&raw) else { return false; };
             let (artist, title) = parse_legacy_artist_title(old_name);
             let song = SongMeta {
                 title: parsed.title.unwrap_or(title),

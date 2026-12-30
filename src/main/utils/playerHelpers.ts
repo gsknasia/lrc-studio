@@ -5,10 +5,12 @@ function trackPart(text: string): string {
   return text.trim().replace(/[A-Z]/g, c => c.toLowerCase());
 }
 
-type Track = { title: string; artist: string };
+type Track = { title: string; artist: string; album?: string; duration_ms?: number; app_id?: string; connected?: boolean };
 
 export function playerTrackKey(track: Track): string {
-  return JSON.stringify([trackPart(track.title), trackPart(track.artist)]);
+  // Keep the same recording identity as Rust's RecordingKey, with the
+  // connection state too so disconnect/reconnect invalidates old selections.
+  return JSON.stringify([track.connected ?? true, track.app_id ?? "", track.title, track.artist, track.album ?? ""]);
 }
 
 export function matchesPlayingTrack(player: Track | null, track: Track): boolean {
@@ -17,7 +19,13 @@ export function matchesPlayingTrack(player: Track | null, track: Track): boolean
   }
   const a = trackPart(player.artist);
   const b = trackPart(track.artist);
-  return !a || !b || a === b;
+  if (a && b && a !== b) return false;
+  const albumA = trackPart(player.album ?? "");
+  const albumB = trackPart(track.album ?? "");
+  if (albumA && albumB && albumA !== albumB) return false;
+  const durationA = player.duration_ms ?? 0;
+  const durationB = track.duration_ms ?? 0;
+  return durationA <= 0 || durationB <= 0 || Math.abs(durationA - durationB) <= 15000;
 }
 
 const GENERIC_ARTIST_RE =

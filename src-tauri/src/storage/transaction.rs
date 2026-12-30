@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -236,16 +236,43 @@ pub(super) fn has_pending(dir: &Path) -> bool {
     dir.join(JOURNAL).try_exists().unwrap_or(true)
 }
 
-fn optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    ensure_regular(path).map_err(io::Error::other)?;
-    match fs::read(path) {
-        Ok(data) => Ok(Some(data)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+// Recovery journals contain escaped representations of at most five
+// bounded song files; other index/config files can be larger than one song.
+const MAX_TRANSACTION_BYTES: usize = 128 * 1024 * 1024;
+
+fn transaction_limit(path: &Path) -> usize {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let base = name.split_once(".bak").map_or(name, |(base, _)| base);
+    if song_file(base) || matches!(base, "settings.json" | super::CUSTOM_READINGS_FILE) {
+        crate::model::lrc::MAX_LYRIC_FILE_BYTES
+    } else {
+        MAX_TRANSACTION_BYTES
     }
 }
 
+fn optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    ensure_regular(path).map_err(io::Error::other)?;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let limit = transaction_limit(path);
+    if file.metadata()?.len() > limit as u64 {
+        return Err(io::Error::other(format!("File exceeds safe transaction limit: {}", path.display())));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::other(format!("File exceeds safe transaction limit: {}", path.display())));
+    }
+    Ok(Some(bytes))
+}
+
 fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    if data.len() > transaction_limit(path) {
+        return Err(io::Error::other(format!("File exceeds safe transaction limit: {}", path.display())));
+    }
     let tmp = stage(path, data)?;
     fs::rename(&tmp.0, path)
 }
@@ -348,6 +375,11 @@ pub(crate) fn commit(files: &[(PathBuf, &[u8])]) -> io::Result<()> {
             if path.parent() != Some(dir) || !song_file(name) || !seen.insert(name) {
                 return Err(io::Error::other("Invalid or duplicate song bundle path"));
             }
+        }
+    }
+    for (path, data) in files {
+        if data.len() > transaction_limit(path) {
+            return Err(io::Error::other(format!("File exceeds safe transaction limit: {}", path.display())));
         }
     }
     recover(dir)?;

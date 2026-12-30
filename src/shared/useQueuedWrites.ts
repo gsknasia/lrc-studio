@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings } from "./types";
-import { applySettings, collectSettings, offsetQueue } from "./queuedWrites";
+import { applySettings, collectSettings, isCurrentSettingsRevision, offsetQueue } from "./queuedWrites";
 
 export function useOffsetWriter(key: string, global: boolean, onError: (error: unknown) => void) {
   const [, redraw] = useState(0);
@@ -59,7 +59,7 @@ export function useQueuedSettings(onError: (error: unknown) => void) {
     }
     const incomingRev = typeof value.revision === "number" ? value.revision : 0;
     // Discard stale responses or out-of-order events whose revision lags behind confirmed state.
-    if (incomingRev > 0 && incomingRev < confirmedRevision.current) {
+    if (!isCurrentSettingsRevision(incomingRev, confirmedRevision.current)) {
       return;
     }
     if (incomingRev > confirmedRevision.current) {

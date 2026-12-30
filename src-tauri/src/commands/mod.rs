@@ -262,6 +262,7 @@ pub struct OverlayInitialStatePayload {
     pub app_id: String,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub is_playing: bool,
     pub position_ms: u64,
     pub duration_ms: u64,

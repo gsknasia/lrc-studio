@@ -3,7 +3,7 @@ use super::{
     atomic_write, is_pure_numeric_folder, parse_folder_number, read_optional, transaction,
     INDEX_FILE, LYRIC_FILE, META_FILE, ROMA_FILE, RUBY_FILE, TRANS_FILE,
 };
-use crate::model::lrc::parse_companion_lrc;
+use crate::model::lrc::parse_companion_lrc_checked;
 use crate::model::{LyricType, SongMeta};
 use std::collections::BTreeMap;
 use std::fs;
@@ -103,9 +103,9 @@ pub fn write_library_index(lyrics_dir: &Path) {
                 String::new(),
             ),
         };
-        let has_trans = super::ensure_regular(&path.join(TRANS_FILE)).is_ok() && fs::read_to_string(path.join(TRANS_FILE))
-            .map(|s| !parse_companion_lrc(&s).is_empty())
-            .unwrap_or(false);
+        let has_trans = read_optional(&path.join(TRANS_FILE)).ok().flatten()
+            .and_then(|s| parse_companion_lrc_checked(&s).ok())
+            .is_some_and(|pairs| !pairs.is_empty());
         let has_ruby = path.join(RUBY_FILE).exists();
         let has_roma = path.join(ROMA_FILE).exists();
         index.insert(

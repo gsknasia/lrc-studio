@@ -159,12 +159,21 @@ export function usePlayerSync({
       })
       .catch((e) => { if (!disposed) showToast(fmt(t.toastLoadSongFailed, { err: String(e) })); });
 
+    const observeTrack = (track: PlayerSnapshot | PlayerTickPayload) => {
+      const key = playerTrackKey(track);
+      if (key !== lastMetaTrackRef.current) {
+        if (lastMetaTrackRef.current) selectionId.current++;
+        lastMetaTrackRef.current = key;
+        setManualPlayingOverride(false);
+      }
+    };
     let lastUiSec = -1;
     let lastUiLineIdx = -2;
     const uTick = listen<PlayerTickPayload>("player-tick", (ev) => {
       if (disposed) return;
       lastTick = ev.payload;
       const p = ev.payload;
+      observeTrack(p);
       clockRef.current = {
         basePosMs: p.position_ms,
         basePerfMs: performance.now(),
@@ -233,12 +242,7 @@ export function usePlayerSync({
       if (disposed) return;
       lastMeta = ev.payload;
       setPlayer(ev.payload);
-      const trackKey = playerTrackKey(ev.payload);
-      if (trackKey !== lastMetaTrackRef.current) {
-        if (lastMetaTrackRef.current) selectionId.current++;
-        lastMetaTrackRef.current = trackKey;
-        setManualPlayingOverride(false);
-      }
+      observeTrack(ev.payload);
     });
 
     const uSong = listen<LoadedSong | null>("song-loaded", (ev) => {

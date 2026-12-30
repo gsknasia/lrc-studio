@@ -89,3 +89,99 @@ jobs:
             LrcStudio-windows-x64-setup.exe
           fail_on_unmatched_files: true
           generate_release_notes: true
+
+  # One-time, explicitly requested rebuild of the existing v0.1.0 release.
+  # A normal push/PR can never move a tag or replace published assets.
+  republish-v010:
+    needs: check-and-build
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.event.head_commit.message == 'release: republish v0.1.0'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: republish-v0.1.0
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: v0.1.0
+      EXPECTED_OLD_SHA: 986d3b5b77a110bad346d82fe87cc93d2903ee05
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: LrcStudio-windows-x64
+          path: replacement
+
+      - name: Verify source and back up previous release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_ref="refs/tags/$RELEASE_TAG"
+          current_tag=$(git ls-remote origin "$tag_ref" | cut -f1)
+          current_main=$(git ls-remote origin refs/heads/main | cut -f1)
+          test "$current_tag" = "$EXPECTED_OLD_SHA"
+          test "$current_main" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -s replacement/LrcStudio-windows-x64-portable.zip
+          test -s replacement/LrcStudio-windows-x64-setup.exe
+          mkdir previous-release
+          gh release download "$RELEASE_TAG" --pattern LrcStudio-windows-x64-portable.zip --pattern LrcStudio-windows-x64-setup.exe --dir previous-release
+          gh release view "$RELEASE_TAG" --json body --jq .body > previous-release/notes.md
+          printf '%s\n' "$current_tag" > previous-release/commit.txt
+          sha256sum previous-release/*.zip previous-release/*.exe > previous-release/SHA256SUMS
+          test -s previous-release/LrcStudio-windows-x64-portable.zip
+          test -s previous-release/LrcStudio-windows-x64-setup.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v0.1.0-previous-release-backup
+          path: previous-release/
+          retention-days: 30
+
+      - name: Replace existing release after successful Windows build
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_ref="refs/tags/$RELEASE_TAG"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          moved=0
+          rollback() {
+            rc=$?
+            if [ "$rc" -ne 0 ] && [ "$moved" -eq 1 ]; then
+              echo "::warning::Release replacement failed; restoring the previous artifacts and tag."
+              set +e
+              gh release upload "$RELEASE_TAG" previous-release/*.zip previous-release/*.exe --clobber
+              gh release edit "$RELEASE_TAG" --notes-file previous-release/notes.md
+              git push --force-with-lease="$tag_ref:$GITHUB_SHA" origin "$EXPECTED_OLD_SHA:$tag_ref"
+            fi
+            exit "$rc"
+          }
+          trap rollback EXIT
+          git push --force-with-lease="$tag_ref:$EXPECTED_OLD_SHA" origin "$GITHUB_SHA:$tag_ref"
+          moved=1
+          gh release upload "$RELEASE_TAG" replacement/*.zip replacement/*.exe --clobber
+          {
+            cat previous-release/notes.md
+            printf '\n\nRebuilt from commit `%s` after the final robustness and CSP audit.\n' "$GITHUB_SHA"
+            printf -- '\n- Recording identity, settings revision, bounded lyric storage and provider fixes.\n'
+            printf -- '- Production Content Security Policy and frontend regression coverage.\n'
+            printf '\n**Changes since previous build:** https://github.com/%s/compare/%s...%s\n' "$GITHUB_REPOSITORY" "$EXPECTED_OLD_SHA" "$GITHUB_SHA"
+          } > replacement-notes.md
+          gh release edit "$RELEASE_TAG" --notes-file replacement-notes.md
+          test "$(git ls-remote origin "$tag_ref" | cut -f1)" = "$GITHUB_SHA"
+          # Check release digests against the Windows artifact before declaring success.
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+          for asset in replacement/*.zip replacement/*.exe; do
+            filename=$(basename "$asset")
+            expected="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
+            actual=$(jq -r --arg name "$filename" '.assets[] | select(.name==$name) | .digest' <<< "$release")
+            test "$actual" = "$expected"
+          done
+          gh release view "$RELEASE_TAG" --json tagName,url,assets --jq '{tagName,url,assets: [.assets[] | {name,size}]}'
+          trap - EXIT

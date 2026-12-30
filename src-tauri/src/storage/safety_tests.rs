@@ -856,3 +856,33 @@ fn recoverable_metadata_is_used_for_lookup_and_not_overwritten() {
     assert_eq!(list_local_songs(&root).len(), 1);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn generated_bundle_rejects_unreadable_output_before_writing() {
+    let root = fixture("oversized_generated_bundle");
+    let dir = create_no_lyrics_song(&root, "Song", "Artist", "", 0).unwrap();
+    let mut meta = load_song_from_folder(&dir).unwrap().meta;
+    meta.no_lyrics = false;
+    let good = parse_lrc("[00:01]original").lines;
+    save_song_bundle(&root, &mut meta, &good).unwrap();
+    let mut bad = good.clone();
+    bad[0].text = "x".repeat(crate::model::lrc::MAX_LRC_LINE_BYTES + 1);
+    assert!(save_song_bundle(&root, &mut meta, &bad).is_err());
+    assert_eq!(load_song_from_folder(&dir).unwrap().lines[0].text, "original");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn oversized_existing_song_file_and_backup_are_not_replaced() {
+    let dir = fixture("oversized_transaction_input");
+    let path = dir.join(LYRIC_FILE);
+    fs::write(&path, "original").unwrap();
+    let backup = dir.join("lyric.lrc.bak");
+    let file = fs::File::create(&backup).unwrap();
+    file.set_len((crate::model::lrc::MAX_LYRIC_FILE_BYTES + 1) as u64).unwrap();
+    drop(file);
+    assert!(atomic_write(&path, "new").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    assert_eq!(fs::metadata(&backup).unwrap().len(), (crate::model::lrc::MAX_LYRIC_FILE_BYTES + 1) as u64);
+    fs::remove_dir_all(dir).unwrap();
+}

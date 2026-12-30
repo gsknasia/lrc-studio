@@ -158,6 +158,7 @@ pub fn get_overlay_initial_state(state: State<'_, AppState>) -> OverlayInitialSt
         app_id: snap.app_id,
         title: snap.title,
         artist: snap.artist,
+        album: snap.album,
         is_playing: snap.is_playing,
         position_ms: snap.position_ms,
         duration_ms,

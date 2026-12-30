@@ -1,5 +1,12 @@
 import type { AppSettings } from "./types";
 
+/** Revision zero is a real process-initial snapshot, not a wildcard. */
+export function isCurrentSettingsRevision(incoming: number | undefined, confirmed: number): boolean {
+  return typeof incoming === "number" && Number.isSafeInteger(incoming)
+    ? incoming >= confirmed
+    : confirmed === 0;
+}
+
 type Patch = {
   settings: Partial<AppSettings>;
   overlay: Partial<AppSettings["overlay"]>;
