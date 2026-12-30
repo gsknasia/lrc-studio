@@ -12,7 +12,7 @@ use crate::model::SearchCandidate;
 use crate::sources;
 use crate::storage::{
     clear_cover_cache as clear_disk_cover_cache, cover_cache_id,
-    get_cover_cache_stats as read_disk_cover_cache_stats, inspect_image_bytes, read_cached_cover,
+    get_cover_cache_stats as read_disk_cover_cache_stats, inspect_image_bytes, manual_cover_id, read_track_cover,
     remove_cached_cover, write_cached_cover, CachedCoverData, CoverCacheClearResult,
     CoverCacheStats, ImageInfo, MAX_COVER_BYTES,
 };
@@ -899,8 +899,9 @@ pub async fn get_cached_cover(
     }
     let cache_id = cover_cache_id(&source, &title, &artist, &album, thumb_fp.as_deref());
     let data_root = state.data_root.clone();
+    let manual_id = manual_cover_id(&source, &title, &artist, &album);
     Ok(
-        tokio::task::spawn_blocking(move || read_cached_cover(&data_root, &cache_id))
+        tokio::task::spawn_blocking(move || read_track_cover(&data_root, &manual_id, &cache_id))
             .await
             .ok()
             .flatten(),
@@ -1074,7 +1075,6 @@ pub async fn apply_manual_cover(
     artist: String,
     album: String,
     app_id: String,
-    thumb_fp: Option<String>,
     url: String,
 ) -> Result<CachedCoverData, String> {
     if !matches!(source.as_str(), "qqmusic" | "netease")
@@ -1097,23 +1097,20 @@ pub async fn apply_manual_cover(
         .await
         .ok_or("封面图片下载或解析失败")?;
 
-    let cache_id = cover_cache_id(&source, &title, &artist, &album, thumb_fp.as_deref());
+    let cache_id = manual_cover_id(&source, &title, &artist, &album);
     let data_root = state.data_root.clone();
     let bytes = downloaded.bytes;
+    let player = state.player.clone();
     let saved = tokio::task::spawn_blocking(move || {
+        if !player.still_playing_track(&app_id, &title, &artist, &album) {
+            return Err("当前播放曲目已切换".into());
+        }
         write_cached_cover(&data_root, &cache_id, source_tag, &bytes, true)
     })
     .await
     .map_err(|e| e.to_string())??;
 
     emit_main(&app, "cover-cache-updated", ());
-
-    if !state
-        .player
-        .still_playing_track(&app_id, &title, &artist, &album)
-    {
-        return Err("当前播放曲目已切换".into());
-    }
     Ok(saved)
 }
 
@@ -1135,7 +1132,12 @@ pub async fn clear_track_cover_cache(
     }
     let cache_id = cover_cache_id(&source, &title, &artist, &album, thumb_fp.as_deref());
     let data_root = state.data_root.clone();
-    let removed = tokio::task::spawn_blocking(move || remove_cached_cover(&data_root, &cache_id))
+    let manual_id = manual_cover_id(&source, &title, &artist, &album);
+    let removed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let manual = remove_cached_cover(&data_root, &manual_id)?;
+        let automatic = remove_cached_cover(&data_root, &cache_id)?;
+        Ok(manual || automatic)
+    })
         .await
         .map_err(|e| e.to_string())??;
     if removed {

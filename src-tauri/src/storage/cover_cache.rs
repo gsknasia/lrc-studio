@@ -505,6 +505,17 @@ pub fn read_cached_cover(data_root: &Path, id: &str) -> Option<CachedCoverData> 
     None
 }
 
+// Manual choices belong to a recording, independent of late or re-encoded SMTC images.
+pub fn manual_cover_id(source: &str, title: &str, artist: &str, album: &str) -> String {
+    let fields = [source, title, artist, album].map(|value| value.trim().to_lowercase());
+    let payload = format!("manual-v1|{fields:?}");
+    hex::encode(&sha256(payload.as_bytes())[..16])
+}
+
+pub fn read_track_cover(root: &Path, manual_id: &str, auto_id: &str) -> Option<CachedCoverData> {
+    read_cached_cover(root, manual_id).or_else(|| read_cached_cover(root, auto_id))
+}
+
 pub fn write_cached_cover(
     data_root: &Path,
     id: &str,
@@ -755,6 +766,25 @@ mod tests {
         );
         assert_eq!(inspect_image_bytes(&make_png(16, 16)), None);
         assert_eq!(inspect_image_bytes(b"<html>not an image</html>"), None);
+    }
+
+    #[test]
+    fn manual_binding_survives_thumbnail_changes_and_reset_restores_auto() {
+        let base = std::env::temp_dir().join(format!("lrc_manual_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let manual = manual_cover_id("netease", "Song", "Artist", "");
+        assert_ne!(manual, manual_cover_id("netease", "Other", "Artist", ""));
+        assert_ne!(manual, manual_cover_id("netease", "Song", "Artist", "Live"));
+        write_cached_cover(&base, &manual, "qq", &make_jpeg(800, 800), true).unwrap();
+        for fp in [None, Some("first"), Some("changed")] {
+            let auto = cover_cache_id("netease", "Song", "Artist", "", fp);
+            write_cached_cover(&base, &auto, "ncm", &make_png(900, 900), false).unwrap();
+            assert!(read_track_cover(&base, &manual, &auto).unwrap().manual);
+        }
+        remove_cached_cover(&base, &manual).unwrap();
+        let auto = cover_cache_id("netease", "Song", "Artist", "", Some("changed"));
+        assert!(!read_track_cover(&base, &manual, &auto).unwrap().manual);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

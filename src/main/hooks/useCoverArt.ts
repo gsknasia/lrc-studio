@@ -206,6 +206,9 @@ export function useCoverArt(
     manual: false,
   });
   const thumbFpRef = useRef<{ primary: string; fp: string | null }>({ primary: "", fp: null });
+  const manualRequest = useRef<typeof request | null>(null);
+  const recordingRef = useRef(recording);
+  recordingRef.current = recording;
   const requestRef = useRef(request);
   requestRef.current = request;
 
@@ -250,7 +253,7 @@ export function useCoverArt(
         manual?: boolean;
       } = {},
     ) => {
-      if (cancelled) return;
+      if (cancelled || requestRef.current !== request || manualRequest.current === request) return;
       const sourceLabel = meta.sourceLabel ?? inferUrlSourceLabel(url);
       const width = meta.width ?? 0;
       const height = meta.height ?? 0;
@@ -487,7 +490,7 @@ export function useCoverArt(
         urls: [hint.url],
         minEdge: edge,
       }).catch(() => null);
-      if (!active || !downloaded) return;
+      if (!active || !downloaded || requestRef.current !== request || manualRequest.current === request) return;
       setResult({
         request,
         url: downloaded.data_url,
@@ -539,20 +542,19 @@ export function useCoverArt(
       if (!connected || !source || !title?.trim() || !artist?.trim() || !appId) {
         throw new Error("No active track to bind cover");
       }
-      const reqSnapshot = requestRef.current;
-      const thumbFp = await resolveThumbFp(primary);
       const saved = await invoke<CachedCoverPayload>("apply_manual_cover", {
         source,
         title,
         artist,
         album: album ?? "",
         appId,
-        thumbFp,
         url,
       });
-      if (requestRef.current === reqSnapshot) {
+      const latest = requestRef.current;
+      if (recordingRef.current === recording) {
+        manualRequest.current = latest;
         setResult({
-          request: reqSnapshot,
+          request: latest,
           url: saved.data_url,
           sourceLabel: saved.source_label,
           width: saved.width,
@@ -573,7 +575,7 @@ export function useCoverArt(
       }
       return saved;
     },
-    [connected, source, title, artist, album, appId, primary, resolveThumbFp],
+    [connected, source, title, artist, album, appId, recording],
   );
 
   const resetTrackCover = useCallback(async () => {
