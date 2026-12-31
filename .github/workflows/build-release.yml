@@ -15,7 +15,8 @@ jobs:
   check-and-build:
     if: >-
       github.event_name != 'push' || github.ref != 'refs/heads/main' ||
-      github.event.head_commit.message != 'release: recover v0.1.0 verified assets'
+      (github.event.head_commit.message != 'release: recover v0.1.0 verified assets' &&
+       github.event.head_commit.message != 'release: finalize v0.1.0 staged assets')
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -406,3 +407,86 @@ jobs:
           done
           printf '%s  %s\n' "$portable_digest" "$PORTABLE" "$setup_digest" "$SETUP"
           gh release view "$RELEASE_TAG" --json tagName,url,assets --jq '{tagName,url,assets: [.assets[] | {name,size}]}'
+
+  finalize-manual-v010:
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.event.head_commit.message == 'release: finalize v0.1.0 staged assets'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: republish-v0.1.0
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify and finalize staged v0.1.0 assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="gsknasia/lrc-studio"
+          tag="v0.1.0"
+          release_id=503946770
+          portable="LrcStudio-windows-x64-portable.zip"
+          setup="LrcStudio-windows-x64-setup.exe"
+          prefix="dot-verified-2ec89fc65115"
+          old_portable_id=978728302
+          old_setup_id=978728294
+          new_portable_id=978774606
+          new_setup_id=978800103
+          old_portable_digest="sha256:705225cb2807e67514e4aae14bbcb4652e6c9dadcbfc6f7841aa3361f9333c51"
+          old_setup_digest="sha256:da8bcb25d7a89a5a3b1951476edad26df39e1b3c2b3a2f4524bef8b7ba46aa67"
+          new_portable_digest="sha256:c8db93958d70b16ae5a162ba0a07846eddf0dc03b8e08160fae522b9f39d6312"
+          new_setup_digest="sha256:2d488d65a678159f3aa58d3e4f06f0748315c8b8a56e702a7e3961f8f110e1e6"
+          test "$GITHUB_REPOSITORY" = "$repo"
+          test "$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" = "84b6e238696e47aa3ec9db34053be67ba9810ee4"
+          echo "Main and tag guard passed."
+          release_json() {
+            gh api "repos/$repo/releases/$release_id"
+          }
+          asset_json() {
+            release_json | jq -c --arg id "$1" '.assets[]|select((.id|tostring)==$id)'
+          }
+          check_asset() {
+            local id="$1" name="$2" digest="$3" data
+            data=$(asset_json "$id")
+            test -n "$data" && jq -e --arg name "$name" --arg digest "$digest" '.name==$name and .digest==$digest and .state=="uploaded"' <<< "$data" >/dev/null
+          }
+          snapshot=$(release_json)
+          jq -e --arg id "$release_id" --arg tag "$tag" '(.id|tostring)==$id and .tag_name==$tag and (.immutable!=true) and (.assets|length)==4' <<< "$snapshot" >/dev/null
+          check_asset "$old_portable_id" "$prefix-backup-$portable" "$old_portable_digest"
+          check_asset "$old_setup_id" "$prefix-backup-$setup" "$old_setup_digest"
+          check_asset "$new_portable_id" "$portable" "$new_portable_digest"
+          check_asset "$new_setup_id" "$prefix-staged-$setup" "$new_setup_digest"
+          echo "All four exact asset IDs, filenames and digests verified."
+          # The verified temporary installer was already uploaded from the exact
+          # Windows CI artifact. Finish its rename without touching either tag or build.
+          for delay in 0 1 2 4 8; do
+            sleep "$delay"
+            if check_asset "$new_setup_id" "$setup" "$new_setup_digest"; then break; fi
+            check_asset "$new_setup_id" "$prefix-staged-$setup" "$new_setup_digest"
+            test -z "$(release_json | jq -r --arg n "$setup" '.assets[]|select(.name==$n)|.id')"
+            gh api --method PATCH "repos/$repo/releases/assets/$new_setup_id" -f "name=$setup" >/dev/null || true
+          done
+          check_asset "$new_setup_id" "$setup" "$new_setup_digest"
+          check_asset "$new_portable_id" "$portable" "$new_portable_digest"
+          echo "Both canonical new assets are now present and verified."
+          # Old bytes remain in the independent prior workflow backup artifact.
+          # Cleanup only the exact renamed old IDs; never delete canonical assets.
+          for spec in "$old_portable_id|$prefix-backup-$portable|$old_portable_digest" "$old_setup_id|$prefix-backup-$setup|$old_setup_digest"; do
+            IFS='|' read -r id name digest <<< "$spec"
+            for delay in 0 1 2 4 8; do
+              sleep "$delay"
+              data=$(asset_json "$id")
+              if [ -z "$data" ]; then break; fi
+              check_asset "$id" "$name" "$digest"
+              gh api --method DELETE "repos/$repo/releases/assets/$id" >/dev/null || true
+            done
+            if [ -n "$(asset_json "$id")" ]; then echo "::warning::Old backup-name asset retained: $name"; fi
+          done
+          check_asset "$new_setup_id" "$setup" "$new_setup_digest"
+          check_asset "$new_portable_id" "$portable" "$new_portable_digest"
+          gh api "repos/$repo/releases/$release_id" --jq '{id,tag_name,assets:[.assets[]|{name,digest,size}]}'
