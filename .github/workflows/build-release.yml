@@ -2,7 +2,7 @@ name: Build & Release (Windows)
 
 on:
   push:
-    branches: [main]
+    branches: [main, dot/lrc-format-fix-20261231]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -106,7 +106,12 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: v0.1.0
-      EXPECTED_OLD_SHA: 986d3b5b77a110bad346d82fe87cc93d2903ee05
+      EXPECTED_OLD_SHA: ccc7550460d866df71691b6f003a4a5b83ad0a2a
+      EXPECTED_RELEASE_ID: "503946770"
+      EXPECTED_PORTABLE_ASSET_ID: "972673420"
+      EXPECTED_SETUP_ASSET_ID: "972673422"
+      EXPECTED_PORTABLE_SHA256: 705225cb2807e67514e4aae14bbcb4652e6c9dadcbfc6f7841aa3361f9333c51
+      EXPECTED_SETUP_SHA256: da8bcb25d7a89a5a3b1951476edad26df39e1b3c2b3a2f4524bef8b7ba46aa67
     steps:
       - uses: actions/checkout@v4
         with:
@@ -131,12 +136,23 @@ jobs:
           test -s replacement/LrcStudio-windows-x64-portable.zip
           test -s replacement/LrcStudio-windows-x64-setup.exe
           mkdir previous-release
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > previous-release/release.json
+          jq -e --arg id "$EXPECTED_RELEASE_ID" \
+            --arg p "$EXPECTED_PORTABLE_ASSET_ID" --arg s "$EXPECTED_SETUP_ASSET_ID" \
+            --arg ph "sha256:$EXPECTED_PORTABLE_SHA256" --arg sh "sha256:$EXPECTED_SETUP_SHA256" \
+            '(.id|tostring)==$id and (.immutable != true) and (.assets|length)==2 and
+             any(.assets[]; (.id|tostring)==$p and .name=="LrcStudio-windows-x64-portable.zip" and .digest==$ph) and
+             any(.assets[]; (.id|tostring)==$s and .name=="LrcStudio-windows-x64-setup.exe" and .digest==$sh)' \
+            previous-release/release.json > /dev/null
           gh release download "$RELEASE_TAG" --pattern LrcStudio-windows-x64-portable.zip --pattern LrcStudio-windows-x64-setup.exe --dir previous-release
           gh release view "$RELEASE_TAG" --json body --jq .body > previous-release/notes.md
           printf '%s\n' "$current_tag" > previous-release/commit.txt
           sha256sum previous-release/*.zip previous-release/*.exe > previous-release/SHA256SUMS
           test -s previous-release/LrcStudio-windows-x64-portable.zip
           test -s previous-release/LrcStudio-windows-x64-setup.exe
+          (cd previous-release && printf '%s  %s\n' \
+            "$EXPECTED_PORTABLE_SHA256" LrcStudio-windows-x64-portable.zip \
+            "$EXPECTED_SETUP_SHA256" LrcStudio-windows-x64-setup.exe | sha256sum -c -)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -150,6 +166,8 @@ jobs:
           set -euo pipefail
           tag_ref="refs/tags/$RELEASE_TAG"
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          release_now=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+          test "$(jq -cS '{id,assets:[.assets[]|{id,name,digest}]|sort_by(.id)}' <<< "$release_now")" = "$(jq -cS '{id,assets:[.assets[]|{id,name,digest}]|sort_by(.id)}' previous-release/release.json)"
           moved=0
           rollback() {
             rc=$?
@@ -168,15 +186,18 @@ jobs:
           gh release upload "$RELEASE_TAG" replacement/*.zip replacement/*.exe --clobber
           {
             cat previous-release/notes.md
-            printf '\n\nRebuilt from commit `%s` after the final robustness and CSP audit.\n' "$GITHUB_SHA"
-            printf -- '\n- Recording identity, settings revision, bounded lyric storage and provider fixes.\n'
-            printf -- '- Production Content Security Policy and frontend regression coverage.\n'
+            printf '\n\nRebuilt from commit `%s` with lyric lookup and binding fixes.\n' "$GITHUB_SHA"
+            printf -- '\n- Normalize presentation width and artist separator spacing; explain genuine binding conflicts.\n'
+            printf -- '- Literal-title-first search with bounded translated-title fallback and verified QQ same-album preference.\n'
+            printf -- '- Animation FPS slider from 30 to 400 with unlimited at the right edge.\n'
             printf '\n**Changes since previous build:** https://github.com/%s/compare/%s...%s\n' "$GITHUB_REPOSITORY" "$EXPECTED_OLD_SHA" "$GITHUB_SHA"
           } > replacement-notes.md
           gh release edit "$RELEASE_TAG" --notes-file replacement-notes.md
           test "$(git ls-remote origin "$tag_ref" | cut -f1)" = "$GITHUB_SHA"
           # Check release digests against the Windows artifact before declaring success.
           release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+          test "$(jq -r .id <<< "$release")" = "$EXPECTED_RELEASE_ID"
+          test "$(jq -r '.assets|length' <<< "$release")" = 2
           for asset in replacement/*.zip replacement/*.exe; do
             filename=$(basename "$asset")
             expected="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"

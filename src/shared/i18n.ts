@@ -171,6 +171,12 @@ export interface Messages {
   applyAndSaveBtn: string;
   saveToLibraryOnlyBtn: string;
   confirmBindMismatch: string;
+  bindMismatchVersion: string;
+  bindMismatchTitle: string;
+  bindMismatchArtist: string;
+  bindMismatchAlbum: string;
+  bindMismatchDuration: string;
+  bindMismatchEvidence: string;
   toastSavedToLibraryOnly: string;
   libraryEditTitle: string;
   libraryPlayTitle: string;

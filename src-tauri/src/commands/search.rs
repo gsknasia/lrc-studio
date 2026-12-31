@@ -106,14 +106,14 @@ pub async fn preview_search_candidate(
     })
 }
 
-fn candidate_matches_playing_track(
+fn candidate_playing_mismatch(
     cand: &SearchCandidate,
     snap: &crate::player::LightPlayerSnapshot,
-) -> bool {
+) -> Option<&'static str> {
     if !snap.connected || snap.title.trim().is_empty() {
-        return true;
+        return None;
     }
-    crate::matching::gate::manual_bind_matches(
+    crate::matching::gate::manual_bind_mismatch(
         &snap.title, &snap.artist, &snap.album, snap.duration_ms, cand,
     )
 }
@@ -135,16 +135,22 @@ pub async fn apply_search_candidate(
     if bind_to_current_track && expected_track.as_ref() != Some(&crate::player::RecordingKey::from(&snap)) {
         return Err("Track changed".into());
     }
-    if bind_to_current_track
-        && !force_bind.unwrap_or(false)
-        && !candidate_matches_playing_track(&candidate, &snap)
-    {
-        let label = if snap.artist.trim().is_empty() {
-            snap.title.clone()
-        } else {
-            format!("{} — {}", snap.title, snap.artist)
-        };
-        return Err(format!("MISMATCH_TARGET:{label}"));
+    if bind_to_current_track && !force_bind.unwrap_or(false) {
+        if let Some(reason) = candidate_playing_mismatch(&candidate, &snap) {
+            let label = if snap.artist.trim().is_empty() {
+                snap.title.clone()
+            } else {
+                format!("{} — {}", snap.title, snap.artist)
+            };
+            return Err(format!("MISMATCH_TARGET:{}", serde_json::json!({
+                "playing": label,
+                "reason": reason,
+                "playing_album": snap.album,
+                "candidate_album": candidate.album,
+                "playing_duration_ms": snap.duration_ms,
+                "candidate_duration_ms": candidate.duration_ms,
+            })));
+        }
     }
     let current = || {
         state.track_generation.load(Ordering::SeqCst) == generation

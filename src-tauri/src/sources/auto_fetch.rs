@@ -6,7 +6,7 @@ use crate::model::{LyricLine, LyricType, SearchCandidate};
 
 use super::{
     apple_resolve, build_smart_queries, companion_time, dedup_and_sort_candidates, fetch_candidate,
-    score_candidate_with_aliases, search_qq_and_netease_with_stats, AutoFetchOutcome,
+    score_candidate_with_aliases, search_qq_and_netease_with_stats, qq_same_album, AutoFetchOutcome,
     FetchFailureKind, FetchedLyrics, ProviderSearchStats,
 };
 
@@ -223,6 +223,22 @@ async fn run_apple_canonical_pass(
     dedup_and_sort_candidates(all_candidates);
 }
 
+/// Order only already-verified members of the selected recording. A same
+/// album QQ entry wins over other QQ releases before the fetch cap is applied.
+fn ordered_verified_source<'a>(
+    verified: &[&'a SearchCandidate], source: &str,
+    title: &str, artist: &str, album: &str, duration: u64,
+) -> Vec<&'a SearchCandidate> {
+    let mut ordered: Vec<_> = verified.iter().copied().filter(|c| c.source == source).collect();
+    if source == "qqmusic" {
+        ordered.sort_by(|a, b|
+            qq_same_album(b, title, artist, album, duration)
+                .cmp(&qq_same_album(a, title, artist, album, duration))
+                .then_with(|| b.score.total_cmp(&a.score)));
+    }
+    ordered
+}
+
 fn rank_fetched(f: &FetchedLyrics, sc: f64, is_pref: bool) -> (u8, u8, i64) {
     let is_v = f.lyric_type == LyricType::Verbatim;
     let has_t = has_meaningful_translation(&f.lines);
@@ -309,7 +325,7 @@ pub async fn auto_fetch_best_with_options(
     let mut accepted_titles: Vec<String> = vec![title.to_string()];
     let mut accepted_pairs: Vec<(String, String)> = vec![(artist.to_string(), title.to_string())];
 
-    // Pass 1: lean query (`core_title + primary_artist`) — hits 95%+ of songs in a single fast request!
+    // Pass 1: literal title plus primary artist (or known album).
     let (b1, s1) =
         search_qq_and_netease_with_stats(client, &queries[0], title, artist, album, duration_ms)
             .await;
@@ -325,6 +341,9 @@ pub async fn auto_fetch_best_with_options(
 
     // Pass 2: only fire fallback queries (`core_title + album`, `raw (feat.)`, etc.) in parallel
     // if Pass 1 didn't already find a high-confidence match!
+    let missing_qq_album = pref_is_qq && !album.trim().is_empty()
+        && crate::matching::normalize::normalize_album_key(album) != crate::matching::normalize::normalize_key(title)
+        && !all_candidates.iter().any(|c| qq_same_album(c, title, artist, album, duration_ms));
     if best_after_p1 < 75.0 && queries.len() >= 2 {
         run_pass2_fallbacks(
             client,
@@ -337,6 +356,18 @@ pub async fn auto_fetch_best_with_options(
             &mut search_stats,
         )
         .await;
+    } else if missing_qq_album {
+        // A strong recording match already exists; look for the concrete album
+        // with the literal title, without trying stripped-title fallbacks.
+        let album_query = format!("{} {}", title.trim(), album.trim());
+        if queries.first().is_some_and(|q| q != &album_query) {
+            let (more, stats) = search_qq_and_netease_with_stats(
+                client, &album_query, title, artist, album, duration_ms,
+            ).await;
+            all_candidates.extend(more);
+            search_stats.merge(stats);
+            dedup_and_sort_candidates(&mut all_candidates);
+        }
     }
 
     // Pass 3 (Apple Music / non-origin region English-translated or romaji-transliterated tracks)
@@ -452,6 +483,7 @@ pub async fn auto_fetch_best_with_options(
 
     let mut qq_best: Option<(FetchedLyrics, f64)> = None;
     let mut ncm_best: Option<(FetchedLyrics, f64)> = None;
+    let mut qq_best_same_album = false;
     let mut fetch_stats = ProviderSearchStats::default();
     let fetch_order: [&str; 2] = if pref_is_qq {
         ["qqmusic", "netease"]
@@ -461,7 +493,8 @@ pub async fn auto_fetch_best_with_options(
 
     for &src_name in &fetch_order {
         let is_pref_src = src_name == pref_name;
-        for cand in verified.iter().filter(|c| c.source == src_name).take(2) {
+        let ordered = ordered_verified_source(&verified, src_name, title, artist, album, duration_ms);
+        for cand in ordered.into_iter().take(2) {
             let fetched_res = fetch_candidate(client, cand).await;
             fetch_stats.record_result(&fetched_res);
             if let Ok(fetched) = fetched_res {
@@ -498,11 +531,19 @@ pub async fn auto_fetch_best_with_options(
                             prev.lyric_type == LyricType::Verbatim,
                             has_meaningful_translation(&prev.lines),
                         );
-                        cur_tier > prev_tier || (cur_tier == prev_tier && cand.score > *prev_sc)
+                        let cur_same_album = src_name == "qqmusic"
+                            && qq_same_album(cand, title, artist, album, duration_ms);
+                        let prev_same_album = src_name == "qqmusic" && qq_best_same_album;
+                        cur_tier > prev_tier || (cur_tier == prev_tier
+                            && (cur_same_album > prev_same_album
+                                || (cur_same_album == prev_same_album && cand.score > *prev_sc)))
                     }
                 };
                 if replace {
                     *slot = Some((fetched, cand.score));
+                    if src_name == "qqmusic" {
+                        qq_best_same_album = qq_same_album(cand, title, artist, album, duration_ms);
+                    }
                 }
                 if slot
                     .as_ref()
@@ -595,5 +636,28 @@ pub async fn auto_fetch_best_with_options(
         result: Err("QQ音乐与网易云均未返回带有效时间轴的歌词，可尝试手动搜索或导入本地 LRC".to_string()),
         failure_kind: Some(failure_kind),
         diagnostic_log: log,
+    }
+}
+
+#[cfg(test)]
+mod album_priority_tests {
+    use super::*;
+    #[test]
+    fn verified_qq_same_album_wins_before_fetch_limit() {
+        let other = SearchCandidate {
+            source: "qqmusic".into(), source_id: "compilation".into(),
+            title: "Song".into(), artist: "Alice".into(), album: "Compilation".into(),
+            duration_ms: 180_000, score: 110., cover_url: None,
+            has_verbatim_hint: true, title_aliases: vec![], artist_aliases: vec![],
+        };
+        let second = SearchCandidate { source_id: "other".into(), score: 109., ..other.clone() };
+        let exact = SearchCandidate { source_id: "studio".into(), album: "Studio".into(), score: 108., ..other.clone() };
+        let unrelated = SearchCandidate { source_id: "wrong".into(), artist: "Bob".into(), album: "Studio".into(), score: 111., ..other.clone() };
+        let candidates = [&other, &second, &exact, &unrelated];
+        let verified: Vec<_> = candidates.into_iter().filter(|c| check_match(c, &["Song".into()], &[("Alice".into(), "Song".into())], "Studio", 180_000).is_ok()).collect();
+        let order = ordered_verified_source(&verified, "qqmusic", "Song", "Alice", "Studio", 180_000);
+        assert_eq!(order[0].source_id, "studio");
+        assert!(!order.iter().any(|c| c.source_id == "wrong"));
+        assert_eq!(ordered_verified_source(&verified, "qqmusic", "Song", "Alice", "", 180_000)[0].source_id, "compilation");
     }
 }

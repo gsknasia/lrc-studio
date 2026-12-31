@@ -369,10 +369,22 @@ fn older_settings_keep_user_fields_and_fill_defaults() {
     let settings = load_settings(&root);
     assert!(!settings.overlay.visible);
     assert_eq!(settings.ui_scale, 1.8);
-    assert_eq!(settings.animation_fps_limit, 120);
+    assert_eq!(settings.animation_fps_limit, 42);
     assert_eq!(settings.global_offset_for_key("qqmusic"), -125);
     assert_eq!(settings.global_offset_for_key("applemusic"), 0);
     assert_eq!(Path::new(&settings.lyrics_dir), root.join("lyrics"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fps_slider_values_survive_settings_reload() {
+    let root = fixture("fps-slider");
+    for (raw, expected) in [("0", 0), ("30", 30), ("239", 239), ("400", 400), ("401", 0), ("3", 30), ("-2", 120), ("999999999999", 0)] {
+        fs::write(root.join("settings.json"), format!(r#"{{"animation_fps_limit":{raw},"language":"ja"}}"#)).unwrap();
+        let setting = load_settings(&root);
+        assert_eq!(setting.animation_fps_limit, expected);
+        assert_eq!(setting.language, "ja");
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

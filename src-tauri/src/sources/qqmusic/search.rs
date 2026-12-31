@@ -179,6 +179,8 @@ fn has_promising_qq_hit(
 ) -> bool {
     results.iter().any(|c| {
         title_similarity(expected_title, &c.title) >= 0.72
+            && crate::matching::versions_agree(expected_title, &c.title, 0, 0)
+            && !crate::matching::decision::primary_title_conflict(expected_title, &c.title)
             && crate::matching::artist::lead_agreement(
                 expected_artist,
                 &c.artist,
@@ -272,13 +274,19 @@ async fn search_inner(
         client, query, expected_title, expected_artist, expected_album, expected_duration_ms,
     ).await, &mut results);
 
+    // Full desktop search is needed for title+album queries; smartbox
+    // prioritizes title prefixes and usually omits album metadata.
+    let album_query = !expected_album.trim().is_empty()
+        && query.trim().eq_ignore_ascii_case(
+            &format!("{} {}", expected_title.trim(), expected_album.trim()));
     if manual {
         // Derive any smartbox cleanup strictly from the user's own query, never from a different playing track.
         if results.len() < 3 {
             let clean_q = crate::sources::clean_title_for_search(query.trim());
-            let noparen_q = crate::matching::normalize::strip_trailing_paren(&clean_q);
             let mut extra_queries: Vec<String> = Vec::new();
-            for cand_q in [noparen_q.as_str(), clean_q.as_str()] {
+            // Translation fallback is coordinated across sources in search_all.
+            // Only simplify explicit credits here; never strip a version qualifier.
+            for cand_q in [clean_q.as_str()] {
                 let trimmed = cand_q.trim();
                 if !trimmed.is_empty()
                     && !trimmed.eq_ignore_ascii_case(query.trim())
@@ -299,7 +307,7 @@ async fn search_inner(
                 .await, &mut results);
             }
         }
-        if results.len() < 4 {
+        if results.len() < 4 || album_query {
             attempts.record(tokio::time::timeout(
                 std::time::Duration::from_millis(2500),
                 search_via_musicu(
@@ -321,9 +329,10 @@ async fn search_inner(
         if !has_promising_qq_hit(&results, expected_title, expected_artist) {
             let raw_t = expected_title.trim();
             let clean_t = crate::sources::clean_title_for_search(raw_t);
-            let noparen_t = crate::matching::normalize::strip_trailing_paren(&clean_t);
+            let translated_base = crate::matching::normalize::search_translation_base(&clean_t);
+            let noparen_t = translated_base.as_deref().unwrap_or(&clean_t);
             let mut fallback_queries: Vec<String> = Vec::new();
-            for candidate_q in [raw_t, noparen_t.as_str(), clean_t.as_str()] {
+            for candidate_q in [raw_t, noparen_t, clean_t.as_str()] {
                 let trimmed = candidate_q.trim();
                 if !trimmed.is_empty()
                     && !trimmed.eq_ignore_ascii_case(query.trim())
@@ -353,7 +362,7 @@ async fn search_inner(
         // Fall back to full desktop search whenever smartbox returned no promising hit
         // (e.g. common single-word titles like "Show"/"Stay"/"Home" where smartbox's 4 slots
         // are occupied by unrelated artists).
-        if !has_promising_qq_hit(&results, expected_title, expected_artist) {
+        if !has_promising_qq_hit(&results, expected_title, expected_artist) || album_query {
             attempts.record(tokio::time::timeout(
                 std::time::Duration::from_millis(2500),
                 search_via_musicu(

@@ -212,6 +212,44 @@ pub async fn search_qq_and_netease(
     .0
 }
 
+// Fallback expands only the user's own query; playing metadata is never
+// substituted for a genuinely different manually entered song.
+fn translated_query_fallback(query: &str, expected_title: &str) -> Option<String> {
+    use crate::matching::normalize::search_translation_base;
+    let q = query.trim();
+    if let Some(base) = search_translation_base(q) {
+        return Some(base);
+    }
+    let title = expected_title.trim();
+    let rest = q.strip_prefix(title)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let base = search_translation_base(title)?;
+    Some(format!("{} {}", base, rest.trim()))
+}
+
+fn credible_query_hit(c: &SearchCandidate, title: &str, artist: &str, duration: u64) -> bool {
+    title_similarity(title, &c.title) >= 0.8
+        && crate::matching::versions_agree(title, &c.title, duration, c.duration_ms)
+        && !crate::matching::decision::primary_title_conflict(title, &c.title)
+        && crate::matching::artist::lead_agreement(artist, &c.artist, &c.artist_aliases) != Some(false)
+        && crate::matching::gate::duration_ok(duration, c.duration_ms, None)
+}
+
+/// Prefer a concrete album only when the QQ hit independently identifies the
+/// song and its lead artist. Album equality must never rescue a wrong track.
+pub(crate) fn qq_same_album(c: &SearchCandidate, title: &str, artist: &str, album: &str, duration: u64) -> bool {
+    c.source == "qqmusic"
+        && !album.trim().is_empty()
+        && crate::matching::scoring::album_match_status(album, &c.album, title) == Some(true)
+        && title_similarity(title, &c.title) >= 0.99
+        && crate::matching::artist::lead_agreement(artist, &c.artist, &c.artist_aliases) == Some(true)
+        && crate::matching::versions_agree(title, &c.title, duration, c.duration_ms)
+        && !crate::matching::decision::primary_title_conflict(title, &c.title)
+        && crate::matching::gate::duration_ok(duration, c.duration_ms, Some(true))
+}
+
 /// Manual search: prioritizes QQ Music & NetEase (fast), never injects playing-track fallback
 /// queries into QQ smartbox, and only includes LRCLIB if needed within a short timeout.
 /// Returns `Err` when ALL queried providers fail (network/timeout/rate-limit) so callers can
@@ -254,6 +292,41 @@ pub async fn search_all(
         all.append(&mut list);
     }
     dedup_and_sort_candidates(&mut all);
+
+    // Query the literal user input first. Only if there is no credible domestic
+    // match, retry a plausible translated-name fallback with unchanged identity
+    // metadata and keep all unique results for the manual selection UI.
+    if !all.iter().any(|c| credible_query_hit(c, expected_title, expected_artist, expected_duration_ms)) {
+        if let Some(fallback) = translated_query_fallback(query, expected_title) {
+            let (qq_res, ncm_res) = tokio::join!(
+                qqmusic::search_manual(client, &fallback, expected_title, expected_artist, expected_album, expected_duration_ms),
+                netease::search(client, &fallback, expected_title, expected_artist, expected_album, expected_duration_ms),
+            );
+            stats.record_result(&qq_res);
+            stats.record_result(&ncm_res);
+            if let Ok(mut list) = qq_res { all.append(&mut list); }
+            if let Ok(mut list) = ncm_res { all.append(&mut list); }
+            dedup_and_sort_candidates(&mut all);
+        }
+    }
+
+    // SMTC-backed manual lyric search: a successful smartbox hit can lack
+    // the exact release. Try one album-specific QQ query when the title/artist
+    // are known, rather than accepting the first alternative release.
+    if !expected_artist.trim().is_empty() && !expected_album.trim().is_empty()
+        && normalize_album_key(expected_album) != normalize_key(expected_title)
+        && !all.iter().any(|c| qq_same_album(c, expected_title, expected_artist, expected_album, expected_duration_ms))
+    {
+        let album_query = format!("{} {}", expected_title.trim(), expected_album.trim());
+        if !album_query.eq_ignore_ascii_case(query.trim()) {
+            let result = qqmusic::search_manual(client, &album_query, expected_title, expected_artist, expected_album, expected_duration_ms).await;
+            stats.record_result(&result);
+            if let Ok(mut list) = result {
+                all.append(&mut list);
+                dedup_and_sort_candidates(&mut all);
+            }
+        }
+    }
 
     // Only query overseas LRCLIB as a fallback if QQ + NetEase returned very few results
     if all.len() < 3 {
@@ -300,6 +373,9 @@ pub async fn search_all(
         ));
     }
 
+    all.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(||
+        qq_same_album(b, expected_title, expected_artist, expected_album, expected_duration_ms)
+            .cmp(&qq_same_album(a, expected_title, expected_artist, expected_album, expected_duration_ms))));
     Ok(all)
 }
 
@@ -405,57 +481,46 @@ pub async fn fetch_candidate(
     Ok(res)
 }
 
-/// Build ordered, deduplicated smart search queries handling special symbols, `(feat. ...)`,
-/// multi-artist credits, and album disambiguation.
-/// Leads with `(feat.)`-stripped core queries (optimal for cross-source matching on NetEase/QQ),
-/// while also retaining the literal `(feat.)` title so QQ Music same-source titles match reliably.
+/// Build ordered, deduplicated smart search queries for the automatic waterfall.
+/// Keep the literal title first, including meaningful qualifiers and credits;
+/// later queries loosen only search terms, never the recording identity gate.
 pub fn build_smart_queries(title: &str, artist: &str, album: &str) -> Vec<String> {
+    use crate::matching::normalize::search_translation_base;
     let raw_t = title.trim();
+    if raw_t.is_empty() { return Vec::new(); }
     let clean_t = clean_title_for_search(raw_t);
-    let noparen_t = strip_trailing_paren(&clean_t);
-    let simple_t = simplify_symbols(&noparen_t);
+    let translation = search_translation_base(&clean_t);
+    let core = translation.as_deref().unwrap_or(&clean_t);
+    let simple_t = simplify_symbols(core);
     let artists = extract_artist_tokens(artist, title);
-    let primary_artist = artists.first().cloned().unwrap_or_default();
-    let second_artist = artists.get(1).cloned().unwrap_or_default();
-    let clean_al = strip_trailing_paren(&clean_title_for_search(album));
-
-    let mut raw_queries = Vec::new();
-    if !noparen_t.is_empty() && !primary_artist.is_empty() {
-        raw_queries.push(format!("{} {}", noparen_t, primary_artist));
+    let primary_artist = artists.first().map(String::as_str).unwrap_or("");
+    let second_artist = artists.get(1).map(String::as_str).unwrap_or("");
+    let clean_al = clean_title_for_search(album);
+    let mut queries = Vec::new();
+    let mut push = |t: &str, suffix: &str| {
+        if t.trim().is_empty() { return; }
+        let q = format!("{} {}", t, suffix).trim().to_owned();
+        if !queries.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&q)) {
+            queries.push(q);
+        }
+    };
+    // Preserve the user-facing title, then try a likely translated-title base.
+    if !primary_artist.is_empty() { push(raw_t, primary_artist); }
+    if !clean_al.is_empty() && normalize_key(&clean_al) != normalize_key(raw_t) {
+        push(raw_t, &clean_al);
     }
-    if !noparen_t.is_empty()
-        && !clean_al.is_empty()
-        && normalize_key(&clean_al) != normalize_key(&noparen_t)
-    {
-        raw_queries.push(format!("{} {}", noparen_t, clean_al));
+    if !primary_artist.is_empty() { push(core, primary_artist); }
+    if !clean_al.is_empty() && normalize_key(&clean_al) != normalize_key(core) {
+        push(core, &clean_al);
     }
-    if !clean_t.is_empty() && clean_t != noparen_t && !primary_artist.is_empty() {
-        raw_queries.push(format!("{} {}", clean_t, primary_artist));
+    if !primary_artist.is_empty() {
+        push(&clean_t, primary_artist);
+        push(&simple_t, primary_artist);
     }
-    if !raw_t.is_empty() && raw_t != clean_t && !primary_artist.is_empty() {
-        raw_queries.push(format!("{} {}", raw_t, primary_artist));
-    }
-    if !simple_t.is_empty() && simple_t != noparen_t && !primary_artist.is_empty() {
-        raw_queries.push(format!("{} {}", simple_t, primary_artist));
-    }
-    if !noparen_t.is_empty() && !second_artist.is_empty() {
-        raw_queries.push(format!("{} {}", noparen_t, second_artist));
-    }
-    if !raw_t.is_empty() && raw_t != noparen_t {
-        raw_queries.push(raw_t.to_string());
-    }
-    if !noparen_t.is_empty() {
-        raw_queries.push(noparen_t);
-    } else if !raw_t.is_empty() {
-        raw_queries.push(raw_t.to_string());
-    }
-
-    let mut seen = HashSet::new();
-    raw_queries
-        .into_iter()
-        .map(|q| q.trim().to_string())
-        .filter(|q| !q.is_empty() && seen.insert(q.to_lowercase()))
-        .collect()
+    if !second_artist.is_empty() { push(core, second_artist); }
+    push(raw_t, "");
+    push(core, "");
+    queries
 }
 
 #[cfg(test)]
@@ -463,6 +528,48 @@ mod tests {
     use super::*;
     use crate::matching::gate::{passes_auto_match_gate, MIN_AUTO_TITLE_SIM};
     use crate::model::lrc::has_valid_timeline;
+
+    #[test]
+    fn translated_title_fallback_is_bounded_and_never_strips_a_version() {
+        use crate::matching::normalize::search_translation_base;
+        let title = "夜に駆ける (向夜晚奔去)";
+        assert_eq!(search_translation_base(title).as_deref(), Some("夜に駆ける"));
+        assert_eq!(search_translation_base("Horizon（地平线）").as_deref(), Some("Horizon"));
+        assert_eq!(search_translation_base("Horizon (译名: Edge)").as_deref(), Some("Horizon"));
+        assert_eq!(translated_query_fallback("夜に駆ける (向夜晚奔去) YOASOBI", title).as_deref(), Some("夜に駆ける YOASOBI"));
+        assert_eq!(translated_query_fallback(title, title).as_deref(), Some("夜に駆ける"));
+        assert!(translated_query_fallback("Different Song", title).is_none());
+        let q = build_smart_queries(title, "YOASOBI", "THE BOOK");
+        assert_eq!(q.first().map(String::as_str), Some("夜に駆ける (向夜晚奔去) YOASOBI"));
+        assert!(q.iter().take(4).any(|s| s == "夜に駆ける YOASOBI"));
+        for t in ["Song (Part 2)", "Song (Opening)", "Song (Ending)", "Song (Live)", "Song (feat. Bob)", "Song (Remix)", "Song (English Ver.)", "Song (现场版)", "Song (Deluxe)", "Song (第七章)", "Song (Another Name)"] {
+            assert!(search_translation_base(t).is_none(), "unsafe fallback: {t}");
+            // Credits are a separate, existing query cleanup rule; the
+            // original version/credit remains in all matching comparisons.
+            if !t.contains("feat.") {
+                assert!(!build_smart_queries(t, "Alice", "").iter().any(|s| s == "Song Alice"));
+            }
+        }
+    }
+
+    #[test]
+    fn qq_album_preference_requires_the_same_recording() {
+        let base = SearchCandidate {
+            source: "qqmusic".into(), source_id: "album1".into(),
+            title: "Echo".into(), artist: "Alice".into(), album: "Studio".into(),
+            duration_ms: 180_000, score: 100., cover_url: None,
+            has_verbatim_hint: true, title_aliases: vec![], artist_aliases: vec![],
+        };
+        let same = |c: &SearchCandidate| qq_same_album(c, "Echo", "Alice", "Studio", 180_000);
+        assert!(same(&base));
+        assert!(!same(&SearchCandidate { album: "Compilation".into(), ..base.clone() }));
+        assert!(!same(&SearchCandidate { artist: "Malice".into(), ..base.clone() }));
+        assert!(!same(&SearchCandidate { title: "Echo (Live)".into(), ..base.clone() }));
+        assert!(!same(&SearchCandidate { title: "Another Song".into(), ..base.clone() }));
+        assert!(!same(&SearchCandidate { duration_ms: 215_000, ..base.clone() }));
+        assert!(!same(&SearchCandidate { source: "netease".into(), ..base.clone() }));
+        assert!(!qq_same_album(&base, "Echo", "Alice", "", 180_000));
+    }
 
     #[test]
     fn test_clean_title_and_smart_queries_mday() {

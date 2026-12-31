@@ -31,6 +31,12 @@ export function matchesPlayingTrack(player: Track | null, track: Track): boolean
 const GENERIC_ARTIST_RE =
   /^(?:various\s*artists?|various|v\.?\s*a\.?|unknown(?:\s*artist)?|群星|华语群星|欧美群星|日本群星|日韩群星|韩国群星|纯音乐群星|网络群星|动漫群星|影视群星|合辑|未知歌手|未知艺术家|佚名)$/i;
 
+export function buildLyricSearchBoxText(title: string, artist: string): string {
+  const primary = artist.split(/[/／、&,＆;×]/).map(part => part.trim())
+    .find(part => part.length > 0 && !GENERIC_ARTIST_RE.test(part));
+  return primary ? `${title.trim()} ${primary}` : title.trim();
+}
+
 export function buildCleanSearchBoxText(title: string, artist: string): string {
   let cleanTitle = title
     .replace(

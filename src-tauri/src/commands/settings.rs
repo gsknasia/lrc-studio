@@ -43,13 +43,7 @@ fn sanitize_settings(next: &mut AppSettings, fallback: &AppSettings) {
     } else {
         fallback.overlay.bg_opacity.clamp(0.0, 1.0)
     };
-    if !matches!(next.animation_fps_limit, 0 | 30 | 60 | 90 | 120 | 240) {
-        next.animation_fps_limit = if matches!(fallback.animation_fps_limit, 0 | 30 | 60 | 90 | 120 | 240) {
-            fallback.animation_fps_limit
-        } else {
-            120
-        };
-    }
+    next.animation_fps_limit = crate::model::normalize_animation_fps_limit(next.animation_fps_limit);
 }
 
 /// Three-way merge between `base` and `incoming` onto `live`, always preserving
@@ -388,13 +382,24 @@ mod tests {
         assert_eq!(merged.ui_theme, UiTheme::Light);
         assert_eq!(merged.ui_scale, 1.8);
         assert_eq!(merged.overlay.bg_opacity, 1.0);
-        assert_eq!(merged.animation_fps_limit, live.animation_fps_limit);
+        assert_eq!(merged.animation_fps_limit, 77);
         assert_eq!(merged.overlay.font_size, 42);
         // Concurrent fields from `live` must survive intact.
         assert!(merged.overlay.locked);
         assert!(!merged.overlay.visible);
         assert_eq!(merged.overlay.window_x, Some(320));
         assert_eq!(merged.player_offsets.qqmusic, 250);
+    }
+
+    #[test]
+    fn fps_limit_accepts_slider_values_and_normalizes_sentinel() {
+        let base = load_settings(Path::new("nonexistent-test-dir"));
+        for (input, expected) in [(0, 0), (1, 30), (30, 30), (77, 77), (240, 240), (400, 400), (401, 0), (900, 0)] {
+            let mut incoming = base.clone();
+            incoming.animation_fps_limit = input;
+            let merged = merge_settings_patch(&base, Some(&base), &incoming);
+            assert_eq!(merged.animation_fps_limit, expected);
+        }
     }
 
     #[test]

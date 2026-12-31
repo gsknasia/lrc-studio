@@ -174,23 +174,47 @@ pub(crate) fn check_match_with_albums(
 
 /// Manual binding may be explicitly overridden, but it must not silently
 /// accept conflicting versions or weak/incomplete identity metadata.
+pub(crate) fn manual_bind_mismatch(
+    title: &str, artist: &str, album: &str, duration: u64, cand: &SearchCandidate,
+) -> Option<&'static str> {
+    use super::normalize::{fold_artist_format, fold_presentation_width};
+    let title = fold_presentation_width(title);
+    let artist = fold_artist_format(artist);
+    let album = fold_presentation_width(album);
+    // The raw metadata still defines RecordingKey and is what gets persisted.
+    let mut cand = cand.clone();
+    cand.title = fold_presentation_width(&cand.title);
+    cand.artist = fold_artist_format(&cand.artist);
+    cand.album = fold_presentation_width(&cand.album);
+    cand.title_aliases = cand.title_aliases.iter().map(|s| fold_presentation_width(s)).collect();
+    cand.artist_aliases = cand.artist_aliases.iter().map(|s| fold_artist_format(s)).collect();
+    let albums = album_match_status(&album, &cand.album, &title);
+    if !versions_agree(&title, &cand.title, duration, cand.duration_ms)
+        || super::decision::primary_title_conflict(&title, &cand.title) {
+        return Some("version");
+    }
+    if candidate_best_title_sim(&[title], &cand) < MIN_AUTO_TITLE_SIM {
+        return Some("title");
+    }
+    if albums == Some(false) {
+        return Some("album");
+    }
+    if !duration_ok(duration, cand.duration_ms, albums) {
+        return Some("duration");
+    }
+    match lead_agreement(&artist, &cand.artist, &cand.artist_aliases) {
+        Some(true) => None,
+        Some(false) => Some("artist"),
+        None if corroborated(duration, cand.duration_ms, albums) => None,
+        None => Some("evidence"),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn manual_bind_matches(
     title: &str, artist: &str, album: &str, duration: u64, cand: &SearchCandidate,
 ) -> bool {
-    let albums = album_match_status(album, &cand.album, title);
-    if !versions_agree(title, &cand.title, duration, cand.duration_ms)
-        || super::decision::primary_title_conflict(title, &cand.title)
-        || candidate_best_title_sim(&[title.to_owned()], cand) < MIN_AUTO_TITLE_SIM
-        || albums == Some(false)
-        || !duration_ok(duration, cand.duration_ms, albums)
-    {
-        return false;
-    }
-    match lead_agreement(artist, &cand.artist, &cand.artist_aliases) {
-        Some(true) => true,
-        Some(false) => false,
-        None => corroborated(duration, cand.duration_ms, albums),
-    }
+    manual_bind_mismatch(title, artist, album, duration, cand).is_none()
 }
 
 pub(crate) fn duration_ok(a: u64, b: u64, album: Option<bool>) -> bool {

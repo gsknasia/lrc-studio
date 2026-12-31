@@ -552,3 +552,28 @@ fn manual_binding_rejects_conflicting_versions_even_with_aliases() {
     candidate.album = "Live Album".into();
     assert!(!manual_bind_matches("Song", "Artist", "Studio Album", 180_000, &candidate));
 }
+
+#[test]
+fn manual_binding_accepts_only_format_equivalence_without_hiding_real_conflicts() {
+    use super::gate::{manual_bind_matches, manual_bind_mismatch};
+    let mut candidate = result("S.O.S.G.A.L (feat. rinahamu)", "nyamura / rinahamu", 100.);
+    candidate.album = "S.O.S.G.A.L".into();
+    assert!(manual_bind_matches("S.O.S.G.A.L (feat. rinahamu)", "nyamura/rinahamu", "", 180_000, &candidate));
+    assert!(manual_bind_matches("Ｓ．Ｏ．Ｓ．Ｇ．Ａ．Ｌ（feat.　rinahamu）", "nyamura　／　rinahamu", "Ｓ．Ｏ．Ｓ．Ｇ．Ａ．Ｌ", 180_000, &candidate));
+    assert!(manual_bind_matches("S.O.S.G.A.L (feat. rinahamu)", "nyamura/rinahamu", "S.O.S.G.A.L", 180_000, &candidate));
+    candidate.album = "A different album".into();
+    assert_eq!(manual_bind_mismatch("S.O.S.G.A.L (feat. rinahamu)", "nyamura/rinahamu", "Studio Album", 180_000, &candidate), Some("album"));
+    candidate.album.clear();
+    candidate.duration_ms = 210_000;
+    assert_eq!(manual_bind_mismatch("S.O.S.G.A.L (feat. rinahamu)", "nyamura/rinahamu", "", 180_000, &candidate), Some("duration"));
+    candidate.duration_ms = 180_000;
+    candidate.artist = "notnyamura / rinahamu".into();
+    assert_eq!(manual_bind_mismatch("S.O.S.G.A.L (feat. rinahamu)", "nyamura/rinahamu", "", 180_000, &candidate), Some("artist"));
+    candidate.artist = "nyamura/rinahamu".into();
+    for (a, b) in [("Song （Ｐａｒｔ １）", "Song (Part 2)"),
+                   ("Song （Ｏｐｅｎｉｎｇ）", "Song (Ending)"),
+                   ("Song (Live)", "Song")] {
+        candidate.title = b.into();
+        assert_eq!(manual_bind_mismatch(a, "nyamura/rinahamu", "", 180_000, &candidate), Some("version"));
+    }
+}

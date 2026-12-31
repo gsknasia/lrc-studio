@@ -257,6 +257,17 @@ fn default_animation_fps_limit() -> u32 {
     120
 }
 
+/// Zero retains the legacy native-refresh / unlimited sentinel. The slider
+/// accepts 30..=400; anything above 400 represents the rightmost sentinel.
+pub(crate) fn normalize_animation_fps_limit(value: u32) -> u32 {
+    match value {
+        0 => 0,
+        1..=29 => 30,
+        30..=400 => value,
+        _ => 0,
+    }
+}
+
 fn default_gpu_preference() -> String {
     "primary".to_string()
 }

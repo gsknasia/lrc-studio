@@ -2,6 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { fmt, type Messages } from "../../../shared/i18n";
 import { formatCssFontFamily } from "../../../shared/lyricRender";
+import {
+  MIN_FPS_LIMIT, UNLIMITED_SLIDER_POSITION, FPS_TICK_MARKS,
+  fpsSliderPosition, fpsLimitFromSlider, fpsLimitFromInput,
+} from "../../../shared/fpsLimit";
 
 export interface FontSizeControlProps {
   label?: string;
@@ -103,6 +107,113 @@ export function FontSizeControl({
         max={max}
         value={value}
         onChange={(e) => onCommit(Number(e.target.value))}
+      />
+    </div>
+  );
+}
+
+// A drag only updates local preview state. Commit once at release/capture
+// loss; keyboard adjustments use the normal debounced settings writer.
+export function FpsLimitControl({ value, label, unlimited, onCommit }: {
+  value: number | undefined;
+  label: string;
+  unlimited: string;
+  onCommit: (next: number) => void;
+}) {
+  const [draft, setDraft] = useState<number | null>(null);
+  const [inputDraft, setInputDraft] = useState<string | null>(null);
+  const cancelInput = useRef(false);
+  const dragging = useRef(false);
+  const pending = useRef<number | null>(null);
+  const position = draft ?? fpsSliderPosition(value);
+  const limit = fpsLimitFromSlider(position);
+  const display = limit === 0 ? unlimited : `${limit} FPS`;
+  const commitLimit = (next: number) => {
+    if (fpsSliderPosition(next) !== fpsSliderPosition(value)) onCommit(next);
+  };
+  const commit = (p: number) => commitLimit(fpsLimitFromSlider(p));
+  const finish = () => {
+    dragging.current = false;
+    if (pending.current !== null) commit(pending.current);
+    pending.current = null;
+    setDraft(null);
+  };
+  const finishInput = () => {
+    if (!cancelInput.current && inputDraft !== null) {
+      const next = fpsLimitFromInput(inputDraft);
+      if (next !== undefined) commitLimit(next);
+    }
+    cancelInput.current = false;
+    setInputDraft(null);
+  };
+  return (
+    <div className="fps-slider-control">
+      <div className="fps-slider-track">
+        <input
+          type="range"
+          min={MIN_FPS_LIMIT}
+          max={UNLIMITED_SLIDER_POSITION}
+          step={1}
+          value={position}
+          aria-label={label}
+          aria-valuetext={display}
+          onPointerDown={(e) => {
+            dragging.current = true;
+            pending.current = null;
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }}
+          onChange={(e) => {
+            const next = Number(e.target.value);
+            if (dragging.current) {
+              pending.current = next;
+              setDraft(next);
+            } else {
+              commit(next);
+            }
+          }}
+          onPointerUp={finish}
+          onPointerCancel={finish}
+          onLostPointerCapture={finish}
+          onBlur={finish}
+        />
+        <div className="fps-slider-ticks" aria-hidden="true">
+          {FPS_TICK_MARKS.map((mark) => {
+            const major = mark === 30 || mark === 200 || mark === 400;
+            const showLabel = major || mark === 120 || mark === 300;
+            return (
+              <span
+                key={mark}
+                title={`${mark} FPS`}
+                className={`fps-tick ${major ? "major" : ""}`}
+                style={{ left: `${(mark - MIN_FPS_LIMIT) / (UNLIMITED_SLIDER_POSITION - MIN_FPS_LIMIT) * 100}%` }}
+              >
+                {showLabel && <span className={`fps-tick-label ${major ? "" : "optional"}`}>{mark}</span>}
+              </span>
+            );
+          })}
+        </div>
+      </div>
+      <input
+        className="fps-limit-input"
+        type="text"
+        inputMode="decimal"
+        aria-label={`${label} (FPS)`}
+        title={display}
+        value={inputDraft ?? (limit === 0 ? "" : String(limit))}
+        placeholder={unlimited}
+        onChange={(e) => setInputDraft(e.target.value)}
+        onBlur={finishInput}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.currentTarget.blur();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            cancelInput.current = true;
+            e.currentTarget.blur();
+          }
+        }}
       />
     </div>
   );

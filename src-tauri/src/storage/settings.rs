@@ -109,9 +109,7 @@ pub fn load_settings(data_root: &Path) -> AppSettings {
         };
         settings.ui_scale = settings.ui_scale.clamp(0.85, 1.8);
         settings.overlay.bg_opacity = settings.overlay.bg_opacity.clamp(0.0, 1.0);
-        if !matches!(settings.animation_fps_limit, 0 | 30 | 60 | 90 | 120 | 240) {
-            settings.animation_fps_limit = defaults.animation_fps_limit;
-        }
+        settings.animation_fps_limit = crate::model::normalize_animation_fps_limit(settings.animation_fps_limit);
         return settings;
     }
     defaults
@@ -128,6 +126,12 @@ fn parse_settings(text: &str, defaults: &AppSettings) -> Option<AppSettings> {
     for (key, default) in fallback.as_object()? {
         obj.entry(key.clone()).or_insert_with(|| default.clone());
     }
+    // Recover only a malformed FPS field instead of losing every saved
+    // preference. Valid legacy presets and the native-refresh zero survive.
+    let fps = obj.get("animation_fps_limit").and_then(|v| v.as_u64())
+        .map(|v| crate::model::normalize_animation_fps_limit(v.min(u32::MAX as u64) as u32))
+        .unwrap_or(defaults.animation_fps_limit);
+    obj.insert("animation_fps_limit".into(), fps.into());
     // UI revisions are scoped to this process, never to a persisted file.
     obj.insert("revision".into(), 0.into());
     let parsed: AppSettings = serde_json::from_value(value).ok()?;

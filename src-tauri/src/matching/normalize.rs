@@ -109,3 +109,70 @@ pub fn normalize_key(s: &str) -> String {
         })
         .collect()
 }
+
+
+/// Fold only presentation-width ASCII and Unicode whitespace, not arbitrary
+/// compatibility characters (e.g. circled numerals or distinct version markers).
+pub(crate) fn fold_presentation_width(s: &str) -> String {
+    s.chars().map(|c| match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        c if c.is_whitespace() => ' ',
+        _ => c,
+    }).collect::<String>()
+      .split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Only use this for the manual binding comparison, never for persisted
+/// recording identity. Keep collaboration separators instead of erasing them.
+pub(crate) fn fold_artist_format(s: &str) -> String {
+    let folded = fold_presentation_width(s);
+    static SEP_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r" *([/&,;、×]) *").unwrap());
+    SEP_RE.replace_all(&folded, "$1").into_owned()
+}
+
+/// A bounded fallback query for a likely translated/alternate title. A
+/// parenthesized version, credit, sequence, or same-script qualifier is not
+/// stripped merely because it is in parentheses. Keep the original title in
+/// comparisons; this function only expands the search queries.
+pub(crate) fn search_translation_base(title: &str) -> Option<String> {
+    static PAREN: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^(.+?)\s*\(([^()]+)\)$").unwrap());
+    static LABEL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:译名|譯名|中文名|英文名|翻译|翻譯|translation|translated title)\s*[:：]?\s*").unwrap()
+    });
+    static QUALIFIER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:feat\.?|ft\.?|featuring|prod\.?|cv\b|with\b|ver\.?|version|mix|edit|cut|part|chapter|episode|pt\.?|opening|ending|dub|demo|original|alternate|bonus|deluxe|instrumental|live|remix|remaster(?:ed)?|acoustic|karaoke|cover|soundtrack|ost|reprise|extended|short|radio|game|tv|single|ep|mono|stereo|vocal|duet)\b|版|伴奏|现场|現場|ライブ|リミックス|カラオケ|オープニング|エンディング|初回限定|限定盤|再録|再录|別バージョン|リマスター|序章|终章|終章|第[一二三四五六七八九十百]")
+            .unwrap()
+    });
+    let folded = fold_presentation_width(title);
+    let caps = PAREN.captures(&folded)?;
+    let base = caps[1].trim();
+    let suffix = caps[2].trim();
+    if base.chars().count() < 2 || suffix.is_empty()
+        || suffix.chars().any(|c| c.is_ascii_digit())
+        || QUALIFIER.is_match(suffix)
+        || !super::versions_agree(&folded, base, 0, 0) {
+        return None;
+    }
+    let scripts = |text: &str| {
+        let mut latin = false;
+        let mut han = false;
+        let mut kana = false;
+        for c in text.chars() {
+            latin |= c.is_ascii_alphabetic() || matches!(c, '\u{00c0}'..='\u{024f}');
+            han |= matches!(c, '\u{3400}'..='\u{9fff}');
+            kana |= matches!(c, '\u{3040}'..='\u{30ff}' | '\u{ff66}'..='\u{ff9f}');
+        }
+        (latin, han, kana)
+    };
+    let (bl, bh, bk) = scripts(base);
+    let (sl, sh, sk) = scripts(suffix);
+    let explicit_translation = LABEL.is_match(suffix);
+    let distinct_script = (bl && !bh && !bk && (sh || sk))
+        || ((bh || bk) && !bl && sl && !sh && !sk)
+        || (bk && sh && !sk);
+    // For example, Japanese kana/kanji + a Chinese Han-only translation.
+    // Do not infer that arbitrary same-script parentheses are translations.
+    (explicit_translation || distinct_script).then(|| base.to_owned())
+}

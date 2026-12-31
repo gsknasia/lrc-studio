@@ -12,6 +12,7 @@ import { clearCoverMemoryCache } from "../hooks/useCoverArt";
 import {
   FontPicker,
   FontSizeControl,
+  FpsLimitControl,
   ToggleSwitch,
 } from "./controls/SettingControls";
 import { OverlayAppearanceSections } from "./settings/OverlayAppearanceSections";
@@ -304,36 +305,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <span className="setting-row-title">{t.fpsLimitTitle}</span>
               <span className="setting-row-desc">{t.fpsLimitDesc}</span>
             </div>
-            <div className="segmented">
-              {(
-                [
-                  { fps: 30, label: "30" },
-                  { fps: 60, label: "60" },
-                  { fps: 90, label: "90" },
-                  { fps: 120, label: "120" },
-                  { fps: 240, label: "240" },
-                  { fps: 0, label: t.fpsLimitNative },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.fps}
-                  type="button"
-                  className={`seg-btn ${
-                    (settings.animation_fps_limit ?? 120) === opt.fps
-                      ? "active"
-                      : ""
-                  }`}
-                  onClick={() =>
-                    onSaveSettings({
-                      ...settings,
-                      animation_fps_limit: opt.fps,
-                    })
-                  }
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+            <FpsLimitControl
+              value={settings.animation_fps_limit}
+              label={t.fpsLimitTitle}
+              unlimited={t.fpsLimitNative}
+              onCommit={(fps) => onSaveSettings({ ...settings, animation_fps_limit: fps })}
+            />
           </div>
 
           <div className="setting-row">

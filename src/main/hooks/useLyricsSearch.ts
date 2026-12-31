@@ -11,7 +11,7 @@ import type {
   SearchCandidate,
 } from "../../shared/types";
 import type { TabId } from "../components/Sidebar";
-import { buildCleanSearchBoxText } from "../utils/playerHelpers";
+import { buildLyricSearchBoxText } from "../utils/playerHelpers";
 
 interface Options {
   t: Messages;
@@ -144,10 +144,30 @@ export function useLyricsSearch({
       } catch (err) {
         const msg = String(err);
         if (!msg.startsWith("MISMATCH_TARGET:")) throw err;
-        const playingLabel = msg.slice("MISMATCH_TARGET:".length);
+        const rawMismatch = msg.slice("MISMATCH_TARGET:".length);
+        let playingLabel = rawMismatch;
+        let reason = "";
+        try {
+          const mismatch = JSON.parse(rawMismatch);
+          if (typeof mismatch.playing === "string") playingLabel = mismatch.playing;
+          switch (mismatch.reason) {
+            case "version": reason = t.bindMismatchVersion; break;
+            case "title": reason = t.bindMismatchTitle; break;
+            case "artist": reason = t.bindMismatchArtist; break;
+            case "album": reason = fmt(t.bindMismatchAlbum, {
+              candidate: String(mismatch.candidate_album ?? ""),
+              playing: String(mismatch.playing_album ?? ""),
+            }); break;
+            case "duration": reason = fmt(t.bindMismatchDuration, {
+              candidate: Math.round(Number(mismatch.candidate_duration_ms) / 1000),
+              playing: Math.round(Number(mismatch.playing_duration_ms) / 1000),
+            }); break;
+            case "evidence": reason = t.bindMismatchEvidence; break;
+          }
+        } catch { /* old backend returned a plain label */ }
         const candLabel = cand.artist ? `${cand.title} — ${cand.artist}` : cand.title;
         const ok = await confirmBind(
-          fmt(t.confirmBindMismatch, { candidate: candLabel, playing: playingLabel }),
+          [reason, fmt(t.confirmBindMismatch, { candidate: candLabel, playing: playingLabel })].filter(Boolean).join("\n\n"),
           { kind: "warning" },
         );
         if (!ok || request !== selectionId.current) return;
@@ -175,7 +195,7 @@ export function useLyricsSearch({
   };
 
   useEffect(() => {
-    if (player?.title) setSearchQuery(buildCleanSearchBoxText(player.title, player.artist));
+    if (player?.title) setSearchQuery(buildLyricSearchBoxText(player.title, player.artist));
     searchRevision.current++;
     setSearching(false);
     setCandidates([]);
