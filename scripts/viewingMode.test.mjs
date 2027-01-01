@@ -51,7 +51,13 @@ try {
         const vp = one(".vm-lyric-viewport");
         const col = one(".vm-left-col");
         check(one(".vm-no-lyrics") && getComputedStyle(vp).opacity === "0", "empty stage");
-        check(getComputedStyle(col).transitionProperty.includes("--vm-side"), "mode-only motion");
+        const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+        const motion = getComputedStyle(col);
+        if (reduced) {
+          check(motion.transitionProperty === "none" || motion.transitionDuration === "0s", "reduced motion disables mode transition");
+        } else {
+          check(motion.transitionProperty.includes("--vm-side"), "mode-only motion");
+        }
         check(getComputedStyle(col).transform === "none", "no persistent translated cover layer");
         check(getComputedStyle(one(".vm-icon-btn")).backgroundColor === "rgba(0, 0, 0, 0)", "transparent controls");
         render(song);
