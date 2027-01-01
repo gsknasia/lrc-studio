@@ -37,36 +37,38 @@ pub struct TrayMenuState {
 
 pub fn tray_labels(
     lang: &str,
+    visible: bool,
+    locked: bool,
 ) -> (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str) {
     match resolve_effective_locale(lang) {
         "zh-Hans" => (
             "显示主窗口",
-            "显示 / 隐藏桌面歌词",
-            "锁定 / 解锁桌面歌词 (Ctrl+Shift+L)",
+            if visible { "隐藏桌面歌词" } else { "显示桌面歌词" },
+            if locked { "解锁桌面歌词" } else { "锁定桌面歌词" },
             "打开本地歌词目录",
             "退出 LrcStudio",
             "LrcStudio",
         ),
         "zh-Hant" => (
             "顯示主視窗",
-            "顯示 / 隱藏桌面歌詞",
-            "鎖定 / 解鎖桌面歌詞 (Ctrl+Shift+L)",
+            if visible { "隱藏桌面歌詞" } else { "顯示桌面歌詞" },
+            if locked { "解鎖桌面歌詞" } else { "鎖定桌面歌詞" },
             "開啟本機歌詞目錄",
             "結束 LrcStudio",
             "LrcStudio",
         ),
         "ja" => (
             "メイン画面を表示",
-            "デスクトップ歌詞の表示 / 非表示",
-            "クリックスルー切替 (Ctrl+Shift+L)",
+            if visible { "デスクトップ歌詞を非表示" } else { "デスクトップ歌詞を表示" },
+            if locked { "デスクトップ歌詞のロックを解除" } else { "デスクトップ歌詞をロック" },
             "歌詞フォルダを開く",
             "LrcStudio を終了",
             "LrcStudio",
         ),
         _ => (
             "Show Main Window",
-            "Show / Hide Desktop Lyrics",
-            "Toggle Click-Through Lock (Ctrl+Shift+L)",
+            if visible { "Hide Desktop Lyrics" } else { "Show Desktop Lyrics" },
+            if locked { "Unlock Desktop Lyrics" } else { "Lock Desktop Lyrics" },
             "Open Lyrics Folder",
             "Quit LrcStudio",
             "LrcStudio",
@@ -74,16 +76,45 @@ pub fn tray_labels(
     }
 }
 
-pub fn update_tray_menu_language(app: &AppHandle, lang: &str) {
+pub fn update_tray_menu(app: &AppHandle, settings: &AppSettings) {
     let Some(tray) = app.try_state::<TrayMenuState>() else {
         return;
     };
-    let (lbl_show, lbl_overlay, lbl_lock, lbl_dir, lbl_quit, _) = tray_labels(lang);
+    let (lbl_show, lbl_overlay, lbl_lock, lbl_dir, lbl_quit, _) = tray_labels(
+        &settings.language,
+        settings.overlay.visible,
+        settings.overlay.locked,
+    );
     let _ = tray.show_main.set_text(lbl_show);
     let _ = tray.toggle_overlay.set_text(lbl_overlay);
     let _ = tray.toggle_lock.set_text(lbl_lock);
     let _ = tray.open_dir.set_text(lbl_dir);
     let _ = tray.quit.set_text(lbl_quit);
+}
+
+#[cfg(test)]
+mod tray_menu_tests {
+    use super::tray_labels;
+
+    #[test]
+    fn tray_labels_describe_the_next_action_in_all_locales() {
+        for (lang, show, hide, lock, unlock) in [
+            ("zh-Hans", "显示桌面歌词", "隐藏桌面歌词", "锁定桌面歌词", "解锁桌面歌词"),
+            ("zh-Hant", "顯示桌面歌詞", "隱藏桌面歌詞", "鎖定桌面歌詞", "解鎖桌面歌詞"),
+            ("ja", "デスクトップ歌詞を表示", "デスクトップ歌詞を非表示", "デスクトップ歌詞をロック", "デスクトップ歌詞のロックを解除"),
+            ("en", "Show Desktop Lyrics", "Hide Desktop Lyrics", "Lock Desktop Lyrics", "Unlock Desktop Lyrics"),
+        ] {
+            for visible in [false, true] {
+                for locked in [false, true] {
+                    let labels = tray_labels(lang, visible, locked);
+                    assert_eq!(labels.1, if visible { hide } else { show });
+                    assert_eq!(labels.2, if locked { unlock } else { lock });
+                    assert!(!labels.1.contains("Ctrl+"));
+                    assert!(!labels.2.contains("Ctrl+"));
+                }
+            }
+        }
+    }
 }
 
 use crate::model::{AppSettings, LoadedSong, PlayerSnapshot, SongMeta};
@@ -382,9 +413,6 @@ pub fn start_settings_applier(app: AppHandle) {
                     apply_main_window_zoom(&app, &saved);
                     apply_main_window_title(&app, &saved);
                 }
-                if effects.language_changed {
-                    update_tray_menu_language(&app, &saved.language);
-                }
                 if effects.restore_overlay_geometry && saved.overlay.visible {
                     restore_overlay_geometry(&app, &saved);
                 }
@@ -404,6 +432,11 @@ pub fn start_settings_applier(app: AppHandle) {
                 }
                 if effects.apply_full || effects.apply_overlay_state {
                     apply_overlay_window_state(&app, &saved);
+                }
+                // Keep the tray's actions in the same ordered revision as the overlay,
+                // including changes from the shortcut, close button, and settings UI.
+                if effects.language_changed || effects.apply_full || effects.apply_overlay_state {
+                    update_tray_menu(&app, &saved);
                 }
                 if effects.emit_ui {
                     emit_ui(&app, "settings-updated", &saved);

@@ -230,7 +230,7 @@ pub fn run() {
             commands::watch_renderers(&handle);
 
             // 1. Restore saved main window zoom, title & overlay window position/size/state
-            let init_lang = {
+            let init_settings = {
                 let state = handle.state::<AppState>();
                 let current_settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if current_settings.auto_start {
@@ -251,7 +251,7 @@ pub fn run() {
                     let _ = main_win.set_focus();
                 }
 
-                current_settings.language.clone()
+                current_settings
             };
 
             // 2. Register global shortcut Ctrl+Shift+L for toggling overlay click-through lock
@@ -275,7 +275,11 @@ pub fn run() {
 
             // 3. Build System Tray (localized to configured or OS UI language)
             let (lbl_show, lbl_overlay, lbl_lock, lbl_dir, lbl_quit, lbl_tip) =
-                commands::tray_labels(&init_lang);
+                commands::tray_labels(
+                    &init_settings.language,
+                    init_settings.overlay.visible,
+                    init_settings.overlay.locked,
+                );
             let show_main = MenuItem::with_id(app, "show_main", lbl_show, true, None::<&str>)?;
             let toggle_overlay =
                 MenuItem::with_id(app, "toggle_overlay", lbl_overlay, true, None::<&str>)?;
