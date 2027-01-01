@@ -599,7 +599,7 @@ pub fn generate_line_romaji(line: &str, rubies: &[RubySpan]) -> String {
     let mut cursor = 0usize;
     let mut prev_ruby_end: Option<usize> = None;
     for r in &sorted {
-        if r.char_start < cursor || r.char_end > chars.len() {
+        if r.char_start < cursor || r.char_start >= r.char_end || r.char_end > chars.len() {
             continue;
         }
         if r.char_start > cursor {
@@ -800,4 +800,14 @@ fn custom_readings_do_not_split_compounds_and_romaji_only_is_transient() {
         detect_song_language(&crate::model::lrc::parse_lrc(&text).lines),
         DetectedLanguage::Chinese
     );
+}
+
+
+#[test]
+fn romaji_skips_malformed_ruby_ranges() {
+    let spans = [
+        RubySpan { char_start: usize::MAX, char_end: 1, base: "x".into(), reading: "あ".into() },
+        RubySpan { char_start: 1, char_end: 1, base: "".into(), reading: "あ".into() },
+    ];
+    assert_eq!(generate_line_romaji("かな", &spans), kana_to_romaji("かな"));
 }

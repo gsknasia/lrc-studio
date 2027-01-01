@@ -1,3 +1,5 @@
+mod async_guard;
+pub(crate) use async_guard::wait_while_current;
 mod lifecycle;
 pub use lifecycle::*;
 pub mod annotate;

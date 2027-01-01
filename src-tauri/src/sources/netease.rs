@@ -324,9 +324,7 @@ pub async fn fetch_lyrics(
         .unwrap_or("");
 
     let (mut lines, lyric_type, source_label, offset_ms) = if !yrc.trim().is_empty() {
-        crate::model::lrc::validate_native_lyric_input(yrc)?;
-        let parsed = parse_yrc_content(yrc);
-        crate::model::lrc::validate_native_lyric_lines(&parsed)?;
+        let parsed = parse_yrc_content_checked(yrc)?;
         let yrc_valid =
             !parsed.is_empty() && crate::model::lrc::has_valid_timeline(&parsed);
         if yrc_valid {
@@ -422,6 +420,18 @@ pub async fn fetch_lyrics(
 /// Parse NetEase YRC verbatim format:
 /// `[line_start,line_dur](word_start,word_dur,0)word(word_start,word_dur,0)word...`
 pub fn parse_yrc_content(content: &str) -> Vec<LyricLine> {
+    parse_yrc_content_inner(content, false).unwrap_or_default()
+}
+
+fn parse_yrc_content_checked(content: &str) -> Result<Vec<LyricLine>, String> {
+    crate::model::lrc::validate_native_lyric_input(content)?;
+    let lines = parse_yrc_content_inner(content, true)?;
+    crate::model::lrc::validate_native_lyric_lines(&lines)?;
+    Ok(lines)
+}
+
+fn parse_yrc_content_inner(content: &str, strict: bool) -> Result<Vec<LyricLine>, String> {
+    use crate::model::lrc::parse_native_timing;
     static LINE_RE: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"^\[(\d+),(\d+)\](.*)$").unwrap());
     static TOKEN_RE: std::sync::LazyLock<Regex> =
@@ -437,8 +447,7 @@ pub fn parse_yrc_content(content: &str) -> Vec<LyricLine> {
         let Some(caps) = LINE_RE.captures(trimmed) else {
             continue;
         };
-        let start_ms: u64 = caps[1].parse().unwrap_or(0);
-        let duration_ms: u64 = caps[2].parse().unwrap_or(0);
+        let (start_ms, duration_ms) = parse_native_timing(&caps[1], &caps[2], 0, strict)?;
         let body = &caps[3];
 
         let mut words = Vec::new();
@@ -447,8 +456,7 @@ pub fn parse_yrc_content(content: &str) -> Vec<LyricLine> {
 
         let mut markers = TOKEN_RE.captures_iter(body).peekable();
         while let Some(wcap) = markers.next() {
-            let w_start: u64 = wcap[1].parse().unwrap_or(start_ms);
-            let w_dur: u64 = wcap[2].parse().unwrap_or(0);
+            let (w_start, w_dur) = parse_native_timing(&wcap[1], &wcap[2], start_ms, strict)?;
             let end = markers.peek().and_then(|c| c.get(0)).map_or(body.len(), |m| m.start());
             let seg = &body[wcap.get(0).unwrap().end()..end];
             if seg.is_empty() {
@@ -487,7 +495,7 @@ pub fn parse_yrc_content(content: &str) -> Vec<LyricLine> {
     for (i, line) in lines.iter_mut().enumerate() {
         line.index = i;
     }
-    lines
+    Ok(lines)
 }
 
 #[test]
@@ -499,4 +507,12 @@ fn parenthesized_yrc_and_blank_enhanced_companions() {
     for path in ["/null","/empty","/missing"] {
         assert_eq!(companion(&val, path, "/ok"), "fallback");
     }
+}
+
+
+#[test]
+fn native_yrc_rejects_numeric_overflow_without_zeroing() {
+    assert!(parse_yrc_content_checked("[18446744073709551616,100](1,100,0)a").is_err());
+    assert!(parse_yrc_content_checked("[1,100](1,18446744073709551616,0)a").is_err());
+    assert_eq!(parse_yrc_content_checked("[1,100](1,100,0)a").unwrap()[0].start_ms, 1);
 }

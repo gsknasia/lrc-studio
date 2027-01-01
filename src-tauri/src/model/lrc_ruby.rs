@@ -140,7 +140,7 @@ fn parse_ruby_companion_lrc_inner(
     strict_limits: bool,
 ) -> Result<Vec<(u64, String)>, String> {
     static LEADING_TS_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap()
+        Regex::new(r"^\[(\d{1,12}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap()
     });
     if input.len() > MAX_LYRIC_FILE_BYTES {
         if strict_limits {
@@ -180,6 +180,7 @@ fn parse_ruby_companion_lrc_inner(
                 break;
             }
             let Some(ms) = parse_timestamp_str(&caps[1]) else {
+                if strict_limits { return Err("注音时间戳超出安全范围".into()); }
                 break;
             };
             timestamps.push(ms);
@@ -212,7 +213,7 @@ pub fn patch_single_line_ruby_lrc(
     line_index: usize,
 ) -> String {
     static LEADING_TS_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap()
+        Regex::new(r"^\[(\d{1,12}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap()
     });
     let Some(existing) = existing_ruby_lrc.filter(|s| !s.trim().is_empty()) else {
         return serialize_ruby_lrc(lines);

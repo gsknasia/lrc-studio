@@ -263,3 +263,21 @@ fn mixed_timeline_reports_untimed_lines_without_silently_hiding_them() {
     assert_eq!(parsed.lines[0].text, "Second line");
     assert_eq!(parsed.untimed_lines, vec!["Third untimed line".to_string()]);
 }
+
+#[test]
+fn timestamps_roundtrip_long_minutes_and_reject_overflow() {
+    use super::{format_timestamp, format_timestamp_ms, parse_timestamp_str, MAX_TIMESTAMP_MS};
+    assert_eq!(parse_timestamp_str("1000:01.123"), Some(60_001_123));
+    assert_eq!(parse_timestamp_str(&format_timestamp_ms(MAX_TIMESTAMP_MS)), Some(MAX_TIMESTAMP_MS));
+    assert!(parse_timestamp_str("18446744073709551615:59.999").is_none());
+    assert!(parse_timestamp_str("999999999999:00.000").is_none());
+    assert!(!format_timestamp(u64::MAX).is_empty());
+    assert!(parse_lrc_checked("[999999999999:00.000]bad").is_err());
+    assert!(parse_lrc_checked("[00:01.000]<999999999999:00.000>bad").is_err());
+    assert!(parse_companion_lrc_checked("[999999999999:00.000]bad").is_err());
+    let parsed = parse_lrc_checked("[1000:01.123]long session").unwrap();
+    assert_eq!(parsed.lines[0].start_ms, 60_001_123);
+    assert!(crate::sources::qqmusic::parse_qrc_content_checked(
+        "[18446744073709551615,10]bad(18446744073709551615,10)"
+    ).is_err());
+}

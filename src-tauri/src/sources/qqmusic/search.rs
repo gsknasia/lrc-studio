@@ -343,19 +343,28 @@ async fn search_inner(
                     fallback_queries.push(trimmed.to_string());
                 }
             }
-            let mut futs = Vec::new();
-            for fq in fallback_queries.into_iter().take(3) {
+            // Keep tasks owned by this search so cancellation never detaches HTTP work.
+            // Collect by original query order to preserve first-hit deduplication.
+            let mut tasks = tokio::task::JoinSet::new();
+            for (index, fq) in fallback_queries.into_iter().take(3).enumerate() {
                 let c = client.clone();
                 let et = expected_title.to_string();
                 let ea = expected_artist.to_string();
                 let eal = expected_album.to_string();
-                futs.push(tokio::spawn(async move {
-                    search_via_smartbox(&c, &fq, &et, &ea, &eal, expected_duration_ms)
-                        .await
-                }));
+                tasks.spawn(async move {
+                    (index, search_via_smartbox(&c, &fq, &et, &ea, &eal, expected_duration_ms).await)
+                });
             }
-            for h in futs {
-                attempts.record(h.await.unwrap_or_else(|err| Err(err.to_string())), &mut results);
+            let mut completed = Vec::new();
+            while let Some(result) = tasks.join_next().await {
+                match result {
+                    Ok(item) => completed.push(item),
+                    Err(err) => attempts.record(Err(err.to_string()), &mut results),
+                }
+            }
+            completed.sort_by_key(|(index, _)| *index);
+            for (_, result) in completed {
+                attempts.record(result, &mut results);
             }
         }
 
@@ -405,18 +414,15 @@ async fn search_inner(
         }
     }
 
-    let mut handles = Vec::with_capacity(enrich_indices.len());
+    let mut details = tokio::task::JoinSet::new();
     for &idx in &enrich_indices {
         let c = client.clone();
         let sid = results[idx].source_id.clone();
-        handles.push((
-            idx,
-            tokio::spawn(async move { fetch_song_detail(&c, &sid).await }),
-        ));
+        details.spawn(async move { (idx, fetch_song_detail(&c, &sid).await) });
     }
 
-    for (idx, h) in handles {
-        if let Ok(Ok((al, dur, singers, cover_url))) = h.await {
+    while let Some(result) = details.join_next().await {
+        if let Ok((idx, Ok((al, dur, singers, cover_url)))) = result {
             if let Some(cand) = results.get_mut(idx) {
                 if !al.is_empty() {
                     cand.album = al;

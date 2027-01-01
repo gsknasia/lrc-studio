@@ -104,7 +104,7 @@ pub fn looks_like_qrc(content: &str) -> bool {
 
 pub fn parse_qrc_content_checked(content: &str) -> Result<Vec<LyricLine>, String> {
     crate::model::lrc::validate_native_lyric_input(content)?;
-    let lines = parse_qrc_content(content);
+    let lines = parse_qrc_content_inner(content, true)?;
     crate::model::lrc::validate_native_lyric_lines(&lines)?;
     Ok(lines)
 }
@@ -112,6 +112,11 @@ pub fn parse_qrc_content_checked(content: &str) -> Result<Vec<LyricLine>, String
 /// Parse QQ Music QRC content format:
 /// `[line_start_ms,line_dur_ms]字(word_start_ms,word_dur_ms)词(word_start_ms,word_dur_ms)...`
 pub fn parse_qrc_content(content: &str) -> Vec<LyricLine> {
+    parse_qrc_content_inner(content, false).unwrap_or_default()
+}
+
+fn parse_qrc_content_inner(content: &str, strict: bool) -> Result<Vec<LyricLine>, String> {
+    use crate::model::lrc::parse_native_timing;
     static LINE_RE: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"^\[(\d+),(\d+)\](.*)$").unwrap());
     static WORD_RE: std::sync::LazyLock<Regex> =
@@ -123,8 +128,7 @@ pub fn parse_qrc_content(content: &str) -> Vec<LyricLine> {
         let Some(caps) = LINE_RE.captures(trimmed) else {
             continue;
         };
-        let start_ms: u64 = caps[1].parse().unwrap_or(0);
-        let duration_ms: u64 = caps[2].parse().unwrap_or(0);
+        let (start_ms, duration_ms) = parse_native_timing(&caps[1], &caps[2], 0, strict)?;
         let body = &caps[3];
 
         let mut words = Vec::new();
@@ -135,8 +139,7 @@ pub fn parse_qrc_content(content: &str) -> Vec<LyricLine> {
         for wcap in WORD_RE.captures_iter(body) {
             consumed = wcap.get(0).unwrap().end();
             let seg = &wcap[1];
-            let w_start: u64 = wcap[2].parse().unwrap_or(start_ms);
-            let w_dur: u64 = wcap[3].parse().unwrap_or(0);
+            let (w_start, w_dur) = parse_native_timing(&wcap[2], &wcap[3], start_ms, strict)?;
             if seg.is_empty() {
                 continue;
             }
@@ -196,7 +199,7 @@ pub fn parse_qrc_content(content: &str) -> Vec<LyricLine> {
     for (i, line) in lines.iter_mut().enumerate() {
         line.index = i;
     }
-    lines
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -300,4 +303,12 @@ mod tests {
             "[0,1000]Hello(0,500)"
         );
     }
+}
+
+
+#[test]
+fn native_qrc_rejects_numeric_overflow_without_zeroing() {
+    assert!(parse_qrc_content_checked("[18446744073709551616,100]a(1,100)").is_err());
+    assert!(parse_qrc_content_checked("[1,100]a(1,18446744073709551616)").is_err());
+    assert_eq!(parse_qrc_content_checked("[1,100]a(1,100)").unwrap()[0].start_ms, 1);
 }

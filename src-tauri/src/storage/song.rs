@@ -345,7 +345,7 @@ pub fn save_song_bundle(
 pub enum SaveMode<'a> {
     Manual,
     Search { trans: bool, roma: bool, ruby: bool, current: &'a dyn Fn() -> bool },
-    Import { trans: bool, roma: bool },
+    Import { trans: bool, roma: bool, current: &'a dyn Fn() -> bool },
     Auto(&'a dyn Fn() -> bool),
 }
 
@@ -357,20 +357,28 @@ pub fn save_bundle(
 ) -> Result<PathBuf, String> {
     let (replace_trans, replace_roma, replace_ruby) = match &mode {
         SaveMode::Search { trans, roma, ruby, .. } => (*trans, *roma, *ruby),
-        SaveMode::Import { trans, roma } => (*trans, *roma, false),
+        SaveMode::Import { trans, roma, .. } => (*trans, *roma, false),
         _ => (false, false, false),
     };
+    let current = match &mode {
+        SaveMode::Manual => None,
+        SaveMode::Auto(current) | SaveMode::Search { current, .. } | SaveMode::Import { current, .. } => Some(*current),
+    };
+    let check_current = || {
+        if current.is_some_and(|guard| !guard()) {
+            Err("Track or library changed".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    check_current()?;
     fs::create_dir_all(lyrics_dir).map_err(|e| e.to_string())?;
     ensure_numbered_folders_once(lyrics_dir);
     if lines.is_empty() {
         return Err("No lyric lines".into());
     }
     let allocation = transaction::ALLOCATOR.lock().unwrap_or_else(|e| e.into_inner());
-    if let SaveMode::Auto(current) | SaveMode::Search { current, .. } = mode {
-        if !current() {
-            return Err("Track changed".into());
-        }
-    }
+    check_current()?;
 
     // Reuse existing numbered folder ONLY if this exact recording is already in the local library!
     let existing = matching_recording_folder(lyrics_dir, meta)?;
@@ -494,11 +502,7 @@ pub fn save_bundle(
         .iter()
         .map(|(path, text)| (path.clone(), text.as_bytes()))
         .collect();
-    if let SaveMode::Auto(current) | SaveMode::Search { current, .. } = mode {
-        if !current() {
-            return Err("Track changed".into());
-        }
-    }
+    check_current()?;
     commit_folder(&folder, new_folder, &files)?;
     drop(guard);
     drop(allocation);

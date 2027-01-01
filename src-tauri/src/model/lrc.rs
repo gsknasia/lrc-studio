@@ -1,13 +1,19 @@
-use std::collections::{BTreeMap, VecDeque};
-
 use regex::Regex;
 
 use super::{LyricLine, LyricType, RubyValidationStatus, SongMeta, WordSpan};
 
+#[path = "lrc_companion.rs"]
+mod lrc_companion;
+#[path = "lrc_quality.rs"]
+mod lrc_quality;
+pub use lrc_companion::*;
+pub use lrc_quality::*;
+use lrc_companion::match_rows;
+
 /// Format milliseconds as `mm:ss.xx` (hundredths of a second, standard LRC precision).
 /// Uses rounding to nearest 10ms so timestamps stay clean and accurate.
 pub fn format_timestamp(ms: u64) -> String {
-    let total_cs = (ms + 5) / 10;
+    let total_cs = ms / 10 + u64::from(ms % 10 >= 5);
     let cs = total_cs % 100;
     let total_sec = total_cs / 100;
     let sec = total_sec % 60;
@@ -41,7 +47,10 @@ pub fn parse_timestamp_str(s: &str) -> Option<u64> {
     };
 
     let sec: u64 = sec_str.parse().ok()?;
-    Some(min * 60_000 + sec * 1000 + frac_ms)
+    let ms = min.checked_mul(60_000)?
+        .checked_add(sec.checked_mul(1000)?)?
+        .checked_add(frac_ms)?;
+    (ms <= MAX_TIMESTAMP_MS).then_some(ms)
 }
 
 fn parse_frac_ms(frac: &str) -> Option<u64> {
@@ -53,6 +62,9 @@ fn parse_frac_ms(frac: &str) -> Option<u64> {
         _ => digits[..3].parse::<u64>().ok(),
     }
 }
+
+// JSON and the React timeline must represent every accepted millisecond exactly.
+pub(crate) const MAX_TIMESTAMP_MS: u64 = (1u64 << 53) - 1;
 
 pub const MAX_LYRIC_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LRC_LINE_BYTES: usize = 32 * 1024;
@@ -72,44 +84,38 @@ pub(crate) fn validate_native_lyric_input(input: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn valid_timeline_span(start: u64, duration: u64) -> bool {
+    start.checked_add(duration).is_some_and(|end| end <= MAX_TIMESTAMP_MS)
+}
+
+/// Native QRC/YRC numbers are unbounded decimal strings on input. Reject overflow
+/// rather than turning an invalid timestamp into zero and silently corrupting timing.
+pub(crate) fn parse_native_timing(start: &str, duration: &str, fallback: u64, strict: bool) -> Result<(u64, u64), String> {
+    let start_ms = start.parse::<u64>();
+    let duration_ms = duration.parse::<u64>();
+    if !strict {
+        return Ok((start_ms.unwrap_or(fallback), duration_ms.unwrap_or(0)));
+    }
+    let start_ms = start_ms.map_err(|_| "Invalid native lyric timestamp")?;
+    let duration_ms = duration_ms.map_err(|_| "Invalid native lyric duration")?;
+    if !valid_timeline_span(start_ms, duration_ms) {
+        return Err("Native lyric timestamp exceeds safe range".into());
+    }
+    Ok((start_ms, duration_ms))
+}
+
 pub(crate) fn validate_native_lyric_lines(lines: &[LyricLine]) -> Result<(), String> {
     if lines.len() > MAX_LRC_TOTAL_LINES
         || lines.iter().map(|line| line.words.len()).sum::<usize>() > MAX_LRC_TOTAL_WORD_SPANS
         || lines.iter().map(|line| line.text.len()).sum::<usize>() > MAX_LRC_EXPANDED_BYTES
+        || lines.iter().any(|line| {
+            !valid_timeline_span(line.start_ms, line.duration_ms.unwrap_or_default())
+                || line.words.iter().any(|word| !valid_timeline_span(word.start_ms, word.duration_ms))
+        })
     {
         return Err("Parsed lyric exceeds safe limits".into());
     }
     Ok(())
-}
-
-/// Map a timestamp from a companion file's `[offset]` coordinate space onto the primary lyric's
-/// `[offset]` coordinate space (`displayed_position = wall_clock + embedded_offset`).
-pub fn adjust_companion_timestamp(
-    time: u64,
-    companion_offset: Option<i64>,
-    target_offset: Option<i64>,
-) -> Option<u64> {
-    let adjusted = time as i128 - companion_offset.unwrap_or_default() as i128
-        + target_offset.unwrap_or_default() as i128;
-    u64::try_from(adjusted).ok()
-}
-
-pub fn map_companion_pairs_offset(
-    pairs: Vec<(u64, String)>,
-    companion_offset: Option<i64>,
-    target_offset: Option<i64>,
-) -> Vec<(u64, String)> {
-    // Untagged companions (including older LrcStudio-generated files) are
-    // already expressed on the primary timeline. An explicit zero is independent.
-    if companion_offset.is_none() || companion_offset == target_offset {
-        return pairs;
-    }
-    pairs
-        .into_iter()
-        .filter_map(|(ts, text)| {
-            adjust_companion_timestamp(ts, companion_offset, target_offset).map(|mapped| (mapped, text))
-        })
-        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -123,66 +129,6 @@ pub struct ParsedLrc {
     pub lines: Vec<LyricLine>,
     /// Non-empty, non-comment untimed lines encountered inside a file that also has timestamps.
     pub untimed_lines: Vec<String>,
-}
-
-/// Detect NetEase Cloud Music inline JSON credit metadata lines, e.g.:
-/// `{"t":-1,"c":[{"tx":"作詞: "},{"tx":"アメリカ民謡研究会"}]}`
-/// `{"c":[{"tx":"编曲: "},{"tx":"Veylak","li":"http://..."}]}`
-pub fn is_netease_json_meta_line(line: &str) -> bool {
-    let t = line.trim();
-    t.starts_with('{') && t.ends_with('}') && (t.contains("\"tx\"") || t.contains("\"c\":"))
-}
-
-/// Detect credit/metadata-only lyric lines such as `作词 : XXX`, `作曲: YYY`, `编曲: ZZZ`,
-/// `Lyrics by ...`, etc., so tracks containing ONLY composer/lyricist credits are never
-/// mistaken for real lyrics.
-pub fn is_credit_or_meta_line(text: &str) -> bool {
-    let t = text.trim();
-    if t.is_empty() {
-        return true;
-    }
-    if is_netease_json_meta_line(t) {
-        return true;
-    }
-    let lower = t.to_lowercase();
-    const CJK_PREFIXES: &[&str] = &[
-        "作词", "作詞", "作曲", "编曲", "編曲", "制作人", "製作人", "混音", "母带", "母帶",
-        "录音", "錄音", "和声", "和聲", "演唱", "原唱", "翻唱", "监制", "監製", "出品",
-        "词曲", "詞曲", "填词", "填詞", "谱曲", "譜曲", "编剧", "统筹", "統籌", "策划",
-        "策劃", "文案", "美工", "曲绘", "曲繪", "调校", "調校", "调教", "調教", "pv",
-    ];
-    for p in CJK_PREFIXES {
-        if let Some(rest) = lower.strip_prefix(p) {
-            let r = rest.trim_start();
-            if r.starts_with(':') || r.starts_with('：') || r.starts_with('/') || r.starts_with('·') || r.starts_with('-') {
-                return true;
-            }
-        }
-    }
-    // Single-char CJK credit labels (`词：xxx`, `曲：xxx`)
-    for p in ["词", "詞", "曲", "唱"] {
-        if let Some(rest) = t.strip_prefix(p) {
-            let r = rest.trim_start();
-            if r.starts_with(':') || r.starts_with('：') {
-                return true;
-            }
-        }
-    }
-    // English credit lines (`Lyrics: ...`, `Composer: ...`, `Arranged by ...`, `Vocal: ...`)
-    const EN_PREFIXES: &[&str] = &[
-        "lyrics", "lyricist", "composed", "composer", "music", "arranged", "arranger",
-        "arrangement", "producer", "produced", "vocal", "vocals", "mixing", "mixed",
-        "mastering", "mastered", "recorded", "guitar", "bass", "drums", "piano", "synth",
-    ];
-    for p in EN_PREFIXES {
-        if let Some(rest) = lower.strip_prefix(p) {
-            let r = rest.trim_start();
-            if r.starts_with(':') || r.starts_with('：') || r.starts_with("by ") {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 const MAX_EMBEDDED_OFFSET_MS: i64 = 60_000;
@@ -212,9 +158,9 @@ pub fn parse_lrc_checked(input: &str) -> Result<ParsedLrc, String> {
 
 fn parse_lrc_inner(input: &str, strict_limits: bool) -> Result<ParsedLrc, String> {
     static TS_RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap());
+        std::sync::LazyLock::new(|| Regex::new(r"\[(\d{1,12}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap());
     static WORD_RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"<(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)>").unwrap());
+        std::sync::LazyLock::new(|| Regex::new(r"<(\d{1,12}:\d{2}(?:[.:]\d{1,3})?)>").unwrap());
     static TAG_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"(?i)^\[(ti|ar|al|by|offset)\s*:(.*)\]$").unwrap()
     });
@@ -288,6 +234,10 @@ fn parse_lrc_inner(input: &str, strict_limits: bool) -> Result<ParsedLrc, String
                 if let Some(caps) = ts_re.captures(m.as_str()) {
                     if let Some(ms) = parse_timestamp_str(&caps[1]) {
                         timestamps.push(ms);
+                    } else if strict_limits {
+                        return Err("歌词时间戳超出安全范围".into());
+                    } else {
+                        break;
                     }
                 }
                 content_start = m.end();
@@ -311,6 +261,11 @@ fn parse_lrc_inner(input: &str, strict_limits: bool) -> Result<ParsedLrc, String
         }
 
         let body = &line[content_start..];
+        if strict_limits && word_re.find_iter(body).any(|m|
+            parse_timestamp_str(&body[m.start() + 1..m.end() - 1]).is_none()
+        ) {
+            return Err("逐字歌词时间戳超出安全范围".into());
+        }
         let (plain_text, words) = parse_elrc_body(body, &word_re, timestamps[0]);
         if !words.is_empty() {
             any_verbatim = true;
@@ -463,6 +418,9 @@ fn parse_lrc_inner(input: &str, strict_limits: bool) -> Result<ParsedLrc, String
     } else {
         LyricType::Line
     });
+    if strict_limits {
+        validate_native_lyric_lines(&lines)?;
+    }
     result.lines = lines;
     Ok(result)
 }
@@ -537,98 +495,6 @@ fn parse_elrc_body(body: &str, word_re: &Regex, line_ms: u64) -> (String, Vec<Wo
     (plain, words)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LyricQualityIssue {
-    Ok,
-    Empty,
-    InstrumentalPlaceholder,
-    CreditsOnly,
-    UnsyncedZeroTimestamps,
-}
-
-impl LyricQualityIssue {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Empty => "empty",
-            Self::InstrumentalPlaceholder => "instrumental",
-            Self::CreditsOnly => "credits_only",
-            Self::UnsyncedZeroTimestamps => "unsynced",
-        }
-    }
-}
-
-/// Classify lyric quality to catch:
-/// - empty or JSON-only NetEase responses
-/// - pure-instrumental notices
-/// - credits-only files (e.g. only `作词 / 作曲 / 编曲` lines, even with non-zero timestamps!)
-/// - unsynced plain-text or `[00:00.00]` pseudo-LRC files
-pub fn classify_lyric_quality(lines: &[LyricLine], lyric_type: LyricType) -> LyricQualityIssue {
-    if lines.is_empty() {
-        return LyricQualityIssue::Empty;
-    }
-    if is_instrumental_placeholder(lines) {
-        return LyricQualityIssue::InstrumentalPlaceholder;
-    }
-
-    let content_lines: Vec<&LyricLine> = lines
-        .iter()
-        .filter(|l| !l.text.trim().is_empty() && !is_credit_or_meta_line(&l.text))
-        .collect();
-
-    if content_lines.is_empty() || (content_lines.len() == 1 && lines.len() <= 5) {
-        return LyricQualityIssue::CreditsOnly;
-    }
-
-    if lyric_type == LyricType::Plain {
-        return LyricQualityIssue::UnsyncedZeroTimestamps;
-    }
-
-    let mut distinct_nonzero = std::collections::HashSet::new();
-    let mut nonzero_count = 0usize;
-    let mut max_ms = 0u64;
-    for l in &content_lines {
-        if l.start_ms > 0 {
-            nonzero_count += 1;
-            distinct_nonzero.insert(l.start_ms);
-            if l.start_ms > max_ms {
-                max_ms = l.start_ms;
-            }
-        }
-    }
-
-    // Must have multiple distinct non-zero timestamps on actual lyric lines spanning >= 5 seconds
-    if distinct_nonzero.len() < 3 || max_ms < 5000 {
-        return LyricQualityIssue::UnsyncedZeroTimestamps;
-    }
-    // Guard against files where most lines are stamped `[00:00.00]`
-    if content_lines.len() >= 5 && (nonzero_count * 100 / content_lines.len()) < 50 {
-        return LyricQualityIssue::UnsyncedZeroTimestamps;
-    }
-    LyricQualityIssue::Ok
-}
-
-/// Check whether parsed lyric lines have a real, usable playback timeline and actual song lyrics.
-/// Catches QQ/NetEase `[00:00.00]` unsynced pseudo-LRC, plain text, credits-only metadata,
-/// and pure-instrumental placeholder notices.
-pub fn has_valid_timeline(lines: &[LyricLine]) -> bool {
-    classify_lyric_quality(lines, LyricType::Line) == LyricQualityIssue::Ok
-}
-
-pub fn is_instrumental_placeholder(lines: &[LyricLine]) -> bool {
-    if lines.len() <= 3 {
-        let joined: String = lines.iter().map(|l| l.text.as_str()).collect();
-        if joined.contains("纯音乐，请欣赏")
-            || joined.contains("没有填词的纯音乐")
-            || joined.contains("此歌曲为没有填词")
-            || joined.contains("暂无歌词")
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Serialize `LyricLine`s into standard LRC or Enhanced LRC (when word spans exist).
 pub fn serialize_elrc(meta: &SongMeta, lines: &[LyricLine]) -> String {
     let sanitize_tag = |s: &str| s.replace(['\r', '\n'], " ");
@@ -685,186 +551,6 @@ pub fn serialize_elrc(meta: &SongMeta, lines: &[LyricLine]) -> String {
     }
 
     out
-}
-
-/// Serialize a clean line-level companion `.lrc` (`trans.lrc` or `roma.lrc`) —
-/// free of inline `<...>` word tags so AI tools can edit/translate without corrupting verbatim timings!
-pub fn serialize_companion_lrc<F>(header_comment: &str, lines: &[LyricLine], extract: F) -> String
-where
-    F: Fn(&LyricLine) -> Option<&str>,
-{
-    let mut out = String::new();
-    if !header_comment.is_empty() {
-        for cline in header_comment.lines() {
-            out.push_str("# ");
-            out.push_str(cline);
-            out.push('\n');
-        }
-    }
-    for line in lines {
-        if let Some(val) = extract(line) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                out.push('[');
-                out.push_str(&format_timestamp_ms(line.start_ms));
-                out.push(']');
-                out.push_str(trimmed);
-                out.push('\n');
-            }
-        }
-    }
-    out
-}
-
-/// Parse a simple `[mm:ss.xx]text` companion file into `(timestamp_ms, text)` pairs.
-pub fn parse_companion_lrc(input: &str) -> Vec<(u64, String)> {
-    parse_companion_lrc_inner(input, false).unwrap_or_default()
-}
-
-/// Bounded companion parser that rejects pathological multi-timestamp / oversized inputs.
-pub fn parse_companion_lrc_checked(input: &str) -> Result<Vec<(u64, String)>, String> {
-    parse_companion_lrc_inner(input, true)
-}
-
-/// Parse a companion file and map its own `[offset:ms]` into the primary lyric's timestamp space.
-pub fn parse_companion_lrc_for_target(
-    input: &str,
-    target_offset: Option<i64>,
-) -> Result<Vec<(u64, String)>, String> {
-    let companion_offset = extract_lrc_offset_ms(input);
-    let pairs = parse_companion_lrc_checked(input)?;
-    Ok(map_companion_pairs_offset(pairs, companion_offset, target_offset))
-}
-
-fn parse_companion_lrc_inner(input: &str, strict_limits: bool) -> Result<Vec<(u64, String)>, String> {
-    static TS_RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"^\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap());
-    if input.len() > MAX_LYRIC_FILE_BYTES {
-        if strict_limits {
-            return Err("附属歌词文件超出 4 MiB 上限".into());
-        }
-        return Ok(Vec::new());
-    }
-    let input = input.trim_start_matches('\u{feff}');
-    let ts_re = &*TS_RE;
-    let mut pairs = Vec::new();
-    let mut expanded_bytes: usize = 0;
-    for raw in input.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || is_netease_json_meta_line(line) {
-            continue;
-        }
-        if line.len() > MAX_LRC_LINE_BYTES {
-            if strict_limits {
-                return Err(format!(
-                    "附属文件单行长度超出上限（{} > {} 字节）",
-                    line.len(),
-                    MAX_LRC_LINE_BYTES
-                ));
-            }
-            continue;
-        }
-        let mut rest = line;
-        let mut times = Vec::new();
-        while let Some(caps) = ts_re.captures(rest) {
-            if times.len() >= MAX_LRC_TIMESTAMPS_PER_LINE {
-                if strict_limits {
-                    return Err(format!(
-                        "附属文件单行时间戳数量超出上限（最多 {} 个）",
-                        MAX_LRC_TIMESTAMPS_PER_LINE
-                    ));
-                }
-                break;
-            }
-            if let Some(ms) = parse_timestamp_str(&caps[1]) { times.push(ms); }
-            rest = &rest[caps.get(0).unwrap().end()..];
-        }
-        let text = rest.trim();
-        if !text.is_empty() && !times.is_empty() {
-            let add_bytes = expanded_bytes.saturating_add(text.len().saturating_mul(times.len()));
-            let add_lines = pairs.len().saturating_add(times.len());
-            if add_bytes > MAX_LRC_EXPANDED_BYTES || add_lines > MAX_LRC_TOTAL_LINES {
-                if strict_limits {
-                    return Err("附属歌词展开后超出安全内存上限".into());
-                }
-                break;
-            }
-            expanded_bytes = add_bytes;
-            pairs.extend(times.into_iter().map(|ms| (ms, text.to_owned())));
-        }
-    }
-    Ok(pairs)
-}
-
-// Reserve exact matches before looking at neighboring timestamps. Equal distances
-// prefer the earlier input row, including duplicate timestamps.
-fn match_rows(
-    lines: &[LyricLine],
-    pairs: &[(u64, String)],
-    skip_fuzzy: impl Fn(&LyricLine) -> bool,
-) -> Vec<Option<usize>> {
-    let mut by_time: BTreeMap<u64, VecDeque<usize>> = BTreeMap::new();
-    for (i, (ts, _)) in pairs.iter().enumerate() {
-        by_time.entry(*ts).or_default().push_back(i);
-    }
-    let mut result = vec![None; lines.len()];
-    for exact in [true, false] {
-        for (row, line) in lines.iter().enumerate() {
-            if result[row].is_some() || line.text.trim().is_empty() || (!exact && skip_fuzzy(line))
-            {
-                continue;
-            }
-            let t = line.start_ms;
-            let timestamp = if exact {
-                Some(t)
-            } else {
-                by_time
-                    .range(..=t)
-                    .next_back()
-                    .into_iter()
-                    .chain(by_time.range(t..).next())
-                    .min_by_key(|(ts, queue)| (t.abs_diff(**ts), queue[0]))
-                    .map(|(&ts, _)| ts)
-                    .filter(|ts| t.abs_diff(*ts) <= 150)
-            };
-            if let Some(ts) = timestamp {
-                if let Some(queue) = by_time.get_mut(&ts) {
-                    result[row] = queue.pop_front();
-                    if queue.is_empty() {
-                        by_time.remove(&ts);
-                    }
-                }
-            }
-        }
-    }
-    result
-}
-
-pub fn merge_companion_lines(
-    lines: &mut [LyricLine],
-    pairs: &[(u64, String)],
-    is_translation: bool,
-) -> usize {
-    let matches = match_rows(lines, pairs, |line| {
-        if is_translation {
-            line.translation.is_some()
-        } else {
-            line.romaji.is_some()
-        }
-    });
-    let mut count = 0;
-    for (line, index) in lines.iter_mut().zip(matches) {
-        if let Some(i) = index {
-            let field = if is_translation {
-                &mut line.translation
-            } else {
-                &mut line.romaji
-            };
-            *field = Some(pairs[i].1.clone());
-            count += 1;
-        }
-    }
-    count
 }
 
 #[path = "lrc_ruby.rs"]

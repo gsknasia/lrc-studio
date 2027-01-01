@@ -1,24 +1,16 @@
 import { ActionButton } from "./controls/ActionButton";
 import React, { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import {
-  AlertTriangle,
-  Check,
-  Eye,
-  EyeOff,
   Image as ImageIcon,
   LoaderCircle,
   Music2,
   RotateCcw,
-  Save,
   Search,
-  X,
   ZoomIn,
 } from "lucide-react";
 
 import { fmt, type Messages } from "../../shared/i18n";
-import { formatTimeClock } from "../../shared/lyricRender";
 import type {
   CachedCoverPayload,
   CoverResolutionInfo,
@@ -27,12 +19,15 @@ import type {
   PlayerSnapshot,
   SearchCandidate,
 } from "../../shared/types";
-import { canonicalCoverAssetKey, highResCover } from "../hooks/coverSelection";
+import { canonicalCoverAssetKey } from "../hooks/coverSelection";
 import type { CoverInfo } from "../hooks/useCoverArt";
 import { buildCleanSearchBoxText } from "../utils/playerHelpers";
 
-const defaults = { replaceTrans: false, replaceRoma: false, replaceRuby: false };
-export type SearchOverrides = typeof defaults;
+import { LyricsSearchPanel, DEFAULT_SEARCH_OVERRIDES as defaults, type SearchOverrides } from "./search/LyricsSearchPanel";
+import { CoverCandidateGrid } from "./search/CoverCandidateGrid";
+import { CoverLightbox, type CoverLightboxData } from "./search/CoverLightbox";
+
+export type { SearchOverrides } from "./search/LyricsSearchPanel";
 
 interface SearchTabProps {
   searchQuery: string;
@@ -89,22 +84,13 @@ export const SearchTab: React.FC<SearchTabProps> = ({
   const [coverResMap, setCoverResMap] = useState<Record<string, CoverResolutionInfo>>({});
   const [applyingCoverUrl, setApplyingCoverUrl] = useState<string | null>(null);
   const [resettingCover, setResettingCover] = useState(false);
-  const [lightbox, setLightbox] = useState<{
-    src: string;
-    fallbackSrc?: string;
-    title: string;
-    subtitle: string;
-    sourceLabel: string;
-    width: number;
-    height: number;
-    loaded?: boolean;
-    candidate?: CoverSearchCandidate;
-  } | null>(null);
+  const [lightbox, setLightbox] = useState<CoverLightboxData | null>(null);
   const [lightboxClosing, setLightboxClosing] = useState(false);
   const lightboxCloseTimer = useRef<number | null>(null);
   const lightboxCloseBtnRef = useRef<HTMLButtonElement | null>(null);
   const lightboxImgRef = useRef<HTMLImageElement | null>(null);
   const coverSearchRev = useRef(0);
+  const coverMutationInFlight = useRef(false);
 
   const clearLightboxTimer = () => {
     if (lightboxCloseTimer.current !== null) {
@@ -113,16 +99,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
     }
   };
 
-  const openLightbox = (next: {
-    src: string;
-    fallbackSrc?: string;
-    title: string;
-    subtitle: string;
-    sourceLabel: string;
-    width: number;
-    height: number;
-    candidate?: CoverSearchCandidate;
-  }) => {
+  const openLightbox = (next: CoverLightboxData) => {
     clearLightboxTimer();
     setLightboxClosing(false);
     setLightbox((prev) => ({
@@ -225,11 +202,12 @@ export const SearchTab: React.FC<SearchTabProps> = ({
   };
 
   const handlePickCover = async (cand: CoverSearchCandidate) => {
-    if (applyingCoverUrl) return;
+    if (coverMutationInFlight.current) return;
     if (!canBindCover) {
       onShowToast(t.coverNeedPlayingTrack);
       return;
     }
+    coverMutationInFlight.current = true;
     setApplyingCoverUrl(cand.cover_url);
     try {
       const saved = await onApplyManualCover(cand.cover_url);
@@ -243,12 +221,14 @@ export const SearchTab: React.FC<SearchTabProps> = ({
     } catch (err) {
       onShowToast(fmt(t.toastCoverApplyFailed, { err: String(err) }));
     } finally {
+      coverMutationInFlight.current = false;
       setApplyingCoverUrl(null);
     }
   };
 
   const handleResetCover = async (wasManual: boolean) => {
-    if (resettingCover) return;
+    if (coverMutationInFlight.current) return;
+    coverMutationInFlight.current = true;
     setResettingCover(true);
     try {
       await onResetTrackCover();
@@ -256,6 +236,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({
     } catch (err) {
       onShowToast(fmt(t.toastCoverApplyFailed, { err: String(err) }));
     } finally {
+      coverMutationInFlight.current = false;
       setResettingCover(false);
     }
   };
@@ -301,211 +282,24 @@ export const SearchTab: React.FC<SearchTabProps> = ({
       </div>
 
       {mode === "lyrics" ? (
-        <div key="lyrics" className="search-subpanel">
-          <div className="search-bar">
-            <input
-              className="input"
-              placeholder={t.searchPlaceholder}
-              value={searchQuery}
-              onChange={(e) => onSearchQueryChange(e.target.value)}
-              onKeyDown={(e) =>
-                !e.nativeEvent.isComposing && e.keyCode !== 229 && e.key === "Enter" && onSearch()
-              }
-            />
-            <ActionButton
-              icon={searching ? LoaderCircle : Search}
-              label={searching ? t.searching : t.search}
-              className="primary"
-              disabled={searching}
-              onClick={onSearch}
-            />
-          </div>
-
-          {candidates.length > 0 && (
-            <div className="search-overrides" role="group" aria-label={t.searchOverwrite}>
-              <span>{t.searchOverwrite}</span>
-              {(["replaceTrans", "replaceRoma", "replaceRuby"] as const).map((key) => (
-                <label key={key}>
-                  <input
-                    type="checkbox"
-                    disabled={applyingId !== null || searching}
-                    checked={overrides[key]}
-                    onChange={(e) => setOverrides({ ...overrides, [key]: e.target.checked })}
-                  />
-                  <span className="override-check" aria-hidden>
-                    <Check size={12} strokeWidth={3} />
-                  </span>
-                  {t[key]}
-                </label>
-              ))}
-            </div>
-          )}
-          <div className="candidate-list">
-            {candidates.map((c) => {
-              const key = `${c.source}:${c.source_id}`;
-              const isPreviewOpen = expandedPreviewKey === key;
-              const isPreviewLoading = previewLoadingKey === key;
-              const preview = previewCache[key];
-              const issueText =
-                preview?.quality_issue === "unsynced"
-                  ? t.previewIssueUnsynced
-                  : preview?.quality_issue === "credits_only"
-                    ? t.previewIssueCreditsOnly
-                    : preview?.quality_issue === "instrumental"
-                      ? t.previewIssueInstrumental
-                      : preview?.quality_issue === "empty"
-                        ? t.previewIssueEmpty
-                        : null;
-
-              return (
-                <div key={key} className="candidate-card">
-                  <div className="candidate-item">
-                    <div>
-                      <div style={{ fontWeight: 700, fontSize: 13 }}>
-                        {c.title}{" "}
-                        <span
-                          style={{
-                            color: "var(--muted)",
-                            fontWeight: 500,
-                            marginLeft: 6,
-                          }}
-                        >
-                          — {c.artist}
-                        </span>
-                      </div>
-                      <div
-                        style={{
-                          display: "flex",
-                          gap: 6,
-                          marginTop: 5,
-                          alignItems: "center",
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <span
-                          className={`badge ${c.source === "qqmusic" ? "ok" : "info"}`}
-                        >
-                          {c.source === "qqmusic"
-                            ? t.sourceQQ
-                            : c.source === "netease"
-                              ? t.sourceNetEase
-                              : t.sourceLrclib}
-                        </span>
-                        {c.album && (
-                          <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                            {t.albumPrefix}
-                            {c.album}
-                          </span>
-                        )}
-                        {c.duration_ms > 0 && (
-                          <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                            {formatTimeClock(c.duration_ms)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                      <ActionButton
-                        icon={isPreviewLoading ? LoaderCircle : isPreviewOpen ? EyeOff : Eye}
-                        label={
-                          isPreviewLoading
-                            ? t.previewLoading
-                            : isPreviewOpen
-                              ? t.hidePreviewBtn
-                              : t.previewBtn
-                        }
-                        className={isPreviewOpen ? "primary" : ""}
-                        aria-expanded={isPreviewOpen}
-                        disabled={isPreviewLoading}
-                        onClick={() => onTogglePreview(c)}
-                      />
-                      {player?.connected && player.title && (
-                        <ActionButton
-                          icon={applyingId === key ? LoaderCircle : Save}
-                          label={t.saveToLibraryOnlyBtn}
-                          disabled={applyingId !== null || searching}
-                          onClick={() => onApplyCandidate(c, overrides, false)}
-                        />
-                      )}
-                      <ActionButton
-                        icon={applyingId === key ? LoaderCircle : Save}
-                        label={applyingId === key ? t.fetchingBtn : t.applyAndSaveBtn}
-                        className="primary"
-                        disabled={applyingId !== null || searching}
-                        onClick={() => onApplyCandidate(c, overrides, true)}
-                      />
-                    </div>
-                  </div>
-
-                  {isPreviewOpen && (
-                    <div className="preview-panel">
-                      {isPreviewLoading ? (
-                        <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                          {t.previewLoading}
-                        </div>
-                      ) : preview ? (
-                        <>
-                          <div className="preview-meta-bar">
-                            <span className="badge info">{preview.source}</span>
-                            <span
-                              className={`badge ${
-                                preview.lyric_type === "verbatim"
-                                  ? "ok"
-                                  : preview.lyric_type === "plain"
-                                    ? "warn"
-                                    : "info"
-                              }`}
-                            >
-                              {preview.lyric_type === "verbatim"
-                                ? t.lyricTypeVerbatim
-                                : preview.lyric_type === "line"
-                                  ? t.lyricTypeLine
-                                  : t.lyricTypePlain}
-                            </span>
-                            <span>
-                              {fmt(t.previewLineCount, { count: preview.line_count })}
-                            </span>
-                            {preview.has_translation && (
-                              <span className="badge ok">{t.previewHasTrans}</span>
-                            )}
-                            {issueText && (
-                              <span className="badge err">
-                                <AlertTriangle size={11} /> {issueText}
-                              </span>
-                            )}
-                          </div>
-                          {preview.lines.length === 0 ? (
-                            <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                              {t.previewNoLines}
-                            </div>
-                          ) : (
-                            <div className="preview-lines">
-                              {preview.lines.map((pl, idx) => (
-                                <div key={idx} className="preview-line">
-                                  <span className="preview-ts">
-                                    {formatTimeClock(pl.start_ms)}
-                                  </span>
-                                  <div>
-                                    <div>{pl.text}</div>
-                                    {pl.translation && (
-                                      <div className="preview-trans">
-                                        {pl.translation}
-                                      </div>
-                                    )}
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </>
-                      ) : null}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
+        <LyricsSearchPanel
+          key="lyrics"
+          searchQuery={searchQuery}
+          onSearchQueryChange={onSearchQueryChange}
+          searching={searching}
+          onSearch={onSearch}
+          candidates={candidates}
+          applyingId={applyingId}
+          expandedPreviewKey={expandedPreviewKey}
+          previewLoadingKey={previewLoadingKey}
+          previewCache={previewCache}
+          onTogglePreview={onTogglePreview}
+          onApplyCandidate={onApplyCandidate}
+          player={player}
+          t={t}
+          overrides={overrides}
+          setOverrides={setOverrides}
+        />
       ) : (
         <div key="cover" className="search-subpanel">
           {/* Current Cover Info (moved from cover hover tooltip) */}
@@ -635,241 +429,36 @@ export const SearchTab: React.FC<SearchTabProps> = ({
             </div>
           )}
 
-          {coverCandidates.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--muted)", padding: "8px 2px" }}>
-              {t.coverSearchEmptyHint}
-            </div>
-          ) : (
-            <div className="cover-grid">
-              {coverCandidates.map((cand, idx) => {
-                const isApplying = applyingCoverUrl === cand.cover_url;
-                const isSelectedManual =
-                  Boolean(activeManualKey) &&
-                  canonicalCoverAssetKey(cand.cover_url) === activeManualKey;
-                const res = coverResMap[cand.cover_url];
-                const sourceText =
-                  cand.source === "qqmusic" ? t.sourceQQ : t.sourceNetEase;
-                return (
-                  <div
-                    key={`${cand.source}:${cand.cover_url}`}
-                    className={`cover-card${isSelectedManual ? " is-selected" : ""}`}
-                    style={
-                      {
-                        "--card-delay": `${Math.min(idx, 11) * 28}ms`,
-                      } as React.CSSProperties
-                    }
-                  >
-                    <button
-                      type="button"
-                      className="cover-card-art"
-                      title={t.coverZoomHint}
-                      onClick={() =>
-                        openLightbox({
-                          src: res?.hd_url || highResCover(cand.cover_url),
-                          fallbackSrc: cand.cover_url,
-                          title: cand.album || cand.title,
-                          subtitle: cand.artist || cand.title,
-                          sourceLabel: sourceText,
-                          width: res?.width ?? 0,
-                          height: res?.height ?? 0,
-                          candidate: cand,
-                        })
-                      }
-                    >
-                      <img
-                        src={cand.cover_url}
-                        alt={cand.album || cand.title}
-                        loading="lazy"
-                        referrerPolicy="no-referrer"
-                      />
-                      <div className="cover-card-badges">
-                        <span className="badge">{sourceText}</span>
-                        {cand.kind === "album" && (
-                          <span className="badge">{t.coverBadgeAlbum}</span>
-                        )}
-                      </div>
-                      <span className="cover-zoom-pill" aria-hidden="true">
-                        <ZoomIn size={14} />
-                      </span>
-                      {res && res.width > 0 && res.height > 0 && (
-                        <span className="cover-res-badge">
-                          {res.width} × {res.height}
-                        </span>
-                      )}
-                    </button>
-                    <div className="cover-card-body">
-                      <div className="cover-card-title" title={cand.album || cand.title}>
-                        {cand.album || cand.title}
-                      </div>
-                      <div className="cover-card-sub" title={cand.artist || cand.title}>
-                        {cand.artist || cand.title}
-                      </div>
-                      <div className="cover-card-actions">
-                        {isSelectedManual ? (
-                          <button
-                            type="button"
-                            className="btn sm"
-                            disabled={resettingCover || applyingCoverUrl !== null || coverSearching}
-                            onClick={() => handleResetCover(true)}
-                          >
-                            {t.coverCancelUseBtn}
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn sm primary"
-                            disabled={applyingCoverUrl !== null || resettingCover || coverSearching}
-                            onClick={() => handlePickCover(cand)}
-                          >
-                            {isApplying ? (
-                              <>
-                                <LoaderCircle size={12} className="cover-spin" /> {t.coverApplyingBtn}
-                              </>
-                            ) : (
-                              t.coverUseBtn
-                            )}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          <CoverCandidateGrid
+            coverCandidates={coverCandidates}
+            coverResMap={coverResMap}
+            activeManualKey={activeManualKey}
+            applyingCoverUrl={applyingCoverUrl}
+            resettingCover={resettingCover}
+            coverSearching={coverSearching}
+            openLightbox={openLightbox}
+            handleResetCover={handleResetCover}
+            handlePickCover={handlePickCover}
+            t={t}
+          />
 
-          {lightbox &&
-            createPortal(
-              <div
-                className={`cover-lightbox-backdrop${lightboxClosing ? " is-closing" : ""}`}
-                role="dialog"
-                aria-modal="true"
-                aria-label={lightbox.title}
-                onClick={closeLightbox}
-              >
-                <div
-                  className={`cover-lightbox-card${lightboxClosing ? " is-closing" : ""}`}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <button
-                    ref={lightboxCloseBtnRef}
-                    type="button"
-                    className="cover-lightbox-close"
-                    aria-label={t.coverClosePreview}
-                    title={t.coverClosePreview}
-                    onClick={closeLightbox}
-                  >
-                    <X size={16} />
-                  </button>
-                  <div className="cover-lightbox-img-wrap">
-                    <img
-                      key={lightbox.src}
-                      ref={lightboxImgRef}
-                      src={lightbox.src}
-                      alt={lightbox.title}
-                      className={lightbox.loaded ? "is-loaded" : ""}
-                      referrerPolicy="no-referrer"
-                      onLoad={(e) => {
-                        const img = e.currentTarget;
-                        const w = img.naturalWidth;
-                        const h = img.naturalHeight;
-                        const currentSrc = lightbox.src;
-                        setLightbox((prev) =>
-                          prev && prev.src === currentSrc
-                            ? {
-                                ...prev,
-                                loaded: true,
-                                width: w || prev.width,
-                                height: h || prev.height,
-                              }
-                            : prev,
-                        );
-                        if (w && h && lightbox.candidate) {
-                          const urlKey = lightbox.candidate.cover_url;
-                          setCoverResMap((prev) =>
-                            prev[urlKey]
-                              ? prev
-                              : {
-                                  ...prev,
-                                  [urlKey]: {
-                                    cover_url: urlKey,
-                                    hd_url: currentSrc,
-                                    width: w,
-                                    height: h,
-                                  },
-                                },
-                          );
-                        }
-                      }}
-                      onError={() => {
-                        const failedSrc = lightbox.src;
-                        const fallbackSrc = lightbox.fallbackSrc;
-                        if (fallbackSrc && failedSrc !== fallbackSrc) {
-                          setLightbox((prev) =>
-                            prev && prev.src === failedSrc && prev.fallbackSrc
-                              ? { ...prev, src: prev.fallbackSrc, fallbackSrc: undefined, loaded: false }
-                              : prev,
-                          );
-                        } else {
-                          setLightbox((prev) =>
-                            prev && prev.src === failedSrc ? { ...prev, loaded: true } : prev,
-                          );
-                        }
-                      }}
-                    />
-                  </div>
-                  <div className="cover-lightbox-footer">
-                    <div className="cover-lightbox-info">
-                      <div className="cover-lightbox-title">{lightbox.title}</div>
-                      <div className="cover-lightbox-meta">
-                        {lightbox.subtitle && <span>{lightbox.subtitle}</span>}
-                        {lightbox.sourceLabel && (
-                          <span className="badge info">{lightbox.sourceLabel}</span>
-                        )}
-                        {lightbox.width > 0 && lightbox.height > 0 && (
-                          <span className="badge ok">
-                            {lightbox.width} × {lightbox.height}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    {lightbox.candidate && (() => {
-                      const cand = lightbox.candidate;
-                      const isApplying = applyingCoverUrl === cand.cover_url;
-                      const isSelectedManual =
-                        Boolean(activeManualKey) &&
-                        canonicalCoverAssetKey(cand.cover_url) === activeManualKey;
-                      return isSelectedManual ? (
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={resettingCover || applyingCoverUrl !== null}
-                          onClick={() => handleResetCover(true)}
-                        >
-                          {t.coverCancelUseBtn}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn primary"
-                          disabled={applyingCoverUrl !== null || resettingCover}
-                          onClick={() => handlePickCover(cand)}
-                        >
-                          {isApplying ? (
-                            <>
-                              <LoaderCircle size={13} className="cover-spin" /> {t.coverApplyingBtn}
-                            </>
-                          ) : (
-                            t.coverUseBtn
-                          )}
-                        </button>
-                      );
-                    })()}
-                  </div>
-                </div>
-              </div>,
-              document.body,
-            )}
+          {lightbox && (
+            <CoverLightbox
+              lightbox={lightbox}
+              lightboxClosing={lightboxClosing}
+              lightboxCloseBtnRef={lightboxCloseBtnRef}
+              lightboxImgRef={lightboxImgRef}
+              closeLightbox={closeLightbox}
+              setLightbox={setLightbox}
+              setCoverResMap={setCoverResMap}
+              activeManualKey={activeManualKey}
+              applyingCoverUrl={applyingCoverUrl}
+              resettingCover={resettingCover}
+              handleResetCover={handleResetCover}
+              handlePickCover={handlePickCover}
+              t={t}
+            />
+          )}
         </div>
       )}
     </div>

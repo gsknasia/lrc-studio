@@ -192,6 +192,7 @@ fn locked_roma_rolls_back_entire_import() {
     let opts = SaveMode::Import {
         trans: true,
         roma: true,
+        current: &|| true,
     };
     assert!(save_bundle(&root, &mut meta, &lines, opts).is_err());
     drop(lock);
@@ -577,7 +578,7 @@ fn failed_import_without_translation_does_not_allocate_a_folder() {
     let mut meta = load_song_from_folder(&dir).unwrap().meta;
     meta.title = "Second".into();
     assert!(save_bundle(&root, &mut meta, &parse_lrc("[00:01.00]a").lines,
-        SaveMode::Import {trans: true, roma: false}).is_err());
+        SaveMode::Import {trans: true, roma: false, current: &|| true}).is_err());
     assert!(!root.join("00002").exists());
     fs::remove_dir_all(root).unwrap();
 }
@@ -897,4 +898,25 @@ fn oversized_existing_song_file_and_backup_are_not_replaced() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "original");
     assert_eq!(fs::metadata(&backup).unwrap().len(), (crate::model::lrc::MAX_LYRIC_FILE_BYTES + 1) as u64);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn import_checks_target_again_at_commit_boundary() {
+    use std::cell::Cell;
+    let root = fixture("import-target-changed");
+    let dir = create_no_lyrics_song(&root, "First", "A", "", 0).unwrap();
+    let mut meta = load_song_from_folder(&dir).unwrap().meta;
+    let before = [META_FILE, LYRIC_FILE].map(|name| fs::read(dir.join(name)).unwrap());
+    let calls = Cell::new(0);
+    let current = || {
+        calls.set(calls.get() + 1);
+        calls.get() < 3
+    };
+    let lines = parse_lrc("[00:01.000]new").lines;
+    assert!(save_bundle(&root, &mut meta, &lines, SaveMode::Import {
+        trans: false, roma: false, current: &current,
+    }).is_err());
+    assert_eq!(calls.get(), 3);
+    assert_eq!([META_FILE, LYRIC_FILE].map(|name| fs::read(dir.join(name)).unwrap()), before);
+    fs::remove_dir_all(root).unwrap();
 }
