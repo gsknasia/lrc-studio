@@ -16,7 +16,8 @@ try {
       let next = 0, frames = new Map(), callbacks = new Map(), handlers = new Map();
       window.requestAnimationFrame = fn => { const id=++next; frames.set(id,fn); return id; };
       window.cancelAnimationFrame = id => frames.delete(id);
-      let clockNow = performance.now();
+      let clockNow = 10000;
+      Object.defineProperty(performance, "now", { configurable: true, value: () => clockNow });
       const frame = delta => { clockNow += delta; const pending = [...frames.values()]; frames.clear(); flushSync(()=>pending.forEach(fn=>fn(clockNow))); };
       const wait = ms => new Promise(resolve=>setTimeout(resolve,ms));
       const check=(ok,what)=>{if(!ok)throw Error(what);};
@@ -33,14 +34,14 @@ try {
       async function run(){
         flushSync(()=>root.render(<OverlayApp/>));
         await wait(30);
-        clockNow=performance.now();
         frame(20); await wait(20);
         const word=document.querySelector("[data-sweep-start]");
         check(word && word.textContent==="First","first timed word");
         const initial=Number.parseFloat(word.style.getPropertyValue("--sweep"));
         frame(450);
         const middle=Number.parseFloat(word.style.getPropertyValue("--sweep"));
-        check(word===document.querySelector("[data-sweep-start]") && middle>initial && middle<100,"sweep uses same DOM node");
+        check(word===document.querySelector("[data-sweep-start]"), "sweep preserves DOM identity");
+        check(middle>initial && middle<100, "sweep progress "+initial+" -> "+middle);
         frame(700);
         check(Number.parseFloat(word.style.getPropertyValue("--sweep"))===100,"finish sweep");
         check(frames.size===0,"interlude sleeps until next line");
