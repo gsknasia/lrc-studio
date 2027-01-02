@@ -331,9 +331,14 @@ pub fn run() {
                         });
                     }
                     "open_dir" => {
-                        let state = app.state::<AppState>();
-                        let dir = state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone();
-                        let _ = commands::open_path_in_explorer(state, dir);
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let state = app_handle.state::<AppState>();
+                            let dir = state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone();
+                            if let Err(err) = commands::open_path_in_explorer(state, dir) {
+                                eprintln!("Open lyrics directory failed: {err}");
+                            }
+                        });
                     }
                     "quit" => {
                         let apply_geometry = read_geometry(app);

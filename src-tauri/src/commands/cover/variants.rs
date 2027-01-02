@@ -2,10 +2,11 @@ use crate::storage::ImageInfo;
 use std::time::Duration;
 
 // All resized variants are descending resolution ceilings. After obtaining a
-// successful tier at its advertised size, smaller fallbacks cannot beat it.
+// successful tier above the next ceiling, smaller fallbacks cannot beat it.
+// At the exact next ceiling, keep probing because area is the secondary rank.
 pub(super) fn variant_is_sufficient(source_tag: &str, idx: usize, edge: u32) -> bool {
     match source_tag {
-        "ncm" => idx == 0 || (idx == 1 && edge >= 1600) || (idx == 2 && edge >= 1080),
+        "ncm" => idx == 0 || (idx == 1 && edge > 1080) || (idx == 2 && edge > 800),
         "qq" => (idx == 0 && edge >= 800) || edge >= 1200
             || (idx == 2 && edge >= 800) || (idx == 3 && edge >= 500),
         _ => false,
@@ -48,8 +49,12 @@ mod tests {
     fn descending_resizes_stop_only_at_sufficient_actual_resolution() {
         assert!(variant_is_sufficient("ncm", 0, 100));
         assert!(variant_is_sufficient("ncm", 1, 1600));
+        assert!(variant_is_sufficient("ncm", 1, 1200));
+        assert!(!variant_is_sufficient("ncm", 1, 1080));
         assert!(!variant_is_sufficient("ncm", 1, 500));
         assert!(variant_is_sufficient("ncm", 2, 1080));
+        assert!(variant_is_sufficient("ncm", 2, 900));
+        assert!(!variant_is_sufficient("ncm", 2, 800));
         assert!(variant_is_sufficient("qq", 1, 1200));
         assert!(variant_is_sufficient("qq", 2, 800));
         assert!(!variant_is_sufficient("qq", 2, 200));

@@ -113,52 +113,48 @@ pub async fn regenerate_ruby(
 #[tauri::command]
 pub async fn regenerate_single_line_ruby(
     app: AppHandle,
-    state: State<'_, AppState>,
     line_index: usize,
     folder_path: Option<String>,
 ) -> Result<LoadedSong, String> {
-    let (_, target_folder) = load_target_song(&state, folder_path.as_deref())?;
+    // Resolve and capture the selected line before model initialization, without
+    // performing filesystem I/O on the Tokio worker or parsing the song twice.
+    let app_bg = app.clone();
+    let (lyrics_dir, folder, original_line) = tokio::task::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let lyrics_dir = PathBuf::from(
+            &state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir,
+        );
+        let target = resolve_target_folder(&state, folder_path.as_deref())?;
+        let folder = verify_folder_within_library(&lyrics_dir, &target)?;
+        let song = load_song_from_folder(&folder)?;
+        let original_line = song.lines.get(line_index).ok_or("行号越界")?.clone();
+        Ok::<_, String>((lyrics_dir, folder, original_line))
+    }).await.map_err(|e| e.to_string())??;
     crate::annotator::init_annotator_async().await;
 
-    let lyrics_dir = PathBuf::from(
-        &state
-            .settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lyrics_dir,
-    );
-    let folder = verify_folder_within_library(&lyrics_dir, &target_folder)?;
-    let song = load_song_from_folder(&folder)?;
-    let original_line = song.lines.get(line_index).ok_or("行号越界")?.clone();
-    let line_text = original_line.text.clone();
-    let custom_readings = load_custom_readings(&lyrics_dir);
-
-    let line_for_worker = line_text.clone();
-    let rubies = tokio::task::spawn_blocking(move || annotate_line(&line_for_worker, &custom_readings))
-        .await
-        .map_err(|e| e.to_string())??;
-
-    let live_dir = PathBuf::from(
-        &state
-            .settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lyrics_dir,
-    );
-    let folder = verify_folder_within_library(&live_dir, &folder)?;
-    let app_bg = app.clone();
     tokio::task::spawn_blocking(move || {
-        let st = app_bg.state::<AppState>();
-        mark_internal_write(&st);
+        let custom_readings = load_custom_readings(&lyrics_dir);
+        let rubies = annotate_line(&original_line.text, &custom_readings)?;
+        let state = app.state::<AppState>();
+        let live_dir = PathBuf::from(
+            &state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir,
+        );
+        if live_dir != lyrics_dir {
+            return Err("歌词库目录已变更，请重试".into());
+        }
+        let folder = verify_folder_within_library(&live_dir, &folder)?;
+        mark_internal_write(&state);
+        // Re-check the selected line while committing under the writer lock.
         crate::storage::edit_single_line_ruby(&folder, line_index, |line| {
-            if line.text != line_text || line.rubies != original_line.rubies || line.ruby_status != original_line.ruby_status {
+            if line.start_ms != original_line.start_ms || line.text != original_line.text
+                || line.rubies != original_line.rubies || line.ruby_status != original_line.ruby_status {
                 return Err("原歌词或注音已变更，请重试单行修复".into());
             }
             line.rubies = rubies;
             line.ruby_status = if line.rubies.is_empty() { RubyValidationStatus::None } else { RubyValidationStatus::Verified };
             Ok(())
         })?;
-        reload_after_edit(&app_bg, &st, &folder)
+        reload_after_edit(&app, &state, &folder)
     }).await.map_err(|e| e.to_string())?
 }
 

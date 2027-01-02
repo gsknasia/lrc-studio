@@ -104,7 +104,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const displayed = activeSong ?? outgoing;
   const lines = displayed?.lines ?? EMPTY_LINES;
   const isNoLyrics =
-    !activeSong && Boolean(player?.connected && (!viewingShowLyrics || song?.meta.no_lyrics || player?.connected));
+    !activeSong && Boolean(player?.connected);
   const fading = !activeSong && !!outgoing;
 
   const shellRef = useRef<HTMLDivElement | null>(null);
