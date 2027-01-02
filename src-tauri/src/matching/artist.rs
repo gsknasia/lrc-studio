@@ -549,44 +549,6 @@ pub(crate) fn primary_actual_matches_any_expected_lead(
     })
 }
 
-/// Compare two artist credits where `a_aliases` / `b_aliases` hold localized aliases
-/// for each credit's primary (`[0]`) lead artist only—so a multi-artist duet can never
-/// collapse into a solo track via its primary artist's alias.
-pub(crate) fn same_artist_with_aliases(
-    a: &str,
-    a_aliases: &[String],
-    b: &str,
-    b_aliases: &[String],
-) -> bool {
-    let mut left = lead_groups(a);
-    let mut right = lead_groups(b);
-    if let Some(first) = left.first_mut() {
-        for alias in a_aliases {
-            for tok in leads(alias) {
-                if !first
-                    .iter()
-                    .any(|x| normalize_key(x) == normalize_key(&tok))
-                {
-                    first.push(tok);
-                }
-            }
-        }
-    }
-    if let Some(first) = right.first_mut() {
-        for alias in b_aliases {
-            for tok in leads(alias) {
-                if !first
-                    .iter()
-                    .any(|x| normalize_key(x) == normalize_key(&tok))
-                {
-                    first.push(tok);
-                }
-            }
-        }
-    }
-    bijective_groups_match(&left, &right)
-}
-
 fn groups_with_aliases(mut groups: Vec<Vec<String>>, aliases: &[String]) -> Vec<Vec<String>> {
     if let Some(first) = groups.first_mut() {
         for alias in aliases {

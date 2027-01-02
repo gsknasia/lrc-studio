@@ -280,16 +280,20 @@ fn mixed_script_artist_boundaries_and_aliases() {
     assert!(!super::artist::same_artist("A (B) / C", "A / B"));
     assert_eq!(lead_agreement("ヨアソビ (YOASOBI)", "YOASOBI", &[]), Some(true));
     assert_eq!(lead_agreement("米津玄師feat. 菅田将暉", "米津玄師", &[]), Some(true));
-    assert!(super::artist::same_artist_with_aliases(
+    assert!(super::artist::same_recording_artists(
         "米津玄師",
+        "",
         &["Kenshi Yonezu".into()],
         "Kenshi Yonezu",
+        "",
         &[]
     ));
-    assert!(!super::artist::same_artist_with_aliases(
+    assert!(!super::artist::same_recording_artists(
         "米津玄師 / 宇多田ヒカル",
+        "",
         &["Kenshi Yonezu".into()],
         "Kenshi Yonezu",
+        "",
         &[]
     ));
 }
