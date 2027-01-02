@@ -5,7 +5,11 @@ use reqwest::Client;
 use tauri::{AppHandle, Manager, State};
 use std::sync::atomic::Ordering;
 
-use super::urls::{allowed_cover_variants, cover_http_client, download_bounded};
+use crate::player::CoverTrackStamp;
+use super::{
+    urls::{allowed_cover_variants, cover_http_client, download_bounded},
+    variants::variant_is_sufficient,
+};
 use crate::commands::{emit_main, wait_while_current, AppState};
 use crate::storage::{
     canonical_cover_player_scope, cover_cache_id, manual_cover_id, validate_complete_image_bytes,
@@ -15,22 +19,19 @@ use crate::storage::{
 #[derive(Clone, Copy)]
 struct CoverRequest {
     epoch: u64,
-    generation: u64,
-    revision: u64,
+    track: CoverTrackStamp,
 }
 impl CoverRequest {
-    fn capture(st: &AppState) -> Self {
-        Self {
-            epoch: st.cover_cache_epoch.load(Ordering::SeqCst),
-            generation: st.track_generation.load(Ordering::SeqCst),
-            revision: st.player.snapshot_light().cover_revision,
-        }
+    fn capture(
+        st: &AppState, app: &str, title: &str, artist: &str, album: &str, manual: bool,
+    ) -> Option<Self> {
+        let epoch = st.cover_cache_epoch.load(Ordering::SeqCst);
+        let track = st.player.cover_request_stamp(app, title, artist, album, manual)?;
+        Some(Self { epoch, track })
     }
     fn current(self, st: &AppState, app: &str, title: &str, artist: &str, album: &str) -> bool {
         self.epoch == st.cover_cache_epoch.load(Ordering::SeqCst)
-            && self.generation == st.track_generation.load(Ordering::SeqCst)
-            && self.revision == st.player.snapshot_light().cover_revision
-            && st.player.still_playing_track(app, title, artist, album)
+            && st.player.cover_request_current(self.track, app, title, artist, album)
     }
 }
 
@@ -64,13 +65,7 @@ async fn download_best_variant_for_source(
                 bytes,
             });
         }
-        // NetEase original (`idx == 0`) is already the full unresized master; resized `param=`
-        // variants never upscale above it. QQ original (`T002M000`, `idx == 0`) at >=800px or
-        // `T002R1200x1200` at >=1200px likewise avoids unnecessary fallback downloads.
-        if (source_tag == "ncm" && idx == 0)
-            || (source_tag == "qq"
-                && ((idx == 0 && info.min_edge() >= 800) || info.min_edge() >= 1200))
-        {
+        if variant_is_sufficient(source_tag, idx, info.min_edge()) {
             break;
         }
     }
@@ -143,7 +138,9 @@ pub async fn download_best_cover(
     {
         return Ok(None);
     }
-    let request = CoverRequest::capture(&state);
+    let Some(request) = CoverRequest::capture(&state, &app_id, &title, &artist, &album, false) else {
+        return Ok(None);
+    };
     let Some(http) = cover_http_client() else {
         return Ok(None);
     };
@@ -264,7 +261,8 @@ pub async fn apply_manual_cover(
         return Err("不支持的封面图片地址".into());
     };
     let http = cover_http_client().ok_or("HTTP 客户端初始化失败")?;
-    let request = CoverRequest::capture(&state);
+    let request = CoverRequest::capture(&state, &app_id, &title, &artist, &album, true)
+        .ok_or("当前播放曲目已切换")?;
     let downloaded = wait_while_current(
         download_best_variant_for_source(http, source_tag, variants),
         || request.current(&state, &app_id, &title, &artist, &album)

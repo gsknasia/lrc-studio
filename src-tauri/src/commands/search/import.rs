@@ -1,6 +1,6 @@
 use super::annotate_off_thread;
 use crate::annotator::{detect_song_language, DetectedLanguage};
-use crate::commands::{mark_internal_write, publish_selection, refresh_library, AppState};
+use crate::commands::{mark_internal_write, publish_selection_if, refresh_library, AppState};
 use crate::model::lrc::{
     extract_lrc_offset_ms, map_companion_pairs_offset, merge_companion_lines,
     parse_companion_lrc_checked, parse_lrc_checked, MAX_LYRIC_FILE_BYTES,
@@ -137,6 +137,29 @@ fn parse_companion_qrc_or_lrc(
         .collect())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportLocalResult {
+    pub song: LoadedSong,
+    pub published: bool,
+}
+
+fn import_album(same: bool, player_album: &str, imported_album: Option<String>) -> String {
+    if same && !player_album.trim().is_empty() {
+        player_album.to_owned()
+    } else {
+        imported_album.filter(|s| !s.trim().is_empty()).unwrap_or_default()
+    }
+}
+
+fn same_import_context(
+    initial_connected: bool,
+    initial_key: &crate::player::RecordingKey,
+    live_connected: bool,
+    live_key: &crate::player::RecordingKey,
+) -> bool {
+    live_connected == initial_connected && live_key == initial_key
+}
+
 #[tauri::command]
 pub async fn import_local_lrc(
     app: AppHandle,
@@ -147,7 +170,7 @@ pub async fn import_local_lrc(
     raw_roma: Option<String>,
     raw_trans: Option<String>,
     allow_partial: Option<bool>,
-) -> Result<LoadedSong, String> {
+) -> Result<ImportLocalResult, String> {
     let generation = state.track_generation.load(Ordering::SeqCst);
     if raw_content.len() > MAX_LYRIC_FILE_BYTES {
         return Err("File exceeds 4 MiB".into());
@@ -171,9 +194,7 @@ pub async fn import_local_lrc(
     let snap = state.player.snapshot_light();
 
     let unwrapped = unwrap_qrc_or_text(&raw_content);
-    let (_, _, imported_album) = extract_qrc_meta_tags(&unwrapped);
-
-    let (mut lines, lyric_type, source_name, imported_offset_ms, untimed_count) =
+    let (mut lines, lyric_type, source_name, imported_offset_ms, untimed_count, imported_album) =
         if looks_like_qrc(&unwrapped) {
             let parsed_qrc = parse_qrc_content_checked(&unwrapped)?;
             let is_verbatim = parsed_qrc.iter().any(|l| !l.words.is_empty());
@@ -189,6 +210,7 @@ pub async fn import_local_lrc(
                 "local-qrc".to_string(),
                 off,
                 0usize,
+                extract_qrc_meta_tags(&unwrapped).2,
             )
         } else {
             let parsed = parse_lrc_checked(&unwrapped)?;
@@ -199,6 +221,7 @@ pub async fn import_local_lrc(
                 "local-import".to_string(),
                 parsed.offset_ms,
                 untimed,
+                parsed.album,
             )
         };
 
@@ -247,7 +270,7 @@ pub async fn import_local_lrc(
     let meta = SongMeta {
         title: final_title,
         artist: final_artist,
-        album: imported_album.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| if same { snap.album.clone() } else { String::new() }),
+        album: import_album(same, &snap.album, imported_album),
         duration_ms: if same { snap.duration_ms } else { 0 },
         source: source_name,
         source_id: None,
@@ -265,6 +288,7 @@ pub async fn import_local_lrc(
     let expected_lyrics_dir = settings.lyrics_dir.clone();
     let publish_dir = expected_lyrics_dir.clone();
     let publish_track = crate::player::RecordingKey::from(&snap);
+    let publish_connected = snap.connected;
     let mut loaded = tokio::task::spawn_blocking(move || -> Result<LoadedSong, String> {
         let st = app_bg.state::<AppState>();
         let current = || {
@@ -303,18 +327,39 @@ pub async fn import_local_lrc(
         ));
     }
     refresh_library(&app);
-    if state.track_generation.load(Ordering::SeqCst) == generation
-        && state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir == publish_dir
-        && crate::player::RecordingKey::from(&state.player.snapshot_light()) == publish_track
-    {
-        let _ = publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true);
-    }
-    Ok(loaded)
+    // The imported song is durable even when the user changed the active track
+    // while saving. Return whether we actually published; the frontend can
+    // show an independent editor without falsely entering manual-playing mode.
+    let published = publish_selection_if(&app, &state, generation, "ready", Some(loaded.clone()), true, || {
+        let live = state.player.snapshot_light();
+        state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir == publish_dir
+            && same_import_context(publish_connected, &publish_track, live.connected, &crate::player::RecordingKey::from(&live))
+    }).is_ok();
+    Ok(ImportLocalResult { song: loaded, published })
 }
 
 #[cfg(test)]
 mod import_tests {
     use super::*;
+
+    #[test]
+    fn imported_album_uses_current_release_only_for_the_active_recording() {
+        assert_eq!(import_album(true, "Playing release", Some("File release".into())), "Playing release");
+        assert_eq!(import_album(true, "", Some("File release".into())), "File release");
+        assert_eq!(import_album(false, "Playing release", Some("File release".into())), "File release");
+        assert_eq!(import_album(false, "Playing release", None), "");
+        assert_eq!(parse_lrc_checked("\u{feff}[AL:File release]\n[00:01]test").unwrap().album.as_deref(), Some("File release"));
+    }
+
+    #[test]
+    fn import_publication_checks_connection_even_when_key_is_unchanged() {
+        let key = crate::player::RecordingKey { title: "same".into(), ..Default::default() };
+        assert!(!same_import_context(false, &key, true, &key));
+        assert!(!same_import_context(true, &key, false, &key));
+        assert!(same_import_context(true, &key, true, &key));
+        assert!(same_import_context(false, &key, false, &key));
+        assert!(!same_import_context(true, &key, true, &Default::default()));
+    }
 
     #[test]
     fn refuses_unmatched_or_empty_even_if_partial_allowed() {

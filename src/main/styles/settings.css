@@ -192,6 +192,8 @@ input[type="range"] {
 }
 
 .settings-card {
+  min-width: 0;
+  container: settings-card / inline-size;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -217,6 +219,8 @@ input[type="range"] {
 }
 
 .settings-card-head span {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 11.5px;
   color: var(--muted);
 }
@@ -369,6 +373,7 @@ input[type="range"] {
 }
 
 .inline-size-ctrl {
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -376,7 +381,11 @@ input[type="range"] {
 
 .inline-size-ctrl input[type="range"] {
   flex: 1;
-  min-width: 70px;
+  min-width: 0;
+}
+
+.inline-size-ctrl .size-input-wrap {
+  flex-shrink: 0;
 }
 
 /* Color Swatch Cards */
@@ -519,7 +528,7 @@ input[type="range"] {
 }
 
 @container settings-rows (max-width: 560px) {
-  .setting-row:has(.setting-row-ctrl, .segmented) {
+  .setting-row:has(.setting-row-ctrl, .segmented, .fps-slider-control) {
     flex-direction: column;
     align-items: stretch;
     gap: 8px;
@@ -528,6 +537,11 @@ input[type="range"] {
   .setting-row-ctrl {
     min-width: 0;
     max-width: 100%;
+  }
+
+  .setting-row .fps-slider-control {
+    flex: 0 1 auto;
+    min-width: 0;
   }
 
   .setting-row .segmented {
@@ -552,7 +566,7 @@ input[type="range"] {
 
 .fps-slider-track {
   flex: 1;
-  min-width: 70px;
+  min-width: 0;
   container-type: inline-size;
 }
 
@@ -627,4 +641,52 @@ input[type="range"] {
 
 .fps-limit-input:focus {
   border-color: var(--accent);
+}
+
+
+.lyrics-dir-controls {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lyrics-dir-controls > .input {
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 100%;
+}
+.lyrics-dir-controls > .btn {
+  flex: 0 0 auto;
+}
+
+@container settings-card (max-width: 620px) {
+  .typo-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .typo-label {
+    grid-column: 1 / -1;
+  }
+  .settings-card-head {
+    flex-wrap: wrap;
+  }
+  .settings-card-head span {
+    white-space: normal;
+  }
+  .color-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container settings-card (max-width: 380px) {
+  .typo-row, .color-grid, .settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .fps-slider-control {
+    flex-wrap: wrap;
+  }
+  .fps-slider-track {
+    flex-basis: 100%;
+  }
+  .lyrics-dir-controls > .input {
+    flex-basis: 100%;
+  }
 }

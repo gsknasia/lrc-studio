@@ -4,20 +4,24 @@ import type { AppSettings, LoadedSong } from "./types";
 import { applySettings, collectSettings, isCurrentSettingsRevision, offsetQueue } from "./queuedWrites";
 
 export function useOffsetWriter(key: string, global: boolean, onError: (error: unknown) => void,
-  onSettings?: (settings: AppSettings) => void, onSong?: (song: LoadedSong) => void) {
+  onSettings?: (settings: AppSettings) => void, onSong?: (song: LoadedSong) => void,
+  getSongRevision?: () => number) {
   const [, redraw] = useState(0);
   const fail = useRef(onError);
   fail.current = onError;
-  const callbacks = useRef({ onSettings, onSong });
-  callbacks.current = { onSettings, onSong };
+  const callbacks = useRef({ onSettings, onSong, getSongRevision });
+  callbacks.current = { onSettings, onSong, getSongRevision };
   const [writer] = useState(() => offsetQueue(
     async job => {
       if (global) {
         const saved = await invoke<AppSettings>("set_player_global_offset", { playerKey: job.key, offsetMs: job.value });
         callbacks.current.onSettings?.(saved);
       } else {
+        const before = callbacks.current.getSongRevision?.();
         const saved = await invoke<LoadedSong>("set_song_offset", { folderPath: job.key, offsetMs: job.value });
-        callbacks.current.onSong?.(saved);
+        // An ordered song-loaded event is authoritative; an older command reply
+        // must not overwrite it (including a reset back to the original offset).
+        if (before === callbacks.current.getSongRevision?.()) callbacks.current.onSong?.(saved);
       }
     },
     () => redraw(n => n + 1),
@@ -123,7 +127,9 @@ export function useQueuedSettings(onError: (error: unknown) => void) {
     const next = typeof value === "function" ? value(current) : value;
     // Objects are based on the render's snapshot. Functional edits explicitly
     // operate on the latest optimistic value, including rapid wheel events.
-    queued.current = collectSettings(typeof value === "function" ? current : settings ?? current, next, queued.current);
+    const patch = collectSettings(typeof value === "function" ? current : settings ?? current, next, queued.current);
+    if (!Object.keys(patch.settings).length && !Object.keys(patch.overlay).length) return;
+    queued.current = patch;
     sync();
     window.clearTimeout(timer.current);
     // Discrete changes (particularly GPU restart and library switches) save immediately.

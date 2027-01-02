@@ -48,6 +48,9 @@ export function usePlayerSync({
   const [editingSong, setEditingSong] = useState<LoadedSong | null>(null);
   const [manualPlayingOverride, setManualPlayingOverride] = useState(false);
   const lastMetaTrackRef = useRef<string>("");
+  // IPC responses from optimistic edits may complete after a newer authoritative
+  // song event or inspection; callers capture this revision before writing.
+  const songRevisionRef = useRef(0);
   const selectionId = useRef(0);
   const returningRef = useRef<number | null>(null);
   const [localSongs, setLocalSongs, libraryRevision] = useLocalLibrary();
@@ -96,10 +99,14 @@ export function usePlayerSync({
     const request = ++selectionId.current;
     if (manualPlayingOverride) {
       returningRef.current = request;
+      const songRevision = songRevisionRef.current;
       try {
         const restored = await invoke<LoadedSong | null>("reset_to_playing_track");
         if (request !== selectionId.current) return false;
-        setPlayingSong(restored);
+        if (songRevision === songRevisionRef.current) {
+          songRevisionRef.current++;
+          setPlayingSong(restored);
+        }
         setManualPlayingOverride(false);
       } catch (err) {
         if (request !== selectionId.current) return false;
@@ -114,6 +121,9 @@ export function usePlayerSync({
   };
 
   const syncAfterEdit = (reloaded: LoadedSong) => {
+    if (sameFolderPath(editingSongRef.current?.folder_path, reloaded.folder_path)) {
+      songRevisionRef.current++;
+    }
     setEditingSong(current => (current && sameFolderPath(current.folder_path, reloaded.folder_path) ? reloaded : current));
   };
 
@@ -122,6 +132,8 @@ export function usePlayerSync({
     let fileReload = 0;
     const initialRevision = libraryRevision.current;
     let settingsSeen = false, statusSeen = false, songSeen = false;
+    let lastSettings: AppSettings | undefined;
+    let lastSong: LoadedSong | null = null;
     let lastMeta: PlayerSnapshot | undefined;
     let lastTick: PlayerTickPayload | undefined;
     const initialize = () => invoke<InitialStatePayload>("get_initial_state")
@@ -136,7 +148,11 @@ export function usePlayerSync({
           p.connected === init.player.connected;
         const sameTrack = !lastTick || matchesInitial(lastTick);
         const hadTick = !!lastTick;
-        if (!songSeen && sameTrack && (!lastMeta || matchesInitial(lastMeta))) setPlayingSong(init.current_song);
+        const sameInitialMeta = !lastMeta || matchesInitial(lastMeta);
+        if (!songSeen && sameTrack && sameInitialMeta) {
+          songRevisionRef.current++;
+          setPlayingSong(init.current_song);
+        }
         if (!lastMeta) {
           if (sameTrack) lastMetaTrackRef.current = playerTrackKey(init.player);
           setPlayer(prev => !hadTick || !prev ? init.player : {
@@ -149,17 +165,23 @@ export function usePlayerSync({
         if (lastTick) return;
         const clockPlayer = lastMeta ?? init.player;
         const initKey = detectPlayerKeyClient(clockPlayer.app_id);
-        const effOff =
-          getPlayerOffsetFromSettings(init.settings, initKey) +
-          (init.current_song?.meta.offset_ms ?? 0);
+        // A newer metadata/song event may already have superseded the initialization
+        // snapshot even when no tick has arrived. Never inject its old song offset.
+        const initialSongOffset = !songSeen && sameInitialMeta
+          ? init.current_song?.meta.offset_ms ?? 0
+          : songSeen && lastSong && matchesPlayingTrack(clockPlayer, lastSong.meta)
+            ? lastSong.meta.offset_ms : 0;
+        const effOff = clockPlayer.connected
+          ? getPlayerOffsetFromSettings(lastSettings ?? init.settings, initKey) + initialSongOffset
+          : 0;
         clockRef.current = {
-          basePosMs: clockPlayer.position_ms,
+          basePosMs: clockPlayer.connected ? clockPlayer.position_ms : 0,
           basePerfMs: performance.now(),
-          isPlaying: clockPlayer.is_playing,
-          effectiveOffsetMs: sameTrack ? effOff : 0,
-          durationMs: clockPlayer.duration_ms,
+          isPlaying: clockPlayer.connected && clockPlayer.is_playing,
+          effectiveOffsetMs: effOff,
+          durationMs: clockPlayer.connected ? clockPlayer.duration_ms : 0,
         };
-        setDisplayPosMs(clockPlayer.position_ms + (sameTrack ? effOff : 0));
+        setDisplayPosMs(clockRef.current.basePosMs + effOff);
       })
       .catch((e) => { if (!disposed) showToast(fmt(t.toastLoadSongFailed, { err: String(e) })); });
 
@@ -181,11 +203,11 @@ export function usePlayerSync({
       const p = ev.payload;
       observeTrack(p);
       clockRef.current = {
-        basePosMs: p.position_ms,
+        basePosMs: p.connected ? p.position_ms : 0,
         basePerfMs: performance.now(),
-        isPlaying: p.is_playing,
-        effectiveOffsetMs: p.effective_offset_ms,
-        durationMs: p.duration_ms,
+        isPlaying: p.connected && p.is_playing,
+        effectiveOffsetMs: p.connected ? p.effective_offset_ms : 0,
+        durationMs: p.connected ? p.duration_ms : 0,
       };
       viewingWakeRef.current?.();
 
@@ -231,8 +253,8 @@ export function usePlayerSync({
         return;
       }
 
-      const effPos = p.position_ms + p.effective_offset_ms;
-      const secNow = Math.floor(p.position_ms / 1000);
+      const effPos = clockRef.current.basePosMs + clockRef.current.effectiveOffsetMs;
+      const secNow = Math.floor(clockRef.current.basePosMs / 1000);
       const lineIdxNow = findActiveLineIndex(
         playingSongRef.current?.lines ?? [],
         effPos,
@@ -254,6 +276,8 @@ export function usePlayerSync({
     const uSong = listen<LoadedSong | null>("song-loaded", (ev) => {
       if (disposed) return;
       songSeen = true;
+      lastSong = ev.payload;
+      songRevisionRef.current++;
       setPlayingSong(ev.payload);
       if (
         ev.payload &&
@@ -294,6 +318,7 @@ export function usePlayerSync({
     const uSettings = listen<AppSettings>("settings-updated", (ev) => {
       if (disposed) return;
       settingsSeen = true;
+      lastSettings = ev.payload;
       setSettings(ev.payload);
     });
 
@@ -319,6 +344,7 @@ export function usePlayerSync({
         if (sameFolderPath(loaded.folder_path, playingSongRef.current?.folder_path) && matchesPlayingTrack(player, loaded.meta)) {
           setManualPlayingOverride(false);
         }
+        songRevisionRef.current++;
         setEditingSong(
           sameFolderPath(loaded.folder_path, playingSongRef.current?.folder_path)
             ? null
@@ -351,7 +377,7 @@ export function usePlayerSync({
 
   return {
     player, playingSong, setPlayingSong, setEditingSong,
-    manualPlayingOverride, setManualPlayingOverride, selectionId, localSongs,
+    manualPlayingOverride, setManualPlayingOverride, selectionId, songRevisionRef, localSongs,
     setLocalSongs, fetchStatus, displayPosMs, setDisplayPosMs, clockRef, song,
     isDetachedEditing, canReturnToPlaying, playingSongRef, viewingWakeRef,
     handleReturnToPlaying, syncAfterEdit, handleInspectLocalSong,

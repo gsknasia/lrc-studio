@@ -232,24 +232,28 @@ pub(crate) fn verify_folder_within_library(
     Ok(lyrics_dir.join(target.file_name().ok_or("Invalid song path")?))
 }
 
+/// Resolve the target's path without parsing lyric files. Raw editing must remain
+/// possible even if a file is malformed. Reuse the same library-boundary checks.
+pub(crate) fn resolve_target_folder(
+    state: &AppState,
+    folder_path: Option<&str>,
+) -> Result<PathBuf, String> {
+    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
+    if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
+        return verify_folder_within_library(&lyrics_dir, Path::new(fp));
+    }
+    let folder = state.current_song.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().map(|song| PathBuf::from(&song.folder_path))
+        .ok_or_else(|| "当前未加载任何歌曲".to_string())?;
+    verify_folder_within_library(&lyrics_dir, &folder)
+}
+
 pub(crate) fn load_target_song(
     state: &AppState,
     folder_path: Option<&str>,
 ) -> Result<(LoadedSong, PathBuf), String> {
-    let lyrics_dir = PathBuf::from(&state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir);
-    if let Some(fp) = folder_path.filter(|s| !s.trim().is_empty()) {
-        let p = verify_folder_within_library(&lyrics_dir, Path::new(fp))?;
-        let song = load_song_from_folder(&p)?;
-        return Ok((song, p));
-    }
-    let song = state
-        .current_song
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .ok_or_else(|| "当前未加载任何歌曲".to_string())?;
-    let p = verify_folder_within_library(&lyrics_dir, Path::new(&song.folder_path))?;
-    Ok((load_song_from_folder(&p)?, p))
+    let folder = resolve_target_folder(state, folder_path)?;
+    Ok((load_song_from_folder(&folder)?, folder))
 }
 
 pub(crate) fn reload_after_edit(
@@ -257,23 +261,25 @@ pub(crate) fn reload_after_edit(
     state: &AppState,
     folder: &Path,
 ) -> Result<LoadedSong, String> {
+    use std::sync::atomic::Ordering::SeqCst;
     mark_internal_write(state);
-    let mut reloaded = load_song_from_folder(folder)?;
-    for _ in 0..4 {
-        let seq = state.song_broadcast.seq.load(std::sync::atomic::Ordering::SeqCst);
-        let generation = state.track_generation.load(std::sync::atomic::Ordering::SeqCst);
-        reloaded = load_song_from_folder(folder)?;
+    // Internal mutations serialize under WRITER. Read exactly once and publish
+    // while still holding the writer, so another edit cannot overtake us.
+    // Only acquire current_song after parsing; never hold its lock during disk I/O.
+    let (reloaded, published) = {
+        let _guard = crate::storage::transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        crate::storage::transaction::recover(folder).map_err(|e| e.to_string())?;
+        let reloaded = crate::storage::load_song_locked(folder)?;
         let mut live = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
-        if !live.as_ref().is_some_and(|s| s.folder_path == reloaded.folder_path) { break; }
-        if state.song_broadcast.seq.load(std::sync::atomic::Ordering::SeqCst) != seq
-            || state.track_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
-            continue;
+        let published = live.as_ref().is_some_and(|s| s.folder_path == reloaded.folder_path);
+        if published {
+            *live = Some(reloaded.clone());
+            state.song_broadcast.seq.fetch_add(1, SeqCst);
         }
-        *live = Some(reloaded.clone());
-        state.song_broadcast.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        drop(live);
+        (reloaded, published)
+    };
+    if published {
         state.song_broadcast.notify.notify_one();
-        break;
     }
     refresh_library(app);
     Ok(reloaded)
@@ -394,71 +400,94 @@ pub fn start_settings_applier(app: AppHandle) {
                 if target_seq == last_seq {
                     break;
                 }
-                let state = app.state::<AppState>();
-                let (saved, effects, snap_seq) = {
-                    let live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-                    let eff = broadcast
-                        .effects
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
-                    let seq = broadcast.seq.load(std::sync::atomic::Ordering::SeqCst);
-                    (live.clone(), eff, seq)
-                };
-                if effects.reconcile_shortcut {
-                    if let Err(err) = apply_global_shortcut(&app, saved.global_shortcut_enabled) {
-                        eprintln!("Global shortcut reconcile failed: {err}");
-                        if saved.global_shortcut_enabled {
-                            let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
-                            let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            if live.revision == saved.revision && live.global_shortcut_enabled {
-                                live.global_shortcut_enabled = false;
-                                if let Err(save_err) = crate::storage::save_settings(&state.data_root, &live) {
-                                    eprintln!("Shortcut rollback persistence failed: {save_err}");
+                let app_bg = app.clone();
+                let broadcast_bg = Arc::clone(&broadcast);
+                let applied = tauri::async_runtime::spawn_blocking(move || {
+                    let app = app_bg;
+                    let broadcast = broadcast_bg;
+                    let state = app.state::<AppState>();
+                    let (saved, effects, snap_seq) = {
+                        let live = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+                        let eff = broadcast
+                            .effects
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        let seq = broadcast.seq.load(std::sync::atomic::Ordering::SeqCst);
+                        (live.clone(), eff, seq)
+                    };
+                    if effects.reconcile_shortcut {
+                        if let Err(err) = apply_global_shortcut(&app, saved.global_shortcut_enabled) {
+                            eprintln!("Global shortcut reconcile failed: {err}");
+                            if saved.global_shortcut_enabled {
+                                let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                if live.revision == saved.revision && live.global_shortcut_enabled {
+                                    live.global_shortcut_enabled = false;
+                                    if let Err(save_err) = crate::storage::save_settings(&state.data_root, &live) {
+                                        eprintln!("Shortcut rollback persistence failed: {save_err}");
+                                    }
+                                    commit_settings_revision(&state, &mut live, PendingSettingsEffects {
+                                        emit_ui: true, ..Default::default()
+                                    });
+                                    notify_settings_applier(&state);
                                 }
-                                commit_settings_revision(&state, &mut live, PendingSettingsEffects {
-                                    emit_ui: true, ..Default::default()
-                                });
-                                notify_settings_applier(&state);
                             }
                         }
                     }
-                }
-                if effects.apply_full {
-                    state
-                        .player
-                        .set_preferences(saved.preferred_player.clone(), saved.force_smtc_seek);
-                    apply_main_window_zoom(&app, &saved);
-                    apply_main_window_title(&app, &saved);
-                }
-                if effects.restore_overlay_geometry && saved.overlay.visible {
-                    restore_overlay_geometry(&app, &saved);
-                }
-                if effects.pin_changed
-                    && matches!(
-                        saved.overlay.position_mode.as_str(),
-                        "bottom_center" | "top_center"
-                    )
-                {
-                    if let Some(overlay) = app.get_webview_window("overlay") {
-                        apply_pinned_position(
-                            &overlay,
-                            &saved.overlay.position_mode,
-                            saved.overlay.bottom_margin,
-                        );
+                    if effects.apply_full {
+                        state
+                            .player
+                            .set_preferences(saved.preferred_player.clone(), saved.force_smtc_seek);
+                        apply_main_window_zoom(&app, &saved);
+                        apply_main_window_title(&app, &saved);
                     }
-                }
-                if effects.apply_full || effects.apply_overlay_state {
-                    apply_overlay_window_state(&app, &saved);
-                }
-                // Keep the tray's actions in the same ordered revision as the overlay,
-                // including changes from the shortcut, close button, and settings UI.
-                if effects.language_changed || effects.apply_full || effects.apply_overlay_state {
-                    update_tray_menu(&app, &saved);
-                }
-                if effects.emit_ui {
-                    emit_ui(&app, "settings-updated", &saved);
-                }
+                    if effects.restore_overlay_geometry && saved.overlay.visible {
+                        restore_overlay_geometry(&app, &saved);
+                    }
+                    if effects.pin_changed
+                        && matches!(
+                            saved.overlay.position_mode.as_str(),
+                            "bottom_center" | "top_center"
+                        )
+                    {
+                        if let Some(overlay) = app.get_webview_window("overlay") {
+                            apply_pinned_position(
+                                &overlay,
+                                &saved.overlay.position_mode,
+                                saved.overlay.bottom_margin,
+                            );
+                        }
+                    }
+                    if effects.apply_full || effects.apply_overlay_state {
+                        apply_overlay_window_state(&app, &saved);
+                    }
+                    // Keep the tray's actions in the same ordered revision as the overlay,
+                    // including changes from the shortcut, close button, and settings UI.
+                    if effects.language_changed || effects.apply_full || effects.apply_overlay_state {
+                        update_tray_menu(&app, &saved);
+                    }
+                    if effects.emit_ui {
+                        emit_ui(&app, "settings-updated", &saved);
+                    }
+                    snap_seq
+                }).await;
+                let snap_seq = match applied {
+                    Ok(seq) => seq,
+                    Err(err) => {
+                        eprintln!("Settings applier task failed: {err}");
+                        // The failed task may have consumed effects. Reconcile
+                        // the full latest snapshot on the next iteration.
+                        broadcast.effects.lock().unwrap_or_else(|e| e.into_inner()).merge(PendingSettingsEffects {
+                            apply_full: true, language_changed: true, pin_changed: true,
+                            restore_overlay_geometry: true, apply_overlay_state: true,
+                            reconcile_shortcut: true, emit_ui: true,
+                        });
+                        // Avoid a tight loop if the platform repeatedly fails.
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        continue;
+                    }
+                };
                 last_seq = snap_seq;
             }
         }
@@ -568,12 +597,26 @@ pub(crate) fn refresh_library(app: &AppHandle) {
 // Publish status and song together via the single ordered broadcaster; never scan
 // the library between checking the generation and updating the selection.
 pub(crate) fn publish_selection(
+    app: &AppHandle, state: &AppState, generation: u64, status: &str,
+    song: Option<LoadedSong>, manual: bool,
+) -> Result<(), String> {
+    publish_selection_if(app, state, generation, status, song, manual, || true)
+}
+
+/// Recheck slow work's live context as close to publication as possible.
+/// The predicate may take short-lived settings or player snapshot locks only;
+/// it must not perform I/O, acquire WRITER, or acquire current_song/last-loaded locks.
+pub(crate) fn publish_selection_if(
     _app: &AppHandle, state: &AppState, generation: u64, status: &str,
     song: Option<LoadedSong>, manual: bool,
+    still_current: impl FnOnce() -> bool,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering::SeqCst;
     {
         let mut current = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
+        if !still_current() {
+            return Err("Track or library changed".into());
+        }
         if manual {
             state.track_generation.compare_exchange(generation, generation.wrapping_add(1), SeqCst, SeqCst)
                 .map_err(|_| "Track changed")?;

@@ -48,7 +48,7 @@ fn folder_order_timestamp(path: &Path) -> u64 {
         }
     }
     if let Ok(Some(text)) = super::read_optional(&path.join(META_FILE)) {
-        if let Ok(meta) = serde_json::from_str::<SongMeta>(text.trim_start_matches('\u{feff}')) {
+        if let Ok(meta) = serde_json::from_str::<SongMeta>(super::strip_bom(&text)) {
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&meta.updated_at) {
                 return dt.timestamp().max(0) as u64;
             }
@@ -180,8 +180,8 @@ fn rename_and_update_meta(
         fs::symlink_metadata(new_path).is_ok() { return false; }
     let mut meta = match super::read_optional(&old_path.join(META_FILE)) {
         Ok(Some(text)) => {
-            if serde_json::from_str::<SongMeta>(text.trim_start_matches('\u{feff}')).is_err() { return false; }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else { return false };
+            if serde_json::from_str::<SongMeta>(super::strip_bom(&text)).is_err() { return false; }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(super::strip_bom(&text)) else { return false };
             value
         }
         Ok(None) => {

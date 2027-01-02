@@ -1,6 +1,6 @@
 export { detectPlayerKeyClient, getPlayerOffsetFromSettings } from "../../shared/player";
 
-// Keep the same ASCII case folding and missing-artist fallback as Rust.
+// Keep the same ASCII case folding and strict artist identity as Rust.
 function trackPart(text: string): string {
   return text.trim().replace(/[A-Z]/g, c => c.toLowerCase());
 }
@@ -19,7 +19,7 @@ export function matchesPlayingTrack(player: Track | null, track: Track): boolean
   }
   const a = trackPart(player.artist);
   const b = trackPart(track.artist);
-  if (a && b && a !== b) return false;
+  if (a !== b) return false;
   const albumA = trackPart(player.album ?? "");
   const albumB = trackPart(track.album ?? "");
   if (albumA && albumB && albumA !== albumB) return false;

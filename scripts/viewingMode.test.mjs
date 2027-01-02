@@ -97,9 +97,12 @@ try {
           check(calls.at(-1) === "control_playback/mock/"+action, "transport " + action);
         }
         player.connected = false;
-        render(empty);
+        render(song); // Deliberately deliver a stale song and clock on disconnect.
+        frame();
         await wait(250);
         check(!one(".vm-line") && one(".vm-transport button").disabled, "cleanup and disconnect");
+        check(one(".vm-prog-fill").style.width === "0%" && one(".vm-prog-times span").textContent === "--:--", "disconnect resets stale progress");
+        check(one(".vm-title-lg").textContent === EN.waitingPlayback, "disconnect hides stale title");
       }
       run().then(() => document.title = "PASS").catch(e => document.title = "FAIL " + e.message);
     `, loader: "tsx", resolveDir: process.cwd() },

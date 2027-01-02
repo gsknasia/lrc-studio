@@ -281,3 +281,29 @@ fn timestamps_roundtrip_long_minutes_and_reject_overflow() {
         "[18446744073709551615,10]bad(18446744073709551615,10)"
     ).is_err());
 }
+
+#[test]
+fn standard_lrc_metadata_is_not_untimed_lyric_content() {
+    let tags = "[length:1:23]\n[au:Author]\n[RE:Editor]\n[ve:1]\n[total:2000]\n[hash:abc]";
+    let timed = parse_lrc_checked(&format!("{tags}\n[00:01]line")).unwrap();
+    assert!(timed.untimed_lines.is_empty());
+    assert_eq!(timed.lines.len(), 1);
+    let plain = parse_lrc_checked(&format!("{tags}\nordinary line")).unwrap();
+    assert_eq!(plain.lines.len(), 1);
+    assert_eq!(plain.lines[0].text, "ordinary line");
+    assert!(parse_lrc_checked(tags).unwrap().lines.is_empty());
+    let bracket_literal = parse_lrc_checked("[aside: a literal]\nline").unwrap();
+    assert_eq!(bracket_literal.lines.len(), 2);
+}
+
+#[test]
+fn new_ruby_patch_checks_index_empty_row_and_output_size() {
+    let lines = parse_lrc("[00:01]line\n[00:02]\n[00:03]other").lines;
+    assert!(patch_single_line_ruby_lrc(None, &lines, lines.len(), None).is_err());
+    let empty_idx = lines.iter().position(|line| line.text.trim().is_empty()).unwrap();
+    assert!(patch_single_line_ruby_lrc(Some("[00:01]line"), &lines, empty_idx, None).is_err());
+    let mut big = parse_lrc("[00:01]line").lines;
+    big[0].text = "x".repeat(MAX_LRC_LINE_BYTES);
+    assert!(patch_single_line_ruby_lrc(None, &big, 0, None).is_err());
+    assert!(patch_single_line_ruby_lrc(None, &lines, 0, None).is_ok());
+}

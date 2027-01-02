@@ -58,13 +58,14 @@ body,
 .overlay-toolbar {
   position: absolute;
   top: 6px;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 8px;
+  right: 8px;
+  width: fit-content;
+  margin-inline: auto;
   display: flex;
   align-items: center;
   gap: 4px;
   padding: 4px 8px;
-  border-radius: 999px;
   background: rgba(12, 16, 26, 0.88);
   border: 1px solid rgba(255, 255, 255, 0.14);
   backdrop-filter: blur(12px);
@@ -81,7 +82,8 @@ body,
 }
 
 .overlay-shell.unlocked:hover .overlay-toolbar,
-.overlay-toolbar:hover {
+.overlay-toolbar:hover,
+.overlay-toolbar:focus-within {
   opacity: 1;
   pointer-events: auto;
 }
@@ -115,6 +117,11 @@ body,
   border-radius: 999px;
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
+}
+
+.tb-btn:focus-visible {
+  outline: 2px solid #5eead4;
+  outline-offset: 1px;
 }
 
 .tb-btn:hover {
@@ -213,6 +220,7 @@ body,
 .lyric-rt.karaoke-chunk {
   line-height: var(--ov-ruby-lh, 1.15);
   height: var(--ov-ruby-lh, auto);
+  min-height: 0;
 }
 
 .lyric-sub-line {
@@ -250,4 +258,10 @@ body,
   font-weight: 600;
   color: rgba(226, 232, 240, 0.78);
   letter-spacing: 0.03em;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overlay-shell, .overlay-toolbar, .tb-btn {
+    transition: none;
+  }
 }

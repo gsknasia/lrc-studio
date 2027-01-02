@@ -347,3 +347,60 @@ fn audit_cold_cache_is_a_miss_not_a_transient_failure() {
     let id = cover_cache_id("qqmusic", "Test", "Artist", "", None);
     assert!(read_cached_covers(&base, &[&id]).unwrap().is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn dangling_cover_cache_directories_are_rejected_without_mutation() {
+    use std::os::unix::fs::symlink;
+    let base = std::env::temp_dir().join(format!(
+        "lrc-dangling-cover-{}-{}", std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&base).unwrap();
+    let target = base.join("missing-target");
+    let root = base.join("data");
+    let id = cover_cache_id("qqmusic", "Song", "Artist", "", None);
+    symlink(&target, &root).unwrap();
+    assert!(write_cached_cover(&root, &id, "qq", &make_jpeg(800, 800), false).is_err());
+    assert!(remove_cached_cover(&root, &id).is_err());
+    assert!(clear_cover_cache(&root).is_err());
+    assert!(!target.exists());
+    fs::remove_file(&root).unwrap();
+    fs::create_dir(&root).unwrap();
+
+    let cache = root.join("cache");
+    symlink(&target, &cache).unwrap();
+    assert!(write_cached_cover(&root, &id, "qq", &make_jpeg(800, 800), false).is_err());
+    assert!(remove_cached_cover(&root, &id).is_err());
+    assert!(clear_cover_cache(&root).is_err());
+    assert!(!target.exists());
+    fs::remove_file(&cache).unwrap();
+    fs::create_dir(&cache).unwrap();
+
+    let covers = cache.join("covers");
+    symlink(&target, &covers).unwrap();
+    assert!(write_cached_cover(&root, &id, "qq", &make_jpeg(800, 800), false).is_err());
+    assert!(remove_cached_cover(&root, &id).is_err());
+    assert!(clear_cover_cache(&root).is_err());
+    assert!(!target.exists());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn cover_cache_index_with_bom_is_not_quarantined() {
+    let root = std::env::temp_dir().join(format!(
+        "lrc-bom-cover-{}-{}", std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    let id = cover_cache_id("qqmusic", "Song", "Artist", "", None);
+    write_cached_cover(&root, &id, "qq", &make_jpeg(800, 800), false).unwrap();
+    let index = covers_cache_dir(&root).join(COVER_INDEX_FILE);
+    let text = fs::read_to_string(&index).unwrap();
+    fs::write(&index, format!("\u{feff}{text}")).unwrap();
+    assert!(read_cached_cover(&root, &id).is_some());
+    assert!(remove_cached_cover(&root, &id).unwrap());
+    assert!(fs::read_dir(covers_cache_dir(&root)).unwrap().all(|entry| {
+        !entry.unwrap().file_name().to_string_lossy().contains(".corrupt-")
+    }));
+    fs::remove_dir_all(root).unwrap();
+}

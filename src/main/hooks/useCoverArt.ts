@@ -97,6 +97,8 @@ export function useCoverArt(
   });
   const thumbFpRef = useRef<{ primary: string; fp: string | null }>({ primary: "", fp: null });
   const manualRequest = useRef<typeof request | null>(null);
+  // Lives above the search tab so unmounting that tab cannot reset ordering.
+  const mutationSequence = useRef(0);
   const recordingRef = useRef(recording);
   useEffect(() => { invalidatePendingCoverLookups(); }, [recording]);
   recordingRef.current = recording;
@@ -131,6 +133,7 @@ export function useCoverArt(
 
   useEffect(() => {
     const onGlobalCacheCleared = () => {
+      mutationSequence.current++;
       manualRequest.current = null;
       clearCoverMemoryCache();
       setLastValid({
@@ -454,6 +457,7 @@ export function useCoverArt(
       if (!connected || !source || !title?.trim() || !artist?.trim() || !appId) {
         throw new Error("No active track to bind cover");
       }
+      const sequence = ++mutationSequence.current;
       const saved = await invoke<CachedCoverPayload>("apply_manual_cover", {
         source,
         title,
@@ -463,7 +467,7 @@ export function useCoverArt(
         url,
       });
       const latest = requestRef.current;
-      if (recordingRef.current === recording) {
+      if (sequence === mutationSequence.current && recordingRef.current === recording) {
         manualRequest.current = latest;
         setResult({
           request: latest,
@@ -492,9 +496,10 @@ export function useCoverArt(
 
   const resetTrackCover = useCallback(async () => {
     if (!connected || !source || !title?.trim() || !artist?.trim()) return;
+    const sequence = ++mutationSequence.current;
     const startRec = recordingRef.current;
     const thumbFp = await resolveThumbFp(primary);
-    if (recordingRef.current !== startRec) return;
+    if (sequence !== mutationSequence.current || recordingRef.current !== startRec) return;
     await invoke<boolean>("clear_track_cover_cache", {
       source,
       title,
@@ -503,7 +508,7 @@ export function useCoverArt(
       thumbFp,
       appId: appId ?? null,
     });
-    if (recordingRef.current !== startRec) return;
+    if (sequence !== mutationSequence.current || recordingRef.current !== startRec) return;
     manualRequest.current = null;
     clearCoverMemoryCache();
     setReloadSeq((n) => n + 1);

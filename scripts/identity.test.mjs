@@ -24,6 +24,9 @@ test("different player, connection state and album invalidate recording selectio
   assert.ok(!matchesPlayingTrack(base, { ...base, album: "Live" }));
   assert.ok(!matchesPlayingTrack(base, { ...base, duration_ms: 220000 }));
   assert.ok(matchesPlayingTrack(base, { title: "Song", artist: "Artist" }));
+  assert.ok(!matchesPlayingTrack(base, { title: "Song", artist: " " }));
+  assert.ok(!matchesPlayingTrack({ ...base, artist: "" }, { title: "Song", artist: "Artist" }));
+  assert.ok(matchesPlayingTrack({ ...base, artist: "" }, { title: " song ", artist: " " }));
 });
 
 test("lyric search prefill keeps literal translated and version titles", () => {
@@ -59,18 +62,49 @@ test("FPS slider maps legacy unlimited to far right and accepts 30–400", async
   }
 });
 
-test("offset queue retains acknowledged value until UI observes it", async () => {
+test("offset queue clears acknowledged values and preserves newer pending writes", async () => {
   const { offsetQueue } = await import("../src/shared/queuedWrites.ts");
   const writes = [];
-  const writer = offsetQueue(async job => { writes.push(job.value); }, () => {}, error => { throw error; });
+  const finish = [];
+  const writer = offsetQueue(job => new Promise(resolve => { writes.push(job.value); finish.push(resolve); }), () => {}, error => { throw error; });
   writer.add("song", 0, 100);
-  await writer.flush();
+  const a = writer.flush();
+  await Promise.resolve();
   assert.equal(writer.value("song", 0), 100);
   writer.add("song", 0, 100);
-  await writer.flush();
+  const b = writer.flush();
+  finish.shift()();
+  await a;
+  assert.equal(writer.value("song", 100), 200);
+  await Promise.resolve();
+  finish.shift()();
+  await b;
   assert.deepEqual(writes, [100, 200]);
-  assert.equal(writer.value("song", 200), null);
-  writer.add("song", 300, 100);
+  // A library reset or another window may legitimately return to the old offset.
+  assert.equal(writer.value("song", 0), null);
+  writer.add("song", 0, 100);
+  const c = writer.flush();
+  await Promise.resolve();
+  assert.equal(writes.at(-1), 100);
+  finish.shift()();
+  await c;
+  writer.add("song", 100, 100);
+  writer.clear();
   await writer.flush();
-  assert.equal(writes.at(-1), 400);
+  assert.equal(writer.value("song"), null);
+  assert.deepEqual(writes, [100, 200, 100]);
+});
+
+test("offset queue switching A-B-A does not revive acknowledged offsets", async () => {
+  const { offsetQueue } = await import("../src/shared/queuedWrites.ts");
+  const writes = [];
+  const writer = offsetQueue(async job => { writes.push([job.key, job.value]); }, () => {}, error => { throw error; });
+  writer.add("A", 0, 100);
+  writer.add("B", 0, 200); // implicitly flush A
+  await writer.flush();
+  assert.deepEqual(writes, [["A",100],["B",200]]);
+  assert.equal(writer.value("A", 0), null);
+  writer.add("A", 0, 100); // reset/other window legitimately restored original
+  await writer.flush();
+  assert.deepEqual(writes.at(-1), ["A",100]);
 });

@@ -1,5 +1,5 @@
 import { playbackPosition, detectPlayerKeyClient, getPlayerOffsetFromSettings } from "../shared/player";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -49,6 +49,29 @@ const DEFAULT_OVERLAY: OverlaySettings = {
 
 import type { LiveClockRef as ClockRef } from "../shared/player";
 
+// React owns the lyric tree, but the sweep value has exactly one owner:
+// the committed DOM. Never mix style props with per-frame writes.
+interface SweepElement {
+  el: HTMLElement;
+  interval: { start: number; end: number } | null;
+}
+
+interface CommittedSweep {
+  song: LoadedSong | null;
+  activeIdx: number;
+  elements: SweepElement[];
+}
+
+function paintSweep(elements: SweepElement[], idx: number, pos: number) {
+  for (const { el, interval } of elements) {
+    const progress = idx < 0 ? 0 : !interval ? 1
+      : interval.end <= interval.start ? Number(pos >= interval.start)
+      : computeSweepProgress(interval.start, interval.end, pos);
+    const pct = (progress * 100).toFixed(2) + "%";
+    if (el.style.getPropertyValue("--sweep") !== pct) el.style.setProperty("--sweep", pct);
+  }
+}
+
 export default function OverlayApp() {
   const [failure, setFailure] = useState("");
   useEffect(() => {
@@ -94,11 +117,10 @@ export default function OverlayApp() {
   }, [settings?.animation_fps_limit, settings?.overlay.visible]);
 
   const songRef = useRef<LoadedSong | null>(null);
-  const songSyncVerRef = useRef<number>(0);
-  useEffect(() => {
+  const songRevisionRef = useRef(0);
+  const committedSweepRef = useRef<CommittedSweep | null>(null);
+  useLayoutEffect(() => {
     songRef.current = song;
-    songSyncVerRef.current += 1;
-    wakeLoopRef.current?.();
   }, [song]);
 
   useEffect(() => {
@@ -108,9 +130,6 @@ export default function OverlayApp() {
     let rafId = 0;
     let lineTimer: number | undefined;
     let lastDrawNow = 0;
-    let lastEmittedPos = Number.NaN;
-    let lastEmittedLineIdx = -2;
-    let lastSeenSongVer = -1;
 
     const stopLoop = () => {
       window.clearTimeout(lineTimer);
@@ -141,41 +160,35 @@ export default function OverlayApp() {
       const nextDisplay = Math.round(pos + c.effectiveOffsetMs);
       const curSong = songRef.current;
       if (!curSong || curSong.meta.no_lyrics || !curSong.lines.length) return;
-      const songChanged = songSyncVerRef.current !== lastSeenSongVer;
-      if (songChanged) {
-        lastSeenSongVer = songSyncVerRef.current;
-        lastEmittedPos = Number.NaN;
-        lastEmittedLineIdx = -2;
+      const idxNow = findActiveLineIndex(curSong.lines, nextDisplay);
+      const committed = committedSweepRef.current;
+      if (!committed || committed.song !== curSong || committed.activeIdx !== idxNow) {
+        // The layout effect paints and restarts the loop after the new
+        // line has committed. Updating here would target the old nodes.
+        setDisplayPosMs(nextDisplay);
+        return;
       }
 
-      const isVerbatim = curSong.meta.lyric_type === "verbatim";
-      const idxNow = findActiveLineIndex(curSong.lines, nextDisplay);
-      if (idxNow !== lastEmittedLineIdx || Number.isNaN(lastEmittedPos)) {
-        lastEmittedLineIdx = idxNow;
-        lastEmittedPos = nextDisplay;
-        setDisplayPosMs(nextDisplay);
-      }
-      // DOM-only updates between line changes; never reconcile the entire
-      // React overlay at the monitor refresh rate.
-      const selected = idxNow >= 0 ? curSong.lines[idxNow] : null;
-      if (isVerbatim && selected) {
-        for (const el of sweepStageRef.current?.querySelectorAll<HTMLElement>("[data-sweep-start]") ?? []) {
-          const start = Number(el.dataset.sweepStart);
-          const end = Number(el.dataset.sweepEnd);
-          const pct = (computeSweepProgress(start, end, nextDisplay) * 100).toFixed(2) + "%";
-          if (el.style.getPropertyValue("--sweep") !== pct) el.style.setProperty("--sweep", pct);
+      paintSweep(committed.elements, idxNow, nextDisplay);
+      if (!c.isPlaying || (c.durationMs > 0 && pos >= c.durationMs)) return;
+
+      // Rendered intervals, not the raw words, are authoritative.
+      // A ruby may span a gap between words; uncovered characters inherit
+      // the line timing and a zero-length word is rendered for at least 1ms.
+      let active = false;
+      let wakeAt = curSong.lines[idxNow + 1]?.start_ms ?? Infinity;
+      if (idxNow >= 0) {
+        for (const { interval } of committed.elements) {
+          if (!interval) continue;
+          const { start, end } = interval;
+          if (nextDisplay >= start && nextDisplay < end) active = true;
+          else if (start > nextDisplay) wakeAt = Math.min(wakeAt, start);
         }
       }
-      if (!c.isPlaying) return;
-      const words = isVerbatim ? selected?.words ?? [] : [];
-      const activeWord = words.some(w => nextDisplay >= w.start_ms && nextDisplay < w.start_ms + w.duration_ms);
-      if (activeWord) {
+      if (active) {
         rafId = requestAnimationFrame(loop);
-      } else {
-        const nextWord = words.find(w => w.start_ms > nextDisplay)?.start_ms;
-        const nextLine = curSong.lines[idxNow + 1]?.start_ms;
-        const wakeAt = Math.min(nextWord ?? Infinity, nextLine ?? Infinity);
-        if (Number.isFinite(wakeAt)) lineTimer = window.setTimeout(ensureLoop, Math.min(60_000, Math.max(1, wakeAt - nextDisplay)));
+      } else if (Number.isFinite(wakeAt)) {
+        lineTimer = window.setTimeout(ensureLoop, Math.min(60_000, Math.max(1, wakeAt - nextDisplay)));
       }
     };
 
@@ -211,6 +224,7 @@ export default function OverlayApp() {
         if (!seenSong && (!lastTick || (lastTick.connected === init.connected &&
             lastTick.app_id === init.app_id && lastTick.title === init.title && lastTick.artist === init.artist &&
             lastTick.album === init.album))) {
+          songRevisionRef.current += 1;
           setSong(init.current_song);
         }
         if (lastTick) return;
@@ -262,6 +276,7 @@ export default function OverlayApp() {
     const unlistenSong = listen<LoadedSong | null>("song-loaded", (ev) => {
       if (!mounted) return;
       seenSong = true;
+      songRevisionRef.current += 1;
       setSong(ev.payload);
       ensureLoop();
     });
@@ -305,6 +320,30 @@ export default function OverlayApp() {
     return buildRenderSegments(currentLine, overlay.show_ruby);
   }, [currentLine, overlay.show_ruby]);
 
+  useLayoutEffect(() => {
+    const elements = Array.from(
+      sweepStageRef.current?.querySelectorAll<HTMLElement>("[data-sweep]") ?? [],
+      el => ({
+        el,
+        interval: el.hasAttribute("data-sweep-start") && el.hasAttribute("data-sweep-end")
+          ? { start: Number(el.dataset.sweepStart), end: Number(el.dataset.sweepEnd) }
+          : null,
+      }),
+    );
+    committedSweepRef.current = { song, activeIdx, elements };
+    const c = clockRef.current;
+    const pos = Math.round(playbackPosition(c, performance.now()) + c.effectiveOffsetMs);
+    const currentIdx = findActiveLineIndex(lines, pos);
+    if (currentIdx !== activeIdx) {
+      // Song changes can commit before the next animation frame. Snap
+      // synchronously to the correct line before the browser paints it.
+      setDisplayPosMs(pos);
+      return;
+    }
+    paintSweep(elements, activeIdx, pos);
+    wakeLoopRef.current?.();
+  }, [song, activeIdx, currentLine, segments]);
+
   const songTrackFlags = useMemo(() => {
     let hasRuby = false;
     let hasRomaji = false;
@@ -344,8 +383,8 @@ export default function OverlayApp() {
   const writer = useOffsetWriter(song?.folder_path ?? "", false, err =>
     setFailure(fmt(t.toastOffsetFailed, { err: String(err) })), undefined, saved =>
       setSong(current => current?.folder_path === saved.folder_path
-        ? { ...current, meta: { ...current.meta, offset_ms: saved.meta.offset_ms } } : current));
-  writer.value(song?.folder_path ?? "", song?.meta.offset_ms);
+        ? { ...current, meta: { ...current.meta, offset_ms: saved.meta.offset_ms } } : current),
+    () => songRevisionRef.current);
   const nudgeOffset = (delta: number) => {
     if (song) writer.add(song.folder_path, song.meta.offset_ms, delta);
   };
@@ -368,31 +407,20 @@ export default function OverlayApp() {
     }
   };
 
-  const renderSweepPos = playbackPosition(clockRef.current, performance.now()) + clockRef.current.effectiveOffsetMs;
-  const renderChunk = (chunk: TimedCharChunk, key: string, forceFull: boolean) => {
-    const prog = forceFull
-      ? 1
-      : chunk.isVerbatim
-        ? computeSweepProgress(chunk.startMs, chunk.endMs, renderSweepPos)
-        : activeIdx >= 0
-          ? 1
-          : 0;
-    const pct = (prog * 100).toFixed(2);
-    return (
-      <span
-        key={key}
-        className="karaoke-chunk"
-        data-sweep-start={!forceFull && chunk.isVerbatim ? chunk.startMs : undefined}
-        data-sweep-end={!forceFull && chunk.isVerbatim ? chunk.endMs : undefined}
-        style={{
-          "--sweep": pct + "%",
-          backgroundImage: `linear-gradient(90deg, ${overlay.active_color} var(--sweep), ${overlay.inactive_color} var(--sweep))`,
-        } as React.CSSProperties}
-      >
-        {chunk.text}
-      </span>
-    );
-  };
+  const renderChunk = (chunk: TimedCharChunk, key: string) => (
+    <span
+      key={key}
+      className="karaoke-chunk"
+      data-sweep=""
+      data-sweep-start={chunk.isVerbatim ? chunk.startMs : undefined}
+      data-sweep-end={chunk.isVerbatim ? chunk.endMs : undefined}
+      style={{
+        backgroundImage: `linear-gradient(90deg, ${overlay.active_color} var(--sweep, 0%), ${overlay.inactive_color} var(--sweep, 0%))`,
+      }}
+    >
+      {chunk.text}
+    </span>
+  );
 
   return (
     <div
@@ -430,6 +458,7 @@ export default function OverlayApp() {
           <button
             className={`tb-btn ${overlay.position_mode === "bottom_center" ? "active" : ""}`}
             title={t.overlayPinBottomTitle}
+            aria-pressed={overlay.position_mode === "bottom_center"}
             onClick={() =>
               patchOverlay({
                 position_mode:
@@ -459,18 +488,21 @@ export default function OverlayApp() {
           <span className="tb-sep" />
           <button
             className={`tb-btn ${overlay.show_ruby ? "active" : ""}`}
+            aria-pressed={overlay.show_ruby}
             onClick={() => patchOverlay({ show_ruby: !overlay.show_ruby })}
           >
             {t.overlayRuby}
           </button>
           <button
             className={`tb-btn ${overlay.show_romaji ? "active" : ""}`}
+            aria-pressed={overlay.show_romaji}
             onClick={() => patchOverlay({ show_romaji: !overlay.show_romaji })}
           >
             {t.overlayRomaji}
           </button>
           <button
             className={`tb-btn ${overlay.show_translation ? "active" : ""}`}
+            aria-pressed={overlay.show_translation}
             onClick={() =>
               patchOverlay({ show_translation: !overlay.show_translation })
             }
@@ -479,6 +511,7 @@ export default function OverlayApp() {
           </button>
           <button
             className={`tb-btn ${overlay.dual_line ? "active" : ""}`}
+            aria-pressed={overlay.dual_line}
             onClick={() => patchOverlay({ dual_line: !overlay.dual_line })}
           >
             {t.overlayDual}
@@ -487,6 +520,7 @@ export default function OverlayApp() {
           <button
             className="tb-btn"
             title={t.overlayShrinkFontTitle}
+            aria-label={t.overlayShrinkFontTitle}
             onClick={() =>
               patchOverlay({ font_size: Math.max(16, overlay.font_size - 2) })
             }
@@ -496,6 +530,7 @@ export default function OverlayApp() {
           <button
             className="tb-btn"
             title={t.overlayGrowFontTitle}
+            aria-label={t.overlayGrowFontTitle}
             onClick={() =>
               patchOverlay({ font_size: Math.min(96, overlay.font_size + 2) })
             }
@@ -503,7 +538,7 @@ export default function OverlayApp() {
             <Plus size={12} />
           </button>
           <span className="tb-sep" />
-          <button className="tb-btn" title={t.overlayOpenMainTitle} onClick={handleShowMain}>
+          <button className="tb-btn" title={t.overlayOpenMainTitle} aria-label={t.overlayOpenMainTitle} onClick={handleShowMain}>
             <SlidersHorizontal size={12} />
           </button>
           <button
@@ -552,36 +587,30 @@ export default function OverlayApp() {
                   return (
                     <React.Fragment key={`p-${idx}`}>
                       {seg.chunks.map((c, ci) =>
-                        renderChunk(c, `p-${idx}-${ci}`, false),
+                        renderChunk(c, `p-${idx}-${ci}`),
                       )}
                     </React.Fragment>
                   );
                 }
 
-                const rtProg = seg.isVerbatim
-                  ? computeSweepProgress(seg.startMs, seg.endMs, renderSweepPos)
-                  : activeIdx >= 0
-                    ? 1
-                    : 0;
-                const rtPct = (rtProg * 100).toFixed(2);
                 return (
                   <span key={`r-${idx}`} className="lyric-ruby">
                     <span className="lyric-ruby-base">
                       {seg.chunks.map((c, ci) =>
-                        renderChunk(c, `r-${idx}-${ci}`, false),
+                        renderChunk(c, `r-${idx}-${ci}`),
                       )}
                     </span>
                     <span
                       className="lyric-rt karaoke-chunk"
+                      data-sweep=""
                       data-sweep-start={seg.isVerbatim ? seg.startMs : undefined}
                       data-sweep-end={seg.isVerbatim ? seg.endMs : undefined}
                       style={{
-                        "--sweep": rtPct + "%",
                         fontSize: `${overlay.ruby_font_size}px`,
                         fontFamily: formatCssFontFamily(
                           overlay.ruby_font_family || overlay.font_family,
                         ),
-                        backgroundImage: `linear-gradient(90deg, ${overlay.active_color} var(--sweep), ${overlay.inactive_color} var(--sweep))`,
+                        backgroundImage: `linear-gradient(90deg, ${overlay.active_color} var(--sweep, 0%), ${overlay.inactive_color} var(--sweep, 0%))`,
                       } as React.CSSProperties}
                     >
                       {seg.reading}

@@ -223,21 +223,29 @@ export const LyricsTab: React.FC<LyricsTabProps> = ({
                         </span>
                       );
                     }
+                    const edit = () => onEditRuby({
+                      folderPath: song.folder_path,
+                      lineText: line.text,
+                      lineIndex: line.index,
+                      ruby: seg.ruby,
+                      newReading: seg.reading,
+                      saveGlobal: false,
+                    });
                     return (
                       <ruby
                         key={si}
                         className="studio-ruby"
+                        role="button"
+                        tabIndex={0}
                         title={t.clickToEditRubyTitle}
-                        onClick={() =>
-                          onEditRuby({
-                            folderPath: song.folder_path,
-                            lineText: line.text,
-                            lineIndex: line.index,
-                            ruby: seg.ruby,
-                            newReading: seg.reading,
-                            saveGlobal: false,
-                          })
-                        }
+                        aria-label={`${seg.ruby.base} (${seg.reading}) · ${t.clickToEditRubyTitle}`}
+                        onClick={edit}
+                        onKeyDown={(e) => {
+                          if (!e.nativeEvent.isComposing && (e.key === "Enter" || e.key === " ")) {
+                            e.preventDefault();
+                            edit();
+                          }
+                        }}
                       >
                         {seg.ruby.base}
                         <rt className="studio-rt">{seg.reading}</rt>

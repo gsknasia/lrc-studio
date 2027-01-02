@@ -26,6 +26,11 @@ pub const META_FILE: &str = "meta.json";
 pub const INDEX_FILE: &str = "index.json";
 pub const CUSTOM_READINGS_FILE: &str = "custom_readings.toml";
 
+/// Accept UTF-8 files saved with a BOM, without altering non-leading text.
+pub(crate) fn strip_bom(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
+
 #[cfg(test)]
 use crate::model::lrc::parse_lrc;
 #[cfg(test)]

@@ -286,10 +286,16 @@
 }
 
 @media (max-width: 860px) {
+  .topbar-tools-anchor {
+    position: static;
+  }
+
   .topbar-floating-drawer {
     top: calc(100% + 8px);
-    right: 0;
-    max-width: min(92vw, 360px);
+    right: 8px;
+    width: max-content;
+    max-width: min(calc(100% - 16px), 360px);
+    border-radius: 14px;
     flex-wrap: wrap;
     transform: translate3d(0, -6px, 0) scale(.96);
   }

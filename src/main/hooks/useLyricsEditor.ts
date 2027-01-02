@@ -8,6 +8,8 @@ import type { RawFileKind } from "../components/FilesTab";
 import type { EditingRubyState } from "../components/LyricsTab";
 import type { TabId } from "../components/Sidebar";
 
+const normalizeNewlines = (text: string) => text.replace(/\r\n?/g, "\n");
+
 interface Options {
   t: Messages;
   song: LoadedSong | null;
@@ -47,7 +49,7 @@ export function useLyricsEditor({
   const setRawContent = (text: string) => {
     if (!draft || saving) return;
     const next = { ...draft, text };
-    updateDraft(text === draft.original ? undefined : next);
+    updateDraft(normalizeNewlines(text) === normalizeNewlines(draft.original) ? undefined : next);
     setRaw({ key: rawKey, draft: next });
   };
   // Ruby inline edit modal
@@ -73,9 +75,13 @@ export function useLyricsEditor({
       try {
         const stored = JSON.parse(localStorage.getItem(draftKey) ?? "null");
         if (typeof stored?.text === "string" && typeof stored?.original === "string") {
-          cached = { text: stored.text, original: stored.original };
-          drafts.current.set(rawKey, cached);
-          showToast(t.draftRestored);
+          if (normalizeNewlines(stored.text) === normalizeNewlines(stored.original)) {
+            localStorage.removeItem(draftKey);
+          } else {
+            cached = { text: stored.text, original: stored.original };
+            drafts.current.set(rawKey, cached);
+            showToast(t.draftRestored);
+          }
         }
       } catch {
         showToast(t.draftUnavailable);
@@ -132,7 +138,7 @@ export function useLyricsEditor({
     setSaving(true);
     busy.current = true;
     try {
-      const reloaded = await invoke<LoadedSong>("save_raw_companion_file", {
+      const result = await invoke<{song: LoadedSong | null; reload_warning: string | null}>("save_raw_companion_file", {
         fileKind: rawKind,
         content: rawContent,
         original: draft.original,
@@ -143,8 +149,8 @@ export function useLyricsEditor({
         ? { key: rawKey, draft: { original: rawContent, text: rawContent } }
         : current);
       if (folder !== context.current.folder) return;
-      syncAfterEdit(reloaded);
-      showToast(fmt(t.toastSavedRaw, { kind: rawKind }));
+      if (result.song) syncAfterEdit(result.song);
+      showToast([fmt(t.toastSavedRaw, { kind: rawKind }), result.reload_warning].filter(Boolean).join(" — "));
     } catch (e) {
       if (folder !== context.current.folder) return;
       showToast(fmt(t.toastSaveFailed, { err: String(e) }));

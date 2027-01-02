@@ -666,3 +666,10 @@
 .vm-line:hover .vm-trans {
   color: rgba(255, 255, 255, 0.8);
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .vm-shell, .vm-shell.vm-exiting { animation: none; }
+  .vm-shell .vm-bg-canvas, .vm-shell .vm-corner-bar, .vm-shell .vm-grid,
+  .vm-shell .vm-cover-lg, .vm-shell .vm-lyric-viewport[aria-hidden],
+  .vm-shell .vm-line { transition: none; }
+}

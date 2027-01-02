@@ -4,10 +4,17 @@ use crate::{
     model,
 };
 use std::{
-    sync::atomic::Ordering,
+    sync::{atomic::{AtomicU64, Ordering}, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager};
+fn invalidate_disconnected_track(last: &Mutex<crate::player::RecordingKey>, generation: &AtomicU64) {
+    // Clear the matching key under the same lock used to bind a new loader generation.
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    *last = Default::default();
+    generation.fetch_add(1, Ordering::SeqCst);
+}
+
 pub fn start(tick_handle: tauri::AppHandle) {
     // Spawn adaptive SMTC sync & auto-track-change lyric loader loop:
     //    - Uses `snapshot_light()` so the base64 cover art string is NEVER cloned on ticks.
@@ -40,7 +47,9 @@ pub fn start(tick_handle: tauri::AppHandle) {
             let state = tick_handle.state::<AppState>();
             commands::flush_geometry_if_due(&tick_handle);
             let snap = state.player.snapshot_light();
-            if was_connected && !snap.connected { state.track_generation.fetch_add(1, Ordering::SeqCst); }
+            if was_connected && !snap.connected {
+                invalidate_disconnected_track(&state.last_loaded_track_key, &state.track_generation);
+            }
             was_connected = snap.connected;
             let active_player_key = model::detect_player_key(&snap.app_id).to_string();
             let global_off = state
@@ -73,8 +82,8 @@ pub fn start(tick_handle: tauri::AppHandle) {
                 fallback_dur
             };
 
-            let main_visible = tick_handle
-                .get_webview_window("main")
+            let main_visible = !tick_handle.state::<commands::WindowLifecycle>().hidden()
+                && tick_handle.get_webview_window("main")
                 .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
             let overlay_visible = tick_handle
                 .get_webview_window("overlay")
@@ -87,12 +96,13 @@ pub fn start(tick_handle: tauri::AppHandle) {
             last_overlay_visible = overlay_visible;
 
             let state_sig = format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
                 snap.connected,
                 snap.is_playing,
                 snap.app_id,
                 snap.title,
                 snap.artist,
+                snap.album,
                 effective_duration_ms,
                 snap.has_timeline,
                 eff_off,
@@ -250,4 +260,26 @@ pub fn start(tick_handle: tauri::AppHandle) {
             }
         }
     });
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_invalidates_inflight_loader_and_allows_same_track_reload() {
+        let key = crate::player::RecordingKey {
+            app_id: "player".into(),
+            title: "track".into(),
+            artist: "artist".into(),
+            album: "album".into(),
+        };
+        let stored = Mutex::new(key.clone());
+        let generation = AtomicU64::new(5);
+        invalidate_disconnected_track(&stored, &generation);
+        assert_eq!(generation.load(Ordering::SeqCst), 6);
+        assert_ne!(*stored.lock().unwrap(), key);
+        assert_eq!(*stored.lock().unwrap(), Default::default());
+    }
 }

@@ -42,7 +42,11 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
         if !parsed.lines.iter().any(|line| !line.text.trim().is_empty()) {
             return Err("No valid lyric lines".into());
         }
-        updated_offset = Some((orig_parsed.offset_ms, parsed.offset_ms, parsed.lyric_type));
+        updated_offset = Some((
+            crate::model::lrc::extract_lrc_offset_ms(original),
+            parsed.offset_ms,
+            parsed.lyric_type,
+        ));
     } else if path.ends_with(RUBY_FILE) {
         let pairs = parse_ruby_companion_lrc_checked(content)?;
         if pairs.is_empty() {
@@ -69,9 +73,38 @@ pub fn save_checked(path: &Path, original: &str, content: &str) -> Result<(), St
     if let (Some((disk_tag, new_tag, lyric_type)), Some(parent)) = (updated_offset, path.parent()) {
         let meta_path = parent.join(META_FILE);
         let mut raw = match read_optional(&meta_path)? {
-            Some(text) => serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+            Some(text) => serde_json::from_str::<serde_json::Value>(super::strip_bom(&text))
                 .map_err(|e| format!("meta.json: {e}"))?,
-            None => serde_json::to_value(load_song_locked(parent)?.meta).map_err(|e| e.to_string())?,
+            None => {
+                // A broken original must not prevent repairing it with a valid draft.
+                // Recover validated metadata if possible; otherwise derive it from
+                // the checked draft while retaining the original disk offset base.
+                let fallback = match load_song_locked(parent) {
+                    Ok(song) => song.meta,
+                    Err(_) => {
+                        let parsed = parse_lrc_checked(content)?;
+                        let folder_name = parent.file_name()
+                            .map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                        SongMeta {
+                            title: parsed.title.unwrap_or_else(|| folder_name.clone()),
+                            artist: parsed.artist.unwrap_or_default(),
+                            album: parsed.album.unwrap_or_default(),
+                            duration_ms: 0,
+                            source: parsed.by.unwrap_or_else(|| "local".to_string()),
+                            source_id: None,
+                            offset_ms: disk_tag.unwrap_or_default(),
+                            embedded_offset_ms: disk_tag,
+                            lyric_type: parsed.lyric_type.unwrap_or(LyricType::Line),
+                            song_number: parse_folder_number(&folder_name),
+                            folder_name,
+                            updated_at: Utc::now().to_rfc3339(),
+                            cover_url: None,
+                            no_lyrics: false,
+                        }
+                    }
+                };
+                serde_json::to_value(fallback).map_err(|e| e.to_string())?
+            },
         };
         let mut meta: SongMeta = serde_json::from_value(raw.clone())
             .map_err(|e| format!("meta.json: {e}"))?;
@@ -135,7 +168,7 @@ fn recover_meta_from_backups(
         let Ok(Some(text)) = read_optional(&bak_path) else {
             continue;
         };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(super::strip_bom(&text)) else {
             continue;
         };
         let Ok(meta) = serde_json::from_value::<SongMeta>(val.clone()) else {
@@ -211,7 +244,7 @@ pub(crate) fn load_song_locked(folder: &Path) -> Result<LoadedSong, String> {
 
     let (mut meta, has_embedded_field) = match read_optional(&meta_path) {
         Ok(Some(raw_meta)) => {
-            match serde_json::from_str::<serde_json::Value>(raw_meta.trim_start_matches('\u{feff}')).and_then(|val| {
+            match serde_json::from_str::<serde_json::Value>(super::strip_bom(&raw_meta)).and_then(|val| {
                 let has_field = val.get("embedded_offset_ms").is_some();
                 serde_json::from_value::<SongMeta>(val).map(|m| (m, has_field))
             }) {
@@ -406,27 +439,50 @@ pub fn save_bundle(
             (format_numbered_folder(num), Some(num))
         };
 
-    let mut preserve_old_offset = None;
-    let previous = lyrics_dir.join(&folder_name).join(META_FILE);
+    let existing_folder = lyrics_dir.join(&folder_name);
+    // The actual lyric on disk determines the old companion timeline, even when
+    // metadata is absent or the user has externally changed the main offset.
+    let disk_old_offset = if new_folder {
+        Ok(None)
+    } else {
+        read_optional(&existing_folder.join(LYRIC_FILE))
+            .map(|text| text.as_deref().and_then(crate::model::lrc::extract_lrc_offset_ms))
+    };
+    let incoming = meta.embedded_offset_ms;
+    let mut old_companion_offset = disk_old_offset.as_ref().ok().copied().flatten();
+    let previous = existing_folder.join(META_FILE);
     if let Some(json) = read_optional(&previous)? {
-        let old: SongMeta = serde_json::from_str(json.trim_start_matches('\u{feff}')).map_err(|e|
+        let saved: serde_json::Value = serde_json::from_str(super::strip_bom(&json)).map_err(|e|
             format!("meta.json 已损坏；请先恢复备份，原歌词未覆盖: {e}"))?;
-        // Legacy metadata stored only the total. Recover its base from the original LRC.
-        let legacy = serde_json::from_str::<serde_json::Value>(json.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?
-            .get("embedded_offset_ms").is_none();
-        let old_tag = if legacy {
-            read_optional(&lyrics_dir.join(&folder_name).join(LYRIC_FILE))?
-                .as_deref()
-                .and_then(crate::model::lrc::extract_lrc_offset_ms)
-        } else { old.embedded_offset_ms };
-        let incoming = meta.embedded_offset_ms;
-        if old_tag != incoming { preserve_old_offset = Some(old_tag.unwrap_or_default()); }
+        let old: SongMeta = serde_json::from_value(saved.clone()).map_err(|e|
+            format!("meta.json 已损坏；请先恢复备份，原歌词未覆盖: {e}"))?;
+        // The metadata's stored total and embedded tag form a pair for recovering
+        // manual calibration; legacy metadata did not store the second value.
+        let old_tag = if saved.get("embedded_offset_ms").is_none() {
+            // Legacy metadata cannot reconstruct calibration if the original
+            // lyric is unreadable. Do not guess in that case.
+            disk_old_offset.as_ref().map_err(|err| err.clone()).copied()?
+        } else {
+            old.embedded_offset_ms
+        };
+        if let Err(err) = &disk_old_offset {
+            // An explicit replacement can repair unreadable original lyric content
+            // when valid metadata still records its old offset. Commit checks
+            // continue to reject unsafe paths and journal the original file.
+            eprintln!("Using saved offset for unreadable old lyric: {err}");
+            old_companion_offset = old_tag;
+        }
         if meta.album.trim().is_empty() { meta.album = old.album.clone(); }
         if meta.duration_ms == 0 { meta.duration_ms = old.duration_ms; }
         if meta.cover_url.is_none() && meta.album == old.album { meta.cover_url = old.cover_url.clone(); }
         meta.offset_ms = old.offset_ms;
         replace_embedded_offset(meta, old_tag, incoming);
+    } else if let Err(err) = disk_old_offset {
+        return Err(err);
     }
+    let preserve_old_offset = (!new_folder
+        && old_companion_offset.unwrap_or_default() != incoming.unwrap_or_default())
+        .then_some(old_companion_offset.unwrap_or_default());
     meta.cover_url = meta.cover_url.as_deref().and_then(crate::sources::safe_cover_url);
     meta.folder_name = folder_name.clone();
     meta.song_number = song_num;
@@ -494,12 +550,36 @@ pub fn save_bundle(
     if let Some(old_offset) = preserve_old_offset {
         for file in [TRANS_FILE, ROMA_FILE, RUBY_FILE] {
             let path = folder.join(file);
-            if !writes.iter().any(|(p, _)| p == &path) {
-                if let Some(content) = read_optional(&path)? {
-                    if crate::model::lrc::extract_lrc_offset_ms(&content).is_none() {
-                        writes.push((path, format!("[offset:{old_offset}]\n{}", content.trim_start_matches('\u{feff}'))));
-                    }
+            if writes.iter().any(|(p, _)| p == &path) {
+                continue;
+            }
+            // A retained companion may be a broken external draft or exceed the
+            // parser limits. Do not overwrite it, and don't prevent replacing a
+            // valid main lyric solely because an unrelated file cannot be parsed.
+            let content = match read_optional(&path) {
+                Ok(Some(content)) => content,
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!("Retaining unreadable companion unchanged: {err}");
+                    continue;
                 }
+            };
+            if crate::model::lrc::extract_lrc_offset_ms(&content).is_some() {
+                continue;
+            }
+            let patched = format!("[offset:{old_offset}]\n{}", super::strip_bom(&content));
+            let valid = if file == RUBY_FILE {
+                parse_ruby_companion_lrc_checked(&patched).is_ok_and(|pairs| {
+                    !pairs.is_empty()
+                        && pairs.iter().all(|(_, body)| crate::model::lrc::parse_inline_ruby_expr(body).is_ok())
+                })
+            } else {
+                parse_companion_lrc_checked(&patched).is_ok_and(|pairs| !pairs.is_empty())
+            };
+            if patched.len() <= MAX_LYRIC_FILE_BYTES && valid {
+                writes.push((path, patched));
+            } else {
+                eprintln!("Retaining invalid or oversized companion unchanged: {}", path.display());
             }
         }
     }
@@ -578,6 +658,7 @@ pub fn save_roma_file(folder: &Path, lines: &[LyricLine]) -> Result<(), String> 
         lines,
         |l| l.romaji.as_deref(),
     );
+    parse_companion_lrc_checked(&content)?;
     atomic_write(folder.join(ROMA_FILE), content).map_err(|e| format!("写入 roma.lrc 失败: {e}"))
 }
 
@@ -587,6 +668,18 @@ pub fn save_ruby_and_roma_files(
     lines: &[LyricLine],
     save_ruby: bool,
     save_roma: bool,
+) -> Result<(), String> {
+    save_ruby_and_roma_files_checked(folder, lines, save_ruby, save_roma, &[])
+}
+
+/// Commit generated annotations only if their input snapshots have not changed.
+/// The caller captures these snapshots under WRITER before generating off-lock.
+pub fn save_ruby_and_roma_files_checked(
+    folder: &Path,
+    lines: &[LyricLine],
+    save_ruby: bool,
+    save_roma: bool,
+    before: &[(PathBuf, Option<String>)],
 ) -> Result<(), String> {
     let mut writes: Vec<(PathBuf, String)> = Vec::new();
     if save_ruby {
@@ -618,6 +711,12 @@ pub fn save_ruby_and_roma_files(
     let _guard = transaction::WRITER
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    transaction::recover(folder).map_err(|e| e.to_string())?;
+    for (path, snapshot) in before {
+        if &read_optional(path)? != snapshot {
+            return Err("Lyric or annotation changed on disk. Please regenerate again.".into());
+        }
+    }
     transaction::commit(&refs).map_err(|e| format!("写入伴生歌词文件失败: {e}"))
 }
 
@@ -630,7 +729,7 @@ pub fn update_song_no_lyrics(folder: &Path, no_lyrics: bool) -> Result<(), Strin
     transaction::recover(folder).map_err(|e| e.to_string())?;
     super::ensure_regular(&meta_path)?;
     let mut meta: SongMeta = match read_optional(&meta_path)? {
-        Some(text) => serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("meta.json: {e}"))?,
+        Some(text) => serde_json::from_str(super::strip_bom(&text)).map_err(|e| format!("meta.json: {e}"))?,
         None => load_song_locked(folder)?.meta,
     };
     meta.no_lyrics = no_lyrics;
@@ -690,7 +789,7 @@ pub fn create_no_lyrics_song(
     let meta_path = folder.join(META_FILE);
     let mut meta = match read_optional(&meta_path)? {
         Some(json) => {
-            serde_json::from_str::<SongMeta>(&json).map_err(|e| format!("meta.json: {e}"))?
+            serde_json::from_str::<SongMeta>(super::strip_bom(&json)).map_err(|e| format!("meta.json: {e}"))?
         }
         None => SongMeta {
             title: title.trim().to_string(),

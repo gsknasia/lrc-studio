@@ -243,11 +243,18 @@ pub fn patch_single_line_ruby_lrc(
     static LEADING_TS_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"^\[(\d{1,12}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap()
     });
-    let Some(existing) = existing_ruby_lrc.filter(|s| !s.trim().is_empty()) else {
-        return Ok(serialize_ruby_lrc(lines));
-    };
     let Some(target) = lines.get(line_index) else {
         return Err("Invalid lyric line index".into());
+    };
+    // Spacer rows are deliberately excluded by the matcher and by full serialization.
+    // Reject an empty edit instead of repeatedly appending unmatchable timestamp rows.
+    if target.text.trim().is_empty() {
+        return Err("Cannot edit ruby for an empty lyric line".into());
+    }
+    let Some(existing) = existing_ruby_lrc.filter(|s| !s.trim().is_empty()) else {
+        let output = serialize_ruby_lrc(lines);
+        parse_ruby_companion_lrc_checked(&output)?;
+        return Ok(output);
     };
     let ruby_offset = extract_lrc_offset_ms(existing);
     let target_time = if ruby_offset.is_none() {

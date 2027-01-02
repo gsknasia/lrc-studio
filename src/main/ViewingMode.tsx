@@ -88,7 +88,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     readBoolPref("lrcstudio_vm_show_lyrics", true),
   );
   const activeSong =
-    viewingShowLyrics && song && !song.meta.no_lyrics && song.lines.length
+    player?.connected && viewingShowLyrics && song && !song.meta.no_lyrics && song.lines.length
       ? song
       : null;
   const [outgoing, setOutgoing] = useState(activeSong);
@@ -104,7 +104,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   const displayed = activeSong ?? outgoing;
   const lines = displayed?.lines ?? EMPTY_LINES;
   const isNoLyrics =
-    !activeSong && Boolean(!viewingShowLyrics || song?.meta.no_lyrics || player?.connected);
+    !activeSong && Boolean(player?.connected && (!viewingShowLyrics || song?.meta.no_lyrics || player?.connected));
   const fading = !activeSong && !!outgoing;
 
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -308,6 +308,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
     displayedFolderPath: displayed?.folder_path,
     fading,
     durationMs: player?.duration_ms,
+    connected: Boolean(player?.connected),
     layoutDeps: [
       mainScale,
       viewingTransSize,
@@ -319,9 +320,9 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
   });
 
   const titleText =
-    song?.meta.title || (player?.connected && player.title ? player.title : t.waitingPlayback);
+    player?.connected ? song?.meta.title || player.title || t.waitingPlayback : t.waitingPlayback;
   const artistText =
-    song?.meta.artist || (player?.connected && player.artist ? player.artist : t.openPlayerHint);
+    player?.connected ? song?.meta.artist || player.artist || t.openPlayerHint : t.openPlayerHint;
 
   return (
     <div
@@ -459,7 +460,7 @@ export const ViewingMode: React.FC<ViewingModeProps> = ({
                 tabIndex={seek.enabled ? 0 : undefined}
                 aria-label={t.transportSeek}
                 aria-valuemin={0}
-                aria-valuemax={player?.duration_ms || 0}
+                aria-valuemax={player?.connected ? player.duration_ms || 0 : 0}
                 {...seek.handlers}
               >
                 <div className="vm-prog-track">

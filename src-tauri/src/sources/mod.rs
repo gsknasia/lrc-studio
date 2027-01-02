@@ -9,7 +9,7 @@ pub mod scoring;
 pub use auto_fetch::*;
 pub use scoring::*;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use reqwest::Client;
@@ -51,16 +51,32 @@ impl FetchFailureKind {
 
 pub fn classify_provider_error(err: &str) -> FetchFailureKind {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("not_found:") || lower.contains("no lyrics") || err.contains("未返回有效歌词") || err.contains("未返回歌词") || err.contains("歌词解析结果为空") {
+    // reqwest attaches the request URL to its diagnostics. Numeric song IDs or
+    // query text are not status codes, and parser resource limits are not throttling.
+    let reason = lower.split(" for url").next().unwrap_or(&lower);
+    if reason.starts_with("not_found:")
+        || reason.contains("no lyrics")
+        || reason.contains("未返回有效歌词")
+        || reason.contains("未返回歌词")
+        || reason.contains("歌词解析结果为空")
+        || reason.contains("歌词内容为空")
+        || reason.contains("未包含歌词内容")
+        || reason.contains("歌词解析为空")
+    {
         FetchFailureKind::NotFound
-    } else if lower.contains("429")
-        || lower.contains("406")
-        || lower.contains("-460")
-        || lower.contains("rate")
-        || lower.contains("limit")
-        || lower.contains("throttl")
-        || err.contains("限流")
-        || err.contains("频繁")
+    } else if reason.starts_with("rate_limited:")
+        || matches!(reason.trim(), "429" | "406" | "-460")
+        || reason.match_indices("status ").any(|(idx, marker)| {
+            let code = reason[idx + marker.len()..].split(|ch: char| !ch.is_ascii_digit()).next();
+            matches!(code, Some("429" | "406"))
+        })
+        || ["(429)", "(406)", "(-460)",
+            "(429 too many requests)", "(406 not acceptable)", "rate limit",
+            "too many requests", "throttled", "throttling"]
+            .iter().any(|marker| reason.contains(*marker))
+        || reason.contains("限流")
+        || reason.contains("请求频繁")
+        || reason.contains("操作频繁")
     {
         FetchFailureKind::RateLimited
     } else {
@@ -111,7 +127,10 @@ pub struct AutoFetchOutcome {
 // Bound the decoded body (Content-Length alone doesn't cover chunking or gzip).
 async fn response_bytes(response: reqwest::Response) -> Result<Vec<u8>, String> {
     const MAX_RESPONSE: usize = 8 * 1024 * 1024;
-    let mut response = response.error_for_status().map_err(|e| e.to_string())?;
+    let status = response.status();
+    let mut response = response.error_for_status().map_err(|e| {
+        format!("HTTP status {}: {e}", status.as_u16())
+    })?;
     if response.content_length().is_some_and(|size| size > MAX_RESPONSE as u64) {
         return Err("Response too large".into());
     }
@@ -141,18 +160,54 @@ fn compensate_embedded_offsets_for_translation() {
     assert_eq!(companion_time(100, Some(200), None), None);
 }
 
+/// Common catalog URL allowlist for persistence, thumbnails and HD download.
+/// Always upgrade permitted legacy HTTP URLs to HTTPS before returning them.
+pub(crate) fn catalog_cover_url(raw: &str) -> Option<reqwest::Url> {
+    if raw.len() > 2048 {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host == "y.gtimg.cn" {
+        if url.query().is_some() {
+            return None;
+        }
+        let stem = url.path().strip_prefix("/music/photo_new/T002")?.strip_suffix(".jpg")?;
+        let (size, id) = stem.split_once("M000")?;
+        let valid_size = size.is_empty() || size.strip_prefix('R')
+            .and_then(|s| s.split_once('x'))
+            .is_some_and(|(w, h)| [w, h].iter().all(|d|
+                !d.is_empty() && d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit()) &&
+                d.parse::<u32>().is_ok_and(|n| n > 0)));
+        if !valid_size || id.is_empty() || id.len() > 64
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+    } else {
+        let valid_host = host.strip_suffix(".music.126.net").and_then(|h| h.strip_prefix('p'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let path = url.path().to_ascii_lowercase();
+        if !valid_host || path.contains("..")
+            || ![".jpg", ".jpeg", ".png", ".webp"].iter().any(|ext| path.ends_with(*ext))
+        {
+            return None;
+        }
+    }
+    url.set_scheme("https").ok()?;
+    (url.as_str().len() <= 2048).then_some(url)
+}
+
 pub(crate) fn safe_cover_url(raw: &str) -> Option<String> {
-    if raw.len() > 2048 { return None; }
-    let mut u = reqwest::Url::parse(raw).ok()?;
-    if !matches!(u.scheme(), "http"|"https") || u.port().is_some() || !u.username().is_empty()
-        || u.password().is_some() || u.fragment().is_some() { return None; }
-    let h = u.host_str()?;
-    let ncm = h.strip_suffix(".music.126.net").and_then(|h| h.strip_prefix('p'))
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    if h != "y.gtimg.cn" && !ncm { return None; }
-    if ![".jpg",".jpeg",".png",".webp"].iter().any(|ext| u.path().to_ascii_lowercase().ends_with(ext)) { return None; }
-    u.set_scheme("https").ok()?;
-    Some(u.into())
+    catalog_cover_url(raw).map(|url| url.into())
 }
 
 pub fn build_http_client() -> Client {
@@ -216,7 +271,7 @@ async fn search_qq_and_netease_inner(
         all.append(&mut list);
     }
 
-    dedup_and_sort_candidates(&mut all);
+    dedup_and_sort_candidates(&mut all, expected_title, expected_artist, expected_album, expected_duration_ms);
     (all, stats)
 }
 
@@ -319,7 +374,7 @@ pub async fn search_all(
     if let Ok(mut list) = ncm_res {
         all.append(&mut list);
     }
-    dedup_and_sort_candidates(&mut all);
+    dedup_and_sort_candidates(&mut all, expected_title, expected_artist, expected_album, expected_duration_ms);
 
     // Query the literal user input first. Only if there is no credible domestic
     // match, retry a plausible translated-name fallback with unchanged identity
@@ -334,7 +389,7 @@ pub async fn search_all(
             stats.record_result(&ncm_res);
             if let Ok(mut list) = qq_res { all.append(&mut list); }
             if let Ok(mut list) = ncm_res { all.append(&mut list); }
-            dedup_and_sort_candidates(&mut all);
+            dedup_and_sort_candidates(&mut all, expected_title, expected_artist, expected_album, expected_duration_ms);
         }
     }
 
@@ -351,7 +406,7 @@ pub async fn search_all(
             stats.record_result(&result);
             if let Ok(mut list) = result {
                 all.append(&mut list);
-                dedup_and_sort_candidates(&mut all);
+                dedup_and_sort_candidates(&mut all, expected_title, expected_artist, expected_album, expected_duration_ms);
             }
         }
     }
@@ -374,7 +429,7 @@ pub async fn search_all(
             Ok(Ok(mut lrc_list)) => {
                 stats.succeeded += 1;
                 all.append(&mut lrc_list);
-                dedup_and_sort_candidates(&mut all);
+                dedup_and_sort_candidates(&mut all, expected_title, expected_artist, expected_album, expected_duration_ms);
             }
             Ok(Err(err)) => {
                 stats.record_result::<()>(&Err(err));
@@ -453,14 +508,70 @@ pub fn manual_query_expected_meta(
     }
 }
 
-fn dedup_and_sort_candidates(all: &mut Vec<SearchCandidate>) {
-    all.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut seen = HashSet::new();
-    all.retain(|c| seen.insert(format!("{}:{}", c.source, c.source_id)));
+/// QQ's prefix search omits recording metadata, while desktop search and
+/// details provide it for the same source_id. Never let a higher *incomplete*
+/// score discard a verified duration. Prefer one authoritative record, then
+/// fill missing fields only from that exact source identity.
+fn qq_metadata_quality(c: &SearchCandidate) -> (bool, bool, bool, bool, bool) {
+    (c.duration_ms > 0, !c.album.trim().is_empty(), !c.artist.trim().is_empty(),
+     !c.title.trim().is_empty(), c.cover_url.is_some())
+}
+
+fn merge_qq_record(existing: &mut SearchCandidate, incoming: SearchCandidate) {
+    let mut other = incoming;
+    if qq_metadata_quality(&other) > qq_metadata_quality(existing) {
+        std::mem::swap(existing, &mut other);
+    }
+    if existing.title.trim().is_empty() { existing.title = other.title; }
+    if existing.artist.trim().is_empty() { existing.artist = other.artist; }
+    if existing.album.trim().is_empty() { existing.album = other.album; }
+    if existing.duration_ms == 0 { existing.duration_ms = other.duration_ms; }
+    if existing.cover_url.is_none() { existing.cover_url = other.cover_url; }
+    // Keep aliases from the authoritative record only: a conflicting duplicate
+    // must not promote incompatible metadata to a trusted alias.
+    existing.has_verbatim_hint |= other.has_verbatim_hint;
+}
+
+fn rescore_qq(c: &mut SearchCandidate, title: &str, artist: &str, album: &str, duration: u64) {
+    c.score = score_candidate_with_aliases(
+        title, artist, album, duration, &c.title, &c.title_aliases, &c.artist,
+        &c.artist_aliases, &c.album, c.duration_ms, c.has_verbatim_hint,
+    );
+}
+
+/// Merge duplicates preserving original hit order. Callers can rank for
+/// detail enrichment before sorting by the recomputed scores.
+fn merge_search_candidates(
+    all: &mut Vec<SearchCandidate>, title: &str, artist: &str, album: &str, duration: u64,
+) {
+    let mut unique: Vec<SearchCandidate> = Vec::with_capacity(all.len());
+    let mut positions = HashMap::<(String, String), usize>::new();
+    for cand in all.drain(..) {
+        let key = (cand.source.clone(), cand.source_id.clone());
+        if let Some(&idx) = positions.get(&key) {
+            let existing = &mut unique[idx];
+            if cand.source == "qqmusic" {
+                merge_qq_record(existing, cand);
+            } else if cand.score.total_cmp(&existing.score).is_gt() {
+                // Non-QQ adapters have provider-specific score adjustments.
+                *existing = cand;
+            }
+        } else {
+            positions.insert(key, unique.len());
+            unique.push(cand);
+        }
+    }
+    for c in &mut unique {
+        if c.source == "qqmusic" { rescore_qq(c, title, artist, album, duration); }
+    }
+    *all = unique;
+}
+
+fn dedup_and_sort_candidates(
+    all: &mut Vec<SearchCandidate>, title: &str, artist: &str, album: &str, duration: u64,
+) {
+    merge_search_candidates(all, title, artist, album, duration);
+    all.sort_by(|a, b| b.score.total_cmp(&a.score));
 }
 
 pub async fn fetch_candidate(
@@ -560,4 +671,125 @@ fn audit_cover_urls_are_catalog_only() {
     assert!(safe_cover_url("https://p1.music.126.net.evil.invalid/a.jpg").is_none());
     assert_eq!(safe_cover_url("http://p1.music.126.net/a.jpg").as_deref(), Some("https://p1.music.126.net/a.jpg"));
     assert!(safe_cover_url("https://y.gtimg.cn@evil.invalid/a.jpg").is_none());
+}
+
+#[cfg(test)]
+mod provider_regressions {
+    use super::*;
+
+    #[test]
+    fn provider_failure_requires_real_rate_limit_evidence() {
+        for message in [
+            "QQ音乐歌词内容为空",
+            "LRCLIB 未包含歌词内容",
+            "LRCLIB 歌词解析为空",
+            "not_found: 网易云未返回歌词",
+        ] {
+            assert_eq!(classify_provider_error(message), FetchFailureKind::NotFound, "{message}");
+        }
+        for message in [
+            "HTTP status 429: HTTP status client error (429 Too Many Requests)",
+            "HTTP status 406: HTTP status client error (406 Not Acceptable)",
+            "网易云限流 (-460)",
+            "rate_limited: QQ音乐 API (429)",
+            "429",
+        ] {
+            assert_eq!(classify_provider_error(message), FetchFailureKind::RateLimited, "{message}");
+        }
+        for message in [
+            "LRC exceeds safe parser limits",
+            "error sending request for url (https://example.test/lyric?musicid=142900)",
+            "error sending request for url (https://example.test/lyric?musicid=406)",
+            "error sending request for url (https://example.test/rate-limit?musicid=-460)",
+            "HTTP status 4290: unexpected response",
+            "provider temporarily unavailable",
+        ] {
+            assert_eq!(classify_provider_error(message), FetchFailureKind::NetworkError, "{message}");
+        }
+
+        let mut stats = ProviderSearchStats::default();
+        stats.record_result::<()>(&Err("not_found: QQ音乐歌词内容为空".into()));
+        stats.record_result::<()>(&Err("LRC exceeds safe parser limits".into()));
+        stats.record_result::<()>(&Err("rate_limited: 网易云 (-460)".into()));
+        assert_eq!((stats.succeeded, stats.network_errors, stats.rate_limited), (1, 1, 1));
+    }
+
+    fn candidate() -> SearchCandidate {
+        SearchCandidate {
+            source: "qqmusic".into(),
+            source_id: "123:mid".into(),
+            title: "Echo".into(),
+            artist: "Alice".into(),
+            album: String::new(),
+            duration_ms: 0,
+            has_verbatim_hint: true,
+            score: 999.,
+            cover_url: None,
+            title_aliases: vec![],
+            artist_aliases: vec![],
+        }
+    }
+
+    #[test]
+    fn complete_qq_record_wins_in_both_endpoint_orders_and_is_rescored() {
+        let incomplete = candidate();
+        let mut complete = candidate();
+        complete.album = "Compilation".into();
+        complete.duration_ms = 185_000;
+        complete.score = 5.;
+        complete.cover_url = Some("https://y.gtimg.cn/music/photo_new/T002R300x300M000album.jpg".into());
+        let expected_score = score_candidate(
+            "Echo", "Alice", "Original", 180_000, "Echo", "Alice", "Compilation", 185_000, true,
+        );
+        for mut hits in [
+            vec![incomplete.clone(), complete.clone()],
+            vec![complete.clone(), incomplete.clone()],
+        ] {
+            dedup_and_sort_candidates(&mut hits, "Echo", "Alice", "Original", 180_000);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].duration_ms, 185_000);
+            assert_eq!(hits[0].album, "Compilation");
+            assert_eq!(hits[0].cover_url, complete.cover_url);
+            assert_eq!(hits[0].score, expected_score);
+        }
+
+        // Detail lookups and later search passes can each provide different
+        // missing fields; exact same source identity permits filling blanks.
+        let mut details = incomplete.clone();
+        details.duration_ms = 180_000;
+        let mut art = incomplete.clone();
+        art.album = "Original".into();
+        art.cover_url = complete.cover_url;
+        let mut unrelated = incomplete;
+        unrelated.source_id = "124:other".into();
+        unrelated.album = "Wrong Album".into();
+        let mut another_source = candidate();
+        another_source.source = "netease".into();
+        let mut hits = vec![details, art, unrelated, another_source];
+        dedup_and_sort_candidates(&mut hits, "Echo", "Alice", "Original", 180_000);
+        assert_eq!(hits.len(), 3);
+        let chosen = hits.iter().find(|c| c.source == "qqmusic" && c.source_id == "123:mid").unwrap();
+        assert_eq!(chosen.duration_ms, 180_000);
+        assert_eq!(chosen.album, "Original");
+        assert!(chosen.cover_url.is_some());
+    }
+
+    #[test]
+    fn catalog_url_uses_the_same_qq_asset_path_rules_as_downloads() {
+        for bad in [
+            "https://y.gtimg.cn/other.jpg",
+            "https://y.gtimg.cn/music/photo_new/T002garbageM000album.jpg",
+            "https://y.gtimg.cn/music/photo_new/T002R300x300M000album.jpg?url=evil",
+            "https://y.gtimg.cn/music/photo_new/T002R300x300M000../etc.jpg",
+            "https://p2.music.126.net/path..oops.jpg",
+            "https://p2.music.126.net/cover.svg",
+        ] {
+            assert!(safe_cover_url(bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            safe_cover_url("http://y.gtimg.cn/music/photo_new/T002R300x300M000album_1.jpg").as_deref(),
+            Some("https://y.gtimg.cn/music/photo_new/T002R300x300M000album_1.jpg"),
+        );
+        assert!(safe_cover_url("https://y.gtimg.cn/music/photo_new/T002M000album.jpg").is_some());
+    }
 }

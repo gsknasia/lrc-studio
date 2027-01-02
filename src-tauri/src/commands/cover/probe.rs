@@ -5,6 +5,7 @@ use reqwest::Client;
 use tauri::State;
 
 use super::{
+    variants::probe_best_with_deadline,
     urls::{allowed_cover_variants, cover_http_client},
     CoverResolutionInfo,
 };
@@ -102,34 +103,18 @@ pub async fn probe_cover_resolutions(
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return None;
             };
-            tokio::time::timeout(Duration::from_secs(7), async move {
-                let mut best: Option<(reqwest::Url, ImageInfo)> = None;
-                for (idx, variant) in variants.into_iter().enumerate() {
-                    let Some(info) = probe_image_header(&client, &variant).await else {
-                        continue;
-                    };
-                    if best.as_ref().is_none_or(|(_, cur)| {
-                        (info.min_edge(), info.area()) > (cur.min_edge(), cur.area())
-                    }) {
-                        best = Some((variant, info));
-                    }
-                    if (source_tag == "ncm" && idx == 0)
-                        || (source_tag == "qq"
-                            && ((idx == 0 && info.min_edge() >= 800) || info.min_edge() >= 1200))
-                    {
-                        break;
-                    }
-                }
-                best.map(|(hd_url, info)| CoverResolutionInfo {
-                    cover_url: raw,
-                    hd_url: hd_url.to_string(),
-                    width: info.width,
-                    height: info.height,
-                })
+            let best = probe_best_with_deadline(
+                source_tag, variants, Duration::from_secs(7), |variant| {
+                    let client = client.clone();
+                    async move { probe_image_header(&client, &variant).await }
+                },
+            ).await;
+            best.map(|(hd_url, info)| CoverResolutionInfo {
+                cover_url: raw,
+                hd_url: hd_url.to_string(),
+                width: info.width,
+                height: info.height,
             })
-            .await
-            .ok()
-            .flatten()
         });
     }
 

@@ -258,7 +258,11 @@ impl SearchAttempts {
         if self.succeeded {
             Ok(())
         } else {
-            Err(format!("QQ音乐搜索失败: {}", self.errors.join("; ")))
+            let prefix = if self.errors.iter().any(|e|
+                crate::sources::classify_provider_error(e) == crate::sources::FetchFailureKind::RateLimited) {
+                "rate_limited: "
+            } else { "" };
+            Err(format!("{prefix}QQ音乐搜索失败: {}", self.errors.join("; ")))
         }
     }
 }
@@ -396,9 +400,11 @@ async fn search_inner(
     // entirely failed search must not be reported as a successful empty list.
     attempts.check()?;
 
-    // Deduplicate before enriching
-    let mut seen = std::collections::HashSet::new();
-    results.retain(|c| seen.insert(c.source_id.clone()));
+    // Preserve the desktop/details record instead of letting an earlier
+    // smartbox prefix hit with duration=0 hide it.
+    crate::sources::merge_search_candidates(
+        &mut results, expected_title, expected_artist, expected_album, expected_duration_ms,
+    );
 
     if !manual || !expected_artist.trim().is_empty() {
         rank_for_details(&mut results, expected_artist);
@@ -543,9 +549,8 @@ async fn search_via_smartbox(
         .await
         .map_err(|e| format!("QQ音乐 smartbox JSON 解析失败: {e}"))?;
 
-    if val.get("code").and_then(Value::as_i64).is_some_and(|code| code != 0)
-        || !val.get("data").is_some_and(Value::is_object)
-    {
+    super::check_response_codes(&val)?;
+    if !val.get("data").is_some_and(Value::is_object) {
         return Err("QQ音乐 smartbox returned an invalid response".into());
     }
     let list = val
@@ -658,10 +663,8 @@ pub(crate) async fn search_via_musicu(
         .await
         .map_err(|e| format!("QQ音乐搜索 JSON 解析失败: {e}"))?;
 
-    if val.get("code").and_then(Value::as_i64).is_some_and(|code| code != 0)
-        || val.pointer("/req/code").and_then(Value::as_i64).is_some_and(|code| code != 0)
-        || !val.pointer("/req/data/body/song/list").is_some_and(Value::is_array)
-    {
+    super::check_response_codes(&val)?;
+    if !val.pointer("/req/data/body/song/list").is_some_and(Value::is_array) {
         return Err("QQ音乐 musicu returned an invalid response".into());
     }
     let list = val

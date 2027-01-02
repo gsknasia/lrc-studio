@@ -920,3 +920,187 @@ fn import_checks_target_again_at_commit_boundary() {
     assert_eq!([META_FILE, LYRIC_FILE].map(|name| fs::read(dir.join(name)).unwrap()), before);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn companion_offset_preservation_uses_disk_base_and_equivalent_zero() {
+    let root = fixture("companion_offset_disk");
+    let folder = create_no_lyrics_song(&root, "Song", "Artist", "", 0).unwrap();
+    let mut meta = load_song_from_folder(&folder).unwrap().meta;
+    meta.no_lyrics = false;
+    let mut lines = parse_lrc("[00:01.000]line").lines;
+    lines[0].translation = Some("translation".into());
+    save_song_bundle(&root, &mut meta, &lines).unwrap();
+    let trans = folder.join(TRANS_FILE);
+    let original_trans = fs::read_to_string(&trans).unwrap();
+
+    // Missing and explicit zero are the same effective timeline: keep the
+    // untagged companion linked to the main lyric instead of pinning a new tag.
+    meta.embedded_offset_ms = Some(0);
+    save_song_bundle(&root, &mut meta, &lines).unwrap();
+    assert_eq!(fs::read_to_string(&trans).unwrap(), original_trans);
+
+    // Metadata has deliberately not caught up with the external edit.
+    let lyric_file = folder.join(LYRIC_FILE);
+    let lyric = fs::read_to_string(&lyric_file).unwrap();
+    fs::write(&lyric_file, lyric.replace("[offset:0]", "[offset:700]")).unwrap();
+    fs::write(folder.join(ROMA_FILE), [0xff]).unwrap();
+    fs::write(folder.join(RUBY_FILE), "bad draft without timestamp").unwrap();
+
+    meta.embedded_offset_ms = None;
+    save_song_bundle(&root, &mut meta, &lines).unwrap();
+    assert!(fs::read_to_string(&trans).unwrap().starts_with("[offset:700]\n"));
+    assert_eq!(fs::read(folder.join(ROMA_FILE)).unwrap(), vec![0xff]);
+    assert_eq!(fs::read_to_string(folder.join(RUBY_FILE)).unwrap(), "bad draft without timestamp");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn retained_oversized_companion_does_not_prevent_main_replacement() {
+    use crate::model::lrc::MAX_LYRIC_FILE_BYTES;
+    let root = fixture("retained_oversized_companion");
+    let folder = create_no_lyrics_song(&root, "Song", "Artist", "", 0).unwrap();
+    let mut meta = load_song_from_folder(&folder).unwrap().meta;
+    meta.no_lyrics = false;
+    meta.embedded_offset_ms = Some(500);
+    let lines = parse_lrc("[00:01]old").lines;
+    save_song_bundle(&root, &mut meta, &lines).unwrap();
+    let companion = folder.join(TRANS_FILE);
+    let text = format!("[00:01]original\n#{}", "x".repeat(MAX_LYRIC_FILE_BYTES - 17));
+    assert!(text.len() <= MAX_LYRIC_FILE_BYTES);
+    fs::write(&companion, &text).unwrap();
+    meta.embedded_offset_ms = None;
+    let new = parse_lrc("[00:01]replaced").lines;
+    save_song_bundle(&root, &mut meta, &new).unwrap();
+    assert_eq!(fs::read_to_string(&companion).unwrap(), text);
+    assert_eq!(load_song_from_folder(&folder).unwrap().lines[0].text, "replaced");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn missing_metadata_still_preserves_old_disk_companion_offset() {
+    let root = fixture("missing_metadata_offset");
+    let folder = root.join("00001");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join(LYRIC_FILE), "[ti:Song]\n[ar:Artist]\n[offset:900]\n[00:01]old").unwrap();
+    fs::write(folder.join(TRANS_FILE), "[00:01]retained").unwrap();
+    let mut incoming = load_song_from_folder(&folder).unwrap().meta;
+    incoming.embedded_offset_ms = Some(0);
+    incoming.offset_ms = 0;
+    assert_eq!(save_song_bundle(&root, &mut incoming, &parse_lrc("[00:01]new").lines).unwrap(), folder);
+    assert_eq!(fs::read_to_string(folder.join(TRANS_FILE)).unwrap(), "[offset:900]\n[00:01]retained");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bom_metadata_supports_calibration_and_no_lyrics_reuse() {
+    let root = fixture("bom_metadata_updates");
+    let folder = create_no_lyrics_song(&root, "Song", "Artist", "", 0).unwrap();
+    let mut meta = load_song_from_folder(&folder).unwrap().meta;
+    meta.no_lyrics = false;
+    meta.embedded_offset_ms = Some(150);
+    save_song_bundle(&root, &mut meta, &parse_lrc("[00:01]line").lines).unwrap();
+    let path = folder.join(META_FILE);
+    let add_bom = || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("\u{feff}{text}")).unwrap();
+    };
+    add_bom();
+    update_song_offset(&folder, 500).unwrap();
+    add_bom();
+    let result = reset_library_offsets(&root).unwrap();
+    assert!(result.skipped.is_empty());
+    assert_eq!(result.changed.get("00001"), Some(&Some(150)));
+    assert_eq!(load_song_from_folder(&folder).unwrap().meta.offset_ms, 150);
+    add_bom();
+    assert_eq!(create_no_lyrics_song(&root, "Song", "Artist", "", 0).unwrap(), folder);
+    assert!(load_song_from_folder(&folder).unwrap().meta.no_lyrics);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn raw_main_lyric_repair_without_metadata_does_not_need_old_parser() {
+    use crate::model::lrc::MAX_LRC_LINE_BYTES;
+    let folder = fixture("raw_repair_without_meta");
+    let path = folder.join(LYRIC_FILE);
+    let broken = format!("[offset:500]\n[00:01]{}", "x".repeat(MAX_LRC_LINE_BYTES));
+    fs::write(&path, &broken).unwrap();
+    assert!(load_song_from_folder(&folder).is_err());
+    let draft = "[ti:Fixed]\n[ar:Artist]\n[offset:100]\n[00:01]repaired";
+    save_checked(&path, &broken, draft).unwrap();
+    let song = load_song_from_folder(&folder).unwrap();
+    assert_eq!(song.lines[0].text, "repaired");
+    assert_eq!(song.meta.title, "Fixed");
+    assert_eq!(song.meta.offset_ms, 100);
+    assert_eq!(song.meta.embedded_offset_ms, Some(100));
+    assert_eq!(fs::read_to_string(folder.join("lyric.lrc.bak")).unwrap(), broken);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn generated_annotation_snapshot_mismatch_never_overwrites_recent_change() {
+    let folder = fixture("annotation_snapshot");
+    let lyric = folder.join(LYRIC_FILE);
+    let ruby = folder.join(RUBY_FILE);
+    let roma = folder.join(ROMA_FILE);
+    fs::write(&lyric, "[00:01]line").unwrap();
+    fs::write(&ruby, "[00:01]old").unwrap();
+    let snapshot = vec![
+        (lyric, Some("[00:01]line".into())),
+        (ruby.clone(), Some("[00:01]old".into())),
+        (roma.clone(), None),
+    ];
+    let mut lines = parse_lrc("[00:01]line").lines;
+    lines[0].romaji = Some("generated".into());
+    fs::write(&ruby, "[00:01]manual change").unwrap();
+    assert!(save_ruby_and_roma_files_checked(&folder, &lines, true, true, &snapshot).is_err());
+    assert_eq!(fs::read_to_string(&ruby).unwrap(), "[00:01]manual change");
+    assert!(!roma.exists());
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn oversized_roma_generation_does_not_replace_existing_file() {
+    use crate::model::lrc::MAX_LRC_LINE_BYTES;
+    let folder = fixture("oversized_roma");
+    let path = folder.join(ROMA_FILE);
+    fs::write(&path, "[00:01]old").unwrap();
+    let mut lines = parse_lrc("[00:01]new").lines;
+    lines[0].romaji = Some("x".repeat(MAX_LRC_LINE_BYTES));
+    assert!(save_roma_file(&folder, &lines).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "[00:01]old");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn export_template_escapes_artist_newlines_and_sanitizes_truncated_names() {
+    let folder = fixture("export_artist_escape");
+    fs::write(folder.join(LYRIC_FILE), "[ti:Song]\n[00:01]line").unwrap();
+    let mut song = load_song_from_folder(&folder).unwrap();
+    song.meta.artist = "Artist\r\n[00:00]do not add a row".into();
+    let (_, template) = export_ai_translation_template(&folder, &song.meta, &song.lines).unwrap();
+    assert!(template.contains("# 歌曲: Song - Artist  [00:00]do not add a row\n"));
+    assert!(!template.contains("\n[00:00]"));
+    assert_eq!(sanitize_folder_name("", &format!("{}x", ".".repeat(100))), "Unknown Song");
+    assert_eq!(sanitize_folder_name("", "CON .txt"), "_CON .txt");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn invalid_old_lyric_can_be_replaced_when_saved_metadata_defines_offset() {
+    let root = fixture("replace_invalid_old_lyric");
+    let folder = create_no_lyrics_song(&root, "Song", "Artist", "", 0).unwrap();
+    let mut meta = load_song_from_folder(&folder).unwrap().meta;
+    meta.no_lyrics = false;
+    meta.embedded_offset_ms = Some(200);
+    let mut lines = parse_lrc("[00:01]old").lines;
+    lines[0].translation = Some("retained".into());
+    save_song_bundle(&root, &mut meta, &lines).unwrap();
+    fs::write(folder.join(LYRIC_FILE), [0xff]).unwrap();
+    meta.embedded_offset_ms = Some(0);
+    let replacement = parse_lrc("[00:01]new").lines;
+    assert_eq!(save_song_bundle(&root, &mut meta, &replacement).unwrap(), folder);
+    assert_eq!(fs::read(folder.join("lyric.lrc.bak")).unwrap(), vec![0xff]);
+    assert!(fs::read_to_string(folder.join(TRANS_FILE)).unwrap().starts_with("[offset:200]\n"));
+    assert_eq!(load_song_from_folder(&folder).unwrap().lines[0].text, "new");
+    fs::remove_dir_all(root).unwrap();
+}

@@ -24,7 +24,9 @@
 }
 
 .modal {
-  width: 420px;
+  width: min(420px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  overflow: auto;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -195,4 +197,17 @@
 
 .btn:active:not(:disabled) {
   transform: scale(0.96);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-layout, .app-layout.studio-exiting, .tab-panel-anim,
+  .preview-panel, .modal-backdrop, .modal, .toast {
+    animation: none;
+  }
+  .lib-row, .candidate-card, .btn {
+    transition: none;
+  }
+  .lib-row:hover, .candidate-card:hover, .btn:active:not(:disabled) {
+    transform: none;
+  }
 }

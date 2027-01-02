@@ -57,7 +57,7 @@ fn reset_calibration(dir: &Path) -> Result<Option<Option<i64>>, String> {
     if !lyric.try_exists().map_err(|e| e.to_string())? {
         return Ok(None);
     }
-    let meta: SongMeta = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let meta: SongMeta = serde_json::from_str(super::strip_bom(&raw)).map_err(|e| e.to_string())?;
     super::ensure_regular(&lyric)?;
     let text = read_optional(&lyric)?.ok_or("Lyric file disappeared")?;
     let tag = crate::model::lrc::extract_lrc_offset_ms(&text);
@@ -66,7 +66,7 @@ fn reset_calibration(dir: &Path) -> Result<Option<Option<i64>>, String> {
         return Ok(None);
     }
     // Keep unknown metadata fields written by other versions.
-    let mut json: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let mut json: serde_json::Value = serde_json::from_str(super::strip_bom(&raw)).map_err(|e| e.to_string())?;
     json["offset_ms"] = base.into();
     json["embedded_offset_ms"] = tag.into();
     json["updated_at"] = Utc::now().to_rfc3339().into();
@@ -83,7 +83,7 @@ pub fn update_song_offset(folder: &Path, offset_ms: i64) -> Result<(), String> {
     transaction::recover(folder).map_err(|e| e.to_string())?;
     super::ensure_regular(&meta_path)?;
     let mut meta: SongMeta = match read_optional(&meta_path)? {
-        Some(text) => serde_json::from_str(&text).map_err(|e| format!("meta.json: {e}"))?,
+        Some(text) => serde_json::from_str(super::strip_bom(&text)).map_err(|e| format!("meta.json: {e}"))?,
         None => load_song_locked(folder)?.meta,
     };
     let original = read_optional(&folder.join(LYRIC_FILE))?;

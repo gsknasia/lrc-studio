@@ -117,7 +117,7 @@ pub fn load_settings(data_root: &Path) -> AppSettings {
 
 fn parse_settings(text: &str, defaults: &AppSettings) -> Option<AppSettings> {
     let mut value: serde_json::Value =
-        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+        serde_json::from_str(super::strip_bom(&text)).ok()?;
     let obj = value.as_object_mut()?;
     if obj.is_empty() {
         return None;
@@ -220,7 +220,7 @@ fn load_readings_locked(lyrics_dir: &Path) -> BTreeMap<String, String> {
     }
 
     if let Ok(Some(content)) = super::read_optional(&path) {
-        if let Ok(parsed) = toml::from_str::<CustomReadingsFile>(content.trim_start_matches('\u{feff}')) {
+        if let Ok(parsed) = toml::from_str::<CustomReadingsFile>(super::strip_bom(&content)) {
             return parsed.readings.into_iter()
                 .filter(|(surface, reading)| valid_reading(surface, reading))
                 .collect();
@@ -246,7 +246,7 @@ pub fn upsert_custom_reading(
     super::ensure_regular(&source)?;
     let mut map = match super::read_optional(&source)? {
         Some(text) => {
-            toml::from_str::<CustomReadingsFile>(text.trim_start_matches('\u{feff}'))
+            toml::from_str::<CustomReadingsFile>(super::strip_bom(&text))
                 .map_err(|e| e.to_string())?
                 .readings
         }

@@ -38,6 +38,9 @@ struct ClockAnchor {
     prev_track_tail_pos_ms: u64,
     cover: Option<Arc<Cover>>,
     cover_revision: u64,
+    // Independent of the debounced lyric generation and thumbnail refresh.
+    track_revision: u64,
+    manual_cover_sequence: u64,
     smtc_sessions: Vec<String>,
     preferred_filter: String,
 }
@@ -67,6 +70,8 @@ impl Default for ClockAnchor {
             prev_track_tail_pos_ms: 0,
             cover: None,
             cover_revision: 0,
+            track_revision: 0,
+            manual_cover_sequence: 0,
             smtc_sessions: Vec::new(),
             preferred_filter: "auto".to_string(),
         }
@@ -107,6 +112,15 @@ pub struct LightPlayerSnapshot {
     pub seek_id: Option<u32>,
     pub cover_revision: u64,
     pub smtc_sessions: Vec<String>,
+}
+
+/// Captured under the player's anchor lock with identity checks. Manual selections
+/// do not depend on SMTC thumbnail refreshes; all requests are scoped to one track visit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CoverTrackStamp {
+    track_revision: u64,
+    thumbnail_revision: Option<u64>,
+    manual_sequence: Option<u64>,
 }
 
 pub struct PlayerMonitor {
@@ -151,9 +165,22 @@ impl PlayerMonitor {
     pub(crate) fn still_playing_track(
         &self, app: &str, title: &str, artist: &str, album: &str,
     ) -> bool {
-        let live = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
-        live.connected && !title.trim().is_empty() && live.app_id == app
-            && live.title == title && live.artist == artist && live.album == album
+        self.anchor.lock().unwrap_or_else(|e| e.into_inner())
+            .matches_recording(app, title, artist, album)
+    }
+
+    pub(crate) fn cover_request_stamp(
+        &self, app: &str, title: &str, artist: &str, album: &str, manual: bool,
+    ) -> Option<CoverTrackStamp> {
+        self.anchor.lock().unwrap_or_else(|e| e.into_inner())
+            .cover_request_stamp(app, title, artist, album, manual)
+    }
+
+    pub(crate) fn cover_request_current(
+        &self, stamp: CoverTrackStamp, app: &str, title: &str, artist: &str, album: &str,
+    ) -> bool {
+        self.anchor.lock().unwrap_or_else(|e| e.into_inner())
+            .cover_request_current(stamp, app, title, artist, album)
     }
 
     /// Read playback state without cloning the cover image.
@@ -258,7 +285,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
             Err(_) => {
                 if let Ok(mut g) = anchor.lock() {
                     g.session = None;
-                    g.connected = false;
+                    g.mark_disconnected();
                     g.is_playing = false;
                     g.awaiting_zero_reset = false;
                     g.smtc_sessions.clear();
@@ -376,12 +403,12 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                         }
                     };
                     let same_session = g.connected && g.app_id == app_id;
-                    let track_changed = !same_session || g.title != title || g.artist != artist || g.app_id != app_id;
+                    let track_changed = g.update_track_revision(&app_id, &title, &artist, &album);
                     let play_state_changed = g.is_playing != is_playing;
                     let smtc_timeline_updated = smtc_pos_ms != g.last_smtc_position_ms
                         || updated_ticks != g.last_smtc_updated_ticks;
 
-                    if !g.connected || track_changed || g.album != album || g.can_seek != can_seek {
+                    if track_changed || g.can_seek != can_seek {
                         g.seek_generation = g.seek_generation.wrapping_add(1);
                     }
                     g.can_seek = can_seek;
@@ -491,7 +518,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
             } else if let Ok(mut g) = anchor.lock() {
                 g.update_cover(true, None);
                 g.session = None;
-                g.connected = false;
+                g.mark_disconnected();
                 g.is_playing = false;
                 g.awaiting_zero_reset = false;
                 g.smtc_sessions = session_ids;
@@ -566,6 +593,45 @@ mod timeline_tests {
         assert!(!monitor.still_playing_track("qq", "Next", "Band", "Single"));
         monitor.anchor.lock().unwrap().connected = false;
         assert!(!monitor.still_playing_track("qq", "Song", "Band", "Single"));
+    }
+
+    #[test]
+    fn manual_cover_ignores_thumbnail_refresh_but_newer_choice_and_revisit_supersede_it() {
+        use super::*;
+        let mut live = ClockAnchor {
+            connected: true,
+            app_id: "player".into(),
+            title: "song".into(),
+            artist: "band".into(),
+            album: "album".into(),
+            ..Default::default()
+        };
+        let (app, title, artist, album) = ("player", "song", "band", "album");
+        let auto = live.cover_request_stamp(app, title, artist, album, false).unwrap();
+        // Thumbnail changes cancel only requests based on the old thumbnail.
+        live.update_cover(false, Some(Cover { mime: "image/png".into(), bytes: vec![1] }));
+        assert!(!live.cover_request_current(auto, app, title, artist, album));
+        let next_auto = live.cover_request_stamp(app, title, artist, album, false).unwrap();
+        let manual = live.cover_request_stamp(app, title, artist, album, true).unwrap();
+        assert!(live.cover_request_current(next_auto, app, title, artist, album));
+        live.update_cover(false, Some(Cover { mime: "image/png".into(), bytes: vec![2] }));
+        assert!(live.cover_request_current(manual, app, title, artist, album));
+        let newest = live.cover_request_stamp(app, title, artist, album, true).unwrap();
+        assert!(!live.cover_request_current(manual, app, title, artist, album));
+        assert!(live.cover_request_current(newest, app, title, artist, album));
+        assert!(!live.update_track_revision(app, title, artist, album));
+        assert!(live.cover_request_current(newest, app, title, artist, album));
+        // Album alone identifies a different recording visit and gates stale tail.
+        assert!(live.update_track_revision(app, title, artist, "other album"));
+        live.album = "other album".into();
+        assert!(live.update_track_revision(app, title, artist, album));
+        live.album = album.into();
+        assert!(!live.cover_request_current(newest, app, title, artist, album));
+        let before_disconnect = live.cover_request_stamp(app, title, artist, album, true).unwrap();
+        live.mark_disconnected();
+        assert!(live.update_track_revision(app, title, artist, album));
+        live.connected = true;
+        assert!(!live.cover_request_current(before_disconnect, app, title, artist, album));
     }
 
     #[test]
@@ -777,6 +843,54 @@ fn choose_session(
 }
 
 impl ClockAnchor {
+    fn matches_recording(&self, app: &str, title: &str, artist: &str, album: &str) -> bool {
+        self.connected && !title.trim().is_empty() && self.app_id == app
+            && self.title == title && self.artist == artist && self.album == album
+    }
+
+    // Reconnection, even to the same recording, is a new track visit.
+    fn mark_disconnected(&mut self) {
+        if self.connected {
+            self.track_revision = self.track_revision.wrapping_add(1);
+        }
+        self.connected = false;
+    }
+
+    fn update_track_revision(&mut self, app: &str, title: &str, artist: &str, album: &str) -> bool {
+        let changed = !self.connected || self.app_id != app || self.title != title
+            || self.artist != artist || self.album != album;
+        if changed {
+            self.track_revision = self.track_revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    fn cover_request_stamp(
+        &mut self, app: &str, title: &str, artist: &str, album: &str, manual: bool,
+    ) -> Option<CoverTrackStamp> {
+        if !self.matches_recording(app, title, artist, album) {
+            return None;
+        }
+        if manual {
+            // A newer explicit selection supersedes all older in-flight selections.
+            self.manual_cover_sequence = self.manual_cover_sequence.wrapping_add(1);
+        }
+        Some(CoverTrackStamp {
+            track_revision: self.track_revision,
+            thumbnail_revision: (!manual).then_some(self.cover_revision),
+            manual_sequence: manual.then_some(self.manual_cover_sequence),
+        })
+    }
+
+    fn cover_request_current(
+        &self, stamp: CoverTrackStamp, app: &str, title: &str, artist: &str, album: &str,
+    ) -> bool {
+        self.matches_recording(app, title, artist, album)
+            && stamp.track_revision == self.track_revision
+            && stamp.manual_sequence.is_none_or(|seq| seq == self.manual_cover_sequence)
+            && stamp.thumbnail_revision.is_none_or(|rev| rev == self.cover_revision)
+    }
+
     fn update_cover(&mut self, changed_track: bool, incoming: Option<Cover>) {
         if incoming.is_none() && !changed_track { return; }
         if self.cover.as_deref() != incoming.as_ref() {

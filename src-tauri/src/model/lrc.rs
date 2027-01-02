@@ -162,7 +162,7 @@ fn parse_lrc_inner(input: &str, strict_limits: bool) -> Result<ParsedLrc, String
     static WORD_RE: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"<(\d{1,12}:\d{2}(?:[.:]\d{1,3})?)>").unwrap());
     static TAG_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?i)^\[(ti|ar|al|by|offset)\s*:(.*)\]$").unwrap()
+        Regex::new(r"(?i)^\[(ti|ar|al|by|offset|length|au|re|ve|la|total|hash|id|tool|encoder)\s*:(.*)\]$").unwrap()
     });
     if input.len() > MAX_LYRIC_FILE_BYTES {
         if strict_limits {

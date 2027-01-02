@@ -261,7 +261,7 @@ export const ZH_HANT: Messages = {
   closeActionTray: "最小化至系統匣",
   closeActionExit: "結束程式",
   fpsLimitTitle: "動畫渲染幀率上限",
-  fpsLimitDesc: "鑑賞模式與桌面歌詞可設定 30–400 FPS；滑到最右為無上限（仍受螢幕更新率限制）。",
+  fpsLimitDesc: "觀看模式與桌面歌詞可設定 30–400 FPS；滑到最右為無上限（仍受螢幕更新率限制）。",
   fpsLimitNative: "無上限",
   gpuTitle: "渲染顯示卡（GPU）",
   gpuDesc: "預設優先使用高效能顯示卡。變更後需重新啟動應用程式。",

@@ -3,6 +3,7 @@ mod catalog;
 mod download;
 mod probe;
 mod urls;
+mod variants;
 
 pub use cache::*;
 pub use catalog::*;

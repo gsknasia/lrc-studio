@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use super::transaction::{ensure_regular, safe_dir};
+use super::transaction::{ensure_regular, linked, safe_dir};
 
 const COVER_INDEX_FILE: &str = "index.json";
 const MAX_COVER_INDEX_BYTES: usize = 32 * 1024 * 1024;
@@ -69,25 +69,34 @@ fn safe_cover_cache_hierarchy(data_root: &Path) -> bool {
     safe_dir(data_root) && safe_dir(&cache_parent) && safe_dir(&covers_dir)
 }
 
+/// Distinguish missing directories from dangling links, reparse points, and IO errors.
+fn check_cache_directory(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.is_dir() && !linked(path, &md) => Ok(true),
+        Ok(_) => Err(format!("Unsafe cover cache directory: {}", path.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("Failed to inspect {}: {err}", path.display())),
+    }
+}
+
+fn cache_directory_present(data_root: &Path) -> Result<bool, String> {
+    for path in [data_root.to_owned(), data_root.join("cache"), covers_cache_dir(data_root)] {
+        if !check_cache_directory(&path)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn ensure_safe_cover_cache_dir(data_root: &Path) -> Result<PathBuf, String> {
-    if data_root.exists() && !safe_dir(data_root) {
-        return Err("Unsafe data root directory".into());
-    }
-    fs::create_dir_all(data_root).map_err(|e| format!("Failed to create data root: {e}"))?;
-    if !safe_dir(data_root) {
-        return Err("Unsafe data root directory".into());
-    }
-    let cache_parent = data_root.join("cache");
-    if cache_parent.exists() && !safe_dir(&cache_parent) {
-        return Err("Unsafe cache directory".into());
-    }
     let dir = covers_cache_dir(data_root);
-    if dir.exists() && !safe_dir(&dir) {
-        return Err("Unsafe cover cache directory".into());
-    }
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create cover cache dir: {e}"))?;
-    if !safe_cover_cache_hierarchy(data_root) {
-        return Err("Unsafe cover cache directory".into());
+    for path in [data_root.to_owned(), data_root.join("cache"), dir.clone()] {
+        if !check_cache_directory(&path)? {
+            fs::create_dir_all(&path).map_err(|err| format!("Failed to create {}: {err}", path.display()))?;
+        }
+        if !check_cache_directory(&path)? {
+            return Err(format!("Cover cache directory disappeared: {}", path.display()));
+        }
     }
     Ok(dir)
 }
@@ -156,16 +165,20 @@ fn load_index_locked(dir: &Path) -> Result<BTreeMap<String, CoverIndexEntry>, St
     let path = dir.join(COVER_INDEX_FILE);
     ensure_regular(&path)?;
     match read_bounded(&path, MAX_COVER_INDEX_BYTES) {
-        Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, CoverIndexEntry>>(&bytes) {
+        Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, CoverIndexEntry>>(
+            bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
+        ) {
             Ok(map) => Ok(map),
             Err(parse_err) => {
                 // Quarantine corrupt index instead of silently wiping user mappings & orphaning blobs.
                 let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
                 let dest = dir.join(format!("{COVER_INDEX_FILE}.corrupt-{stamp}"));
-                if dest.try_exists().map_err(|e| e.to_string())? {
-                    return Err(format!(
+                match fs::symlink_metadata(&dest) {
+                    Ok(_) => return Err(format!(
                         "Cover cache index is corrupt ({parse_err}) and quarantine path already exists"
-                    ));
+                    )),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(format!("Failed to inspect quarantine path: {err}")),
                 }
                 fs::rename(&path, &dest).map_err(|e| {
                     format!("Cover cache index is corrupt ({parse_err}) and could not be quarantined: {e}")
@@ -401,11 +414,8 @@ pub fn remove_cached_cover(data_root: &Path, id: &str) -> Result<bool, String> {
 pub fn remove_cached_covers(data_root: &Path, ids: &[&str]) -> Result<bool, String> {
     let dir = covers_cache_dir(data_root);
     let _guard = COVER_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !dir.exists() {
+    if !cache_directory_present(data_root)? {
         return Ok(false);
-    }
-    if !safe_cover_cache_hierarchy(data_root) {
-        return Err("Unsafe cover cache directory".into());
     }
     let mut index = load_index_locked(&dir)?;
     let removed = ids.iter().filter(|id| is_valid_cache_id(id))
@@ -455,11 +465,8 @@ pub fn get_cover_cache_stats(data_root: &Path) -> CoverCacheStats {
 pub fn clear_cover_cache(data_root: &Path) -> Result<CoverCacheClearResult, String> {
     let dir = covers_cache_dir(data_root);
     let _guard = COVER_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !dir.exists() {
+    if !cache_directory_present(data_root)? {
         return Ok(CoverCacheClearResult::default());
-    }
-    if !safe_cover_cache_hierarchy(data_root) {
-        return Err("Unsafe cover cache directory".into());
     }
     let entries = fs::read_dir(&dir).map_err(|e| format!("Failed to read cover cache dir: {e}"))?;
     let mut res = CoverCacheClearResult::default();

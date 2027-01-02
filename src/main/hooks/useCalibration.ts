@@ -21,6 +21,7 @@ interface Options {
   player: PlayerSnapshot | null;
   playingSong: LoadedSong | null;
   setSettings: (settings: AppSettings | null) => void;
+  songRevisionRef: React.MutableRefObject<number>;
   setPlayingSong: React.Dispatch<React.SetStateAction<LoadedSong | null>>;
   setEditingSong: React.Dispatch<React.SetStateAction<LoadedSong | null>>;
   setLocalSongs: React.Dispatch<React.SetStateAction<SongMeta[]>>;
@@ -29,7 +30,7 @@ interface Options {
 
 export function useCalibration({
   settings, t, player, playingSong, setSettings, setPlayingSong, setEditingSong,
-  setLocalSongs, showToast,
+  setLocalSongs, showToast, songRevisionRef,
 }: Options) {
   const activePlayerKey = useMemo(() => {
     if (player?.connected && player.app_id) {
@@ -49,7 +50,7 @@ export function useCalibration({
       ? { ...song, meta: { ...song.meta, offset_ms: saved.meta.offset_ms } } : song;
     setPlayingSong(update);
     setEditingSong(update);
-  });
+  }, () => songRevisionRef.current);
   const globalWriter = useOffsetWriter(activePlayerKey, true, onError, setSettings);
   const pendingSongOffset = songWriter.value(folder, playingSong?.meta.offset_ms);
   const pendingGlobalOffset = globalWriter.value(activePlayerKey, getPlayerOffsetFromSettings(settings, activePlayerKey));
@@ -70,6 +71,7 @@ export function useCalibration({
     try {
       if (!(await confirmImport(t.resetLibraryDesc, { title: t.resetLibraryTitle, kind: "warning" }))) return;
       await songWriter.flush();
+      songWriter.clear();
       if (settings.lyrics_dir !== currentDir.current) return;
       const { changed, skipped } = await invoke<{
         changed: Record<string, number | null>;

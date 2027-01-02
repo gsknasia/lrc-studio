@@ -34,23 +34,19 @@ pub fn extract_qrc_meta_tags(content: &str) -> (Option<String>, Option<String>, 
     let mut ti = None;
     let mut ar = None;
     let mut al = None;
-    for raw in content.lines() {
-        let line = raw.trim();
-        if let Some(rest) = line.strip_prefix("[ti:").and_then(|s| s.strip_suffix(']')) {
-            let v = rest.trim();
-            if !v.is_empty() {
-                ti = Some(v.to_string());
-            }
-        } else if let Some(rest) = line.strip_prefix("[ar:").and_then(|s| s.strip_suffix(']')) {
-            let v = rest.trim();
-            if !v.is_empty() {
-                ar = Some(v.to_string());
-            }
-        } else if let Some(rest) = line.strip_prefix("[al:").and_then(|s| s.strip_suffix(']')) {
-            let v = rest.trim();
-            if !v.is_empty() {
-                al = Some(v.to_string());
-            }
+    for raw in content.trim_start_matches('\u{feff}').lines() {
+        let Some(tag) = raw.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            continue;
+        };
+        let Some((key, value)) = tag.split_once(':') else { continue };
+        let value = value.trim();
+        if value.is_empty() { continue; }
+        if key.eq_ignore_ascii_case("ti") {
+            ti = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("ar") {
+            ar = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("al") {
+            al = Some(value.to_string());
         }
     }
     (ti, ar, al)
@@ -311,4 +307,12 @@ fn native_qrc_rejects_numeric_overflow_without_zeroing() {
     assert!(parse_qrc_content_checked("[18446744073709551616,100]a(1,100)").is_err());
     assert!(parse_qrc_content_checked("[1,100]a(1,18446744073709551616)").is_err());
     assert_eq!(parse_qrc_content_checked("[1,100]a(1,100)").unwrap()[0].start_ms, 1);
+}
+
+#[test]
+fn qrc_meta_tags_handle_bom_and_case_insensitive_keys() {
+    assert_eq!(
+        extract_qrc_meta_tags("\u{feff}[TI:Title ABC]\r\n[Ar:Artist]\r\n[aL:Album X]\r\n[AL:]"),
+        (Some("Title ABC".into()), Some("Artist".into()), Some("Album X".into())),
+    );
 }

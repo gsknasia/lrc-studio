@@ -69,6 +69,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
   onMarkImportNoLyrics,
   t,
 }) => {
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const activeImportVal =
     importSlot === "roma"
       ? importRoma
@@ -180,16 +181,17 @@ export const FilesTab: React.FC<FilesTabProps> = ({
       <fieldset disabled={importBusy} className="card" style={{ minWidth: 0, marginInline: 0 }}>
         <div className="card-title">
           <span>{t.importCardTitle}</span>
-          <label className="btn sm" style={{ cursor: "pointer" }}>
+          <button className="btn sm" type="button" onClick={() => fileInputRef.current?.click()}>
             <Upload size={12} /> {t.pickLocalFileBtn}
-            <input
-              type="file"
-              multiple
-              accept=".lrc,.qrc,.txt"
-              style={{ display: "none" }}
-              onChange={onFileUpload}
-            />
-          </label>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept=".lrc,.qrc,.txt"
+            hidden
+            onChange={onFileUpload}
+          />
         </div>
 
         <div className="settings-grid" style={{ marginBottom: 10 }}>

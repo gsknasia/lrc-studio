@@ -80,7 +80,13 @@ pub(crate) fn check_match(
     } else {
         vec![expected_album.to_string()]
     };
-    check_match_with_albums(cand, accepted_titles, accepted_pairs, &albums, expected_duration_ms)
+    check_match_with_albums(
+        cand,
+        accepted_titles,
+        accepted_pairs,
+        &albums,
+        expected_duration_ms,
+    )
 }
 
 pub(crate) fn check_match_with_albums(
@@ -102,9 +108,21 @@ pub(crate) fn check_match_with_albums(
     {
         return Err("version conflict");
     }
-    if accepted_pairs.iter().all(|(artist, title)| {
-        !super::artist::explicit_guests_agree(artist, title, &cand.artist, &cand.title)
-    }) && !accepted_pairs.is_empty() {
+    let guests_agree = |artist: &str, title: &str| {
+        super::artist::explicit_guests_agree(
+            artist,
+            title,
+            &[],
+            &cand.artist,
+            &cand.title,
+            &cand.artist_aliases,
+        )
+    };
+    if accepted_pairs
+        .iter()
+        .all(|(artist, title)| !guests_agree(artist, title))
+        && !accepted_pairs.is_empty()
+    {
         return Err("featured artist conflict");
     }
     let t_sim = candidate_best_title_sim(accepted_titles, cand);
@@ -126,8 +144,11 @@ pub(crate) fn check_match_with_albums(
             None => {}
         }
     }
-    if cand.source == "qqmusic" && expected_duration_ms > 0
-        && cand.duration_ms == 0 && album != Some(true) {
+    if cand.source == "qqmusic"
+        && expected_duration_ms > 0
+        && cand.duration_ms == 0
+        && album != Some(true)
+    {
         return Err("unverified duration");
     }
     if !duration_ok(expected_duration_ms, cand.duration_ms, album) {
@@ -135,6 +156,11 @@ pub(crate) fn check_match_with_albums(
     }
     let mut known = false;
     for (artist, pair_title) in accepted_pairs {
+        // The same localized metadata pair must corroborate both guests and leads.
+        if !guests_agree(artist, pair_title) {
+            known = true;
+            continue;
+        }
         match lead_agreement(artist, &cand.artist, &cand.artist_aliases) {
             Some(true) => return Ok(()),
             Some(false) => {
@@ -184,7 +210,11 @@ pub(crate) fn check_match_with_albums(
 /// Manual binding may be explicitly overridden, but it must not silently
 /// accept conflicting versions or weak/incomplete identity metadata.
 pub(crate) fn manual_bind_mismatch(
-    title: &str, artist: &str, album: &str, duration: u64, cand: &SearchCandidate,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration: u64,
+    cand: &SearchCandidate,
 ) -> Option<&'static str> {
     use super::normalize::{fold_artist_format, fold_presentation_width};
     let title = fold_presentation_width(title);
@@ -195,12 +225,31 @@ pub(crate) fn manual_bind_mismatch(
     cand.title = fold_presentation_width(&cand.title);
     cand.artist = fold_artist_format(&cand.artist);
     cand.album = fold_presentation_width(&cand.album);
-    cand.title_aliases = cand.title_aliases.iter().map(|s| fold_presentation_width(s)).collect();
-    cand.artist_aliases = cand.artist_aliases.iter().map(|s| fold_artist_format(s)).collect();
+    cand.title_aliases = cand
+        .title_aliases
+        .iter()
+        .map(|s| fold_presentation_width(s))
+        .collect();
+    cand.artist_aliases = cand
+        .artist_aliases
+        .iter()
+        .map(|s| fold_artist_format(s))
+        .collect();
     let albums = album_match_status(&album, &cand.album, &title);
     if !versions_agree(&title, &cand.title, duration, cand.duration_ms)
-        || super::decision::primary_title_conflict(&title, &cand.title) {
+        || super::decision::primary_title_conflict(&title, &cand.title)
+    {
         return Some("version");
+    }
+    if !super::artist::explicit_guests_agree(
+        &artist,
+        &title,
+        &[],
+        &cand.artist,
+        &cand.title,
+        &cand.artist_aliases,
+    ) {
+        return Some("artist");
     }
     if candidate_best_title_sim(&[title], &cand) < MIN_AUTO_TITLE_SIM {
         return Some("title");
@@ -221,7 +270,11 @@ pub(crate) fn manual_bind_mismatch(
 
 #[cfg(test)]
 pub(crate) fn manual_bind_matches(
-    title: &str, artist: &str, album: &str, duration: u64, cand: &SearchCandidate,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration: u64,
+    cand: &SearchCandidate,
 ) -> bool {
     manual_bind_mismatch(title, artist, album, duration, cand).is_none()
 }
@@ -248,7 +301,10 @@ pub(crate) fn local_match(
     ms: u64,
     meta: &crate::model::SongMeta,
 ) -> bool {
-    use super::{artist::same_artist, normalize::normalize_key};
+    use super::{
+        artist::{explicit_guests_agree, same_recording_artists},
+        normalize::normalize_key,
+    };
     let key = normalize_key(title);
     if title.trim().is_empty()
         || (!title.trim().eq_ignore_ascii_case(meta.title.trim())
@@ -259,11 +315,12 @@ pub(crate) fn local_match(
     let albums = album_match_status(album, &meta.album, title);
     if !versions_agree(title, &meta.title, ms, meta.duration_ms)
         || !duration_ok(ms, meta.duration_ms, albums)
+        || !explicit_guests_agree(artist, title, &[], &meta.artist, &meta.title, &[])
     {
         return false;
     }
     match lead_agreement(artist, &meta.artist, &[]) {
-        Some(true) => same_artist(artist, &meta.artist),
+        Some(true) => same_recording_artists(artist, title, &[], &meta.artist, &meta.title, &[]),
         Some(false) => false,
         None => corroborated(ms, meta.duration_ms, albums),
     }

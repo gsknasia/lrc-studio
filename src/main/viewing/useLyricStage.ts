@@ -42,6 +42,7 @@ interface UseLyricStageOptions {
   displayedFolderPath?: string;
   fading: boolean;
   durationMs?: number;
+  connected: boolean;
   layoutDeps: ReadonlyArray<unknown>;
 }
 
@@ -66,6 +67,7 @@ export function useLyricStage({
   displayedFolderPath,
   fading,
   durationMs,
+  connected,
   layoutDeps,
 }: UseLyricStageOptions) {
   const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
@@ -279,11 +281,12 @@ export function useLyricStage({
       const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
 
       const c = clockRef.current;
-      const rawPos = playbackPosition(c, now);
-      const posMs = rawPos + c.effectiveOffsetMs;
+      const rawPos = connected ? playbackPosition(c, now) : 0;
+      const posMs = connected ? rawPos + c.effectiveOffsetMs : 0;
+      const playing = connected && c.isPlaying;
 
       // Update ambient liquid mesh backdrop & progress bar even in no-lyrics / empty mode
-      if (!reducedMotion.matches && c.isPlaying && bgCanvasRef.current && now - lastBackdrop >= 1000 / 30 - 0.5) {
+      if (!reducedMotion.matches && playing && bgCanvasRef.current && now - lastBackdrop >= 1000 / 30 - 0.5) {
         lastBackdrop = now;
         const motion = backdropMotionRef.current;
         if (motion === "calm") {
@@ -321,8 +324,8 @@ export function useLyricStage({
         }
       }
 
-      const dur = c.durationMs;
-      const progressPos = previewRef.current ?? rawPos;
+      const dur = connected ? c.durationMs : 0;
+      const progressPos = connected ? previewRef.current ?? rawPos : 0;
       const pct = dur > 0 ? Math.min(100, (progressPos / dur) * 100) : 0;
       const progress = Math.round(pct * 100);
       if (dProgFillRef.current && lastProgress !== progress) {
@@ -333,7 +336,7 @@ export function useLyricStage({
       const secNow = Math.floor(progressPos / 1000);
       if (secNow !== lastTimeTextSec) {
         lastTimeTextSec = secNow;
-        const curStr = formatTimeClock(progressPos);
+        const curStr = connected ? formatTimeClock(progressPos) : "--:--";
         sliderRef.current?.setAttribute("aria-valuenow", String(Math.round(Math.min(dur, progressPos))));
         sliderRef.current?.setAttribute("aria-valuetext", curStr);
         const remStr = dur > 0 ? `-${formatTimeClock(Math.max(0, dur - progressPos))}` : "--:--";
@@ -373,7 +376,7 @@ export function useLyricStage({
         // the active sweep on a paused seek within the same line.
         if (idleSettled && !stateChanged && !hasActivePeek) {
           if (realActive >= 0) updateSweep(realActive, 0, posMs);
-          if (c.isPlaying) rafId = requestAnimationFrame(tick);
+          if (playing) rafId = requestAnimationFrame(tick);
           return;
         }
 
@@ -522,10 +525,10 @@ export function useLyricStage({
         }
 
         if (isFirstFrame) vp.dataset.ready = "true";
-        if (c.isPlaying || hasActivePeek || !idleSettled) {
+        if (playing || hasActivePeek || !idleSettled) {
           rafId = requestAnimationFrame(tick);
         }
-      } else if (c.isPlaying) {
+      } else if (playing) {
         rafId = requestAnimationFrame(tick);
       }
     };
@@ -572,6 +575,7 @@ export function useLyricStage({
     previewRef,
     sliderRef,
     durationMs,
+    connected,
     shellRef,
     viewportRef,
     bgCanvasRef,

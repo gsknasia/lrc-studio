@@ -30,8 +30,12 @@ export const RubyEditModal: React.FC<RubyEditModalProps> = ({
       if (e.key === "Tab" && modalRef.current) {
         const focusable = Array.from(modalRef.current.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled)"));
         const first = focusable[0], last = focusable[focusable.length - 1];
-        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
-        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+        const active = document.activeElement;
+        if (!active || !focusable.includes(active as HTMLElement)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first)?.focus();
+        } else if (e.shiftKey && active === first) { e.preventDefault(); last?.focus(); }
+        else if (!e.shiftKey && active === last) { e.preventDefault(); first?.focus(); }
       }
       if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
         onClose();

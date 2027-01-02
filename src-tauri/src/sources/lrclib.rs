@@ -114,6 +114,9 @@ pub async fn fetch_lyrics(
         .await
         .map_err(|e| format!("LRCLIB 获取歌词失败: {e}"))?;
 
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err("not_found: LRCLIB 未包含歌词内容".to_string());
+    }
     let item: Value = super::response_json(resp)
         .await
         .map_err(|e| format!("LRCLIB JSON 解析失败: {e}"))?;
@@ -132,12 +135,12 @@ pub async fn fetch_lyrics(
     } else if !plain.trim().is_empty() {
         plain
     } else {
-        return Err("LRCLIB 未包含歌词内容".to_string());
+        return Err("not_found: LRCLIB 未包含歌词内容".to_string());
     };
 
     let parsed = parse_lrc_checked(content)?;
     if parsed.lines.is_empty() {
-        return Err("LRCLIB 歌词解析为空".to_string());
+        return Err("not_found: LRCLIB 歌词解析为空".to_string());
     }
 
     Ok(FetchedLyrics {

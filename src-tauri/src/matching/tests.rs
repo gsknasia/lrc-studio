@@ -600,3 +600,179 @@ fn audit_mixed_version_guest_and_unknown_detail_guard() {
     assert!(check_match(&qq, &["Echo".into()], &[("Alice".into(),"Echo".into())], "",180_000).is_err());
     assert!(select_recording(&[&solo, &qq]).is_none());
 }
+
+#[test]
+fn round2_h5_m13_guest_roles_and_aliases_are_preserved() {
+    use super::artist::{explicit_guests_agree, extract_artist_tokens};
+    assert_eq!(
+        lead_agreement("Alice", "Delta feat. Bob & Alice", &[]),
+        Some(false)
+    );
+    assert_eq!(
+        lead_agreement("Bob", "Alpha & Delta ft: Bob / Charlie", &[]),
+        Some(false)
+    );
+    assert_eq!(
+        lead_agreement("Delta", "Alpha (feat. Bob (ボブ)) / Delta", &[]),
+        Some(true)
+    );
+    assert_eq!(
+        lead_agreement("Bob", "Alpha (feat. Bob (ボブ)) / Delta", &[]),
+        Some(false)
+    );
+    assert_eq!(
+        extract_artist_tokens("Alice Prod. by Charlie", ""),
+        ["Alice", "Charlie"]
+    );
+    assert_eq!(
+        extract_artist_tokens("Alice", "Song (Feat: Bob (ボブ) / Charlie)"),
+        ["Alice", "Bob", "ボブ", "Charlie"]
+    );
+    assert_eq!(
+        extract_artist_tokens("Alice", "Song feat. Bob (ボブ)"),
+        ["Alice", "Bob", "ボブ"]
+    );
+    assert_eq!(extract_artist_tokens("FT Island", ""), ["FT Island"]);
+    assert_eq!(
+        super::normalize::clean_title_for_search("Song (Feat: Bob (ボブ))"),
+        "Song"
+    );
+    assert_eq!(
+        super::normalize::clean_title_for_search("Song feat. Bob (ボブ)"),
+        "Song"
+    );
+    assert!(!explicit_guests_agree(
+        "Alice feat. Bob & Charlie",
+        "Echo",
+        &[],
+        "Alice feat. Bob",
+        "Echo",
+        &[]
+    ));
+    assert!(explicit_guests_agree(
+        "Alice (feat. Bob (ボブ))",
+        "Echo",
+        &[],
+        "Alice / ボブ",
+        "Echo",
+        &[]
+    ));
+    assert!(explicit_guests_agree(
+        "Alice feat. ボブ",
+        "Echo",
+        &[],
+        "Bob / Alice",
+        "Echo",
+        &["ボブ".into()]
+    ));
+    assert!(!explicit_guests_agree(
+        "Alice feat. Bob & Charlie",
+        "Echo",
+        &[],
+        "Bob (Charlie) / Alice",
+        "Echo",
+        &[]
+    ));
+    let wrong = result("Echo", "Delta feat. Bob & Alice", 123.);
+    assert_eq!(
+        check_match(
+            &wrong,
+            &["Echo (feat. Bob)".into()],
+            &[("Alice".into(), "Echo (feat. Bob)".into())],
+            "",
+            180_000
+        ),
+        Err("lead artist mismatch")
+    );
+    let solo = result("Echo", "Alice", 120.);
+    assert_eq!(
+        super::gate::manual_bind_mismatch("Echo (feat. Bob)", "Alice", "", 180_000, &solo),
+        Some("artist")
+    );
+}
+
+#[test]
+fn round2_h6_m11_translation_gate_and_grouping() {
+    use super::{normalize::search_translation_base, scoring::title_similarity};
+    for (bare, alternate) in [
+        ("사랑을 했다", "사랑을 했다 (LOVE SCENARIO)"),
+        ("봄날", "봄날 (Spring Day)"),
+        ("地球儀", "地球儀 (地球仪Spinning Globe)"),
+        ("紅蓮華", "紅蓮華 (红莲华)"),
+        ("Lemon", "Lemon (柠檬)"),
+        ("Show", "Show (唱)"),
+    ] {
+        assert_eq!(search_translation_base(alternate).as_deref(), Some(bare));
+        assert_eq!(title_similarity(bare, alternate), 1.0);
+        let a = result(bare, "Alice", 120.);
+        let b = result(alternate, "Alice", 119.);
+        assert!(
+            check_match(
+                &b,
+                &[bare.into()],
+                &[("Alice".into(), bare.into())],
+                "",
+                180_000
+            )
+            .is_ok(),
+            "{alternate}"
+        );
+        assert_eq!(select_recording(&[&a, &b]).unwrap().len(), 2, "{alternate}");
+    }
+    for (bare, alt) in [
+        ("Song", "Song (X)"),
+        ("Song", "Song (Part 2)"),
+        ("地球儀", "地球儀 (別世界Other World)"),
+        ("紅蓮華", "紅蓮華 (白露)"),
+        ("봄날", "봄날 (Live)"),
+        ("봄날", "봄날 (라이브)"),
+    ] {
+        assert_eq!(search_translation_base(alt), None, "{alt}");
+        let mut a = result(bare, "Alice", 120.);
+        let mut b = result(alt, "Alice", 119.);
+        a.title_aliases.push(bare.into());
+        b.title_aliases.push(bare.into());
+        assert!(select_recording(&[&a, &b]).is_none(), "{alt}");
+    }
+    let a = result("Echo", "Alice feat. Bob & Charlie", 120.);
+    let b = result("Echo", "Alice / Bob / Charlie", 119.);
+    assert_eq!(select_recording(&[&a, &b]).unwrap().len(), 2);
+    let c = result("Echo", "Alice feat. Bob", 119.);
+    assert!(select_recording(&[&a, &c]).is_none());
+}
+
+#[test]
+fn round2_m12_guest_artist_names_are_not_versions() {
+    for title in [
+        "Echo (feat. Little Mix)",
+        "Echo (feat. The Piano Guys)",
+        "Echo (feat. Live)",
+        "Echo - (Feat. DJ Artist)",
+        "Echo - (ft. DJ Artist)",
+        "Echo feat. Live",
+    ] {
+        assert!(versions_agree("Echo", title, 180_000, 180_000), "{title}");
+    }
+    for title in [
+        "Echo (feat. Bob Remix)",
+        "Echo (feat. Bob Live Ver.)",
+        "Echo - (feat. DJ Artist) Live",
+        "Echo (feat. Alice) (Instrumental)",
+    ] {
+        assert!(!versions_agree("Echo", title, 180_000, 180_000), "{title}");
+    }
+}
+
+#[test]
+fn round2_remaster_grouping_retains_tight_duration_guard() {
+    let bare = result("Echo", "Alice", 120.);
+    let mut master = result("Echo (2024 Remastered)", "Alice", 119.);
+    master.duration_ms = 181_000;
+    assert_eq!(select_recording(&[&bare,&master]).unwrap().len(), 2);
+    master.duration_ms = 190_000;
+    assert!(select_recording(&[&bare,&master]).is_none());
+    master.duration_ms = 180_000;
+    master.title = "Echo (Different Remaster)".into();
+    master.title_aliases.push("Echo".into());
+    assert!(select_recording(&[&bare,&master]).is_none());
+}

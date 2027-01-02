@@ -17,59 +17,20 @@ pub(super) fn cover_http_client() -> Option<&'static Client> {
     .as_ref()
 }
 
-fn valid_qq_art_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-fn valid_netease_host(host: &str) -> bool {
-    let Some(server) = host
-        .strip_suffix(".music.126.net")
-        .and_then(|s| s.strip_prefix('p'))
-    else {
-        return false;
-    };
-    !server.is_empty() && server.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn valid_image_path_ext(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    !lower.contains("..")
-        && (lower.ends_with(".jpg")
-            || lower.ends_with(".jpeg")
-            || lower.ends_with(".png")
-            || lower.ends_with(".webp"))
-}
-
 // Some CDN responses are displayable in WebView2 but cannot be read by canvas.
 // Only accept the two catalog thumbnail formats, never arbitrary image URLs.
 fn sample_url(raw: &str) -> Option<reqwest::Url> {
-    if raw.len() > 2048 { return None; }
-    let url = reqwest::Url::parse(raw).ok()?;
-    if url.scheme() != "https"
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
+    // Sampling is exposed to the webview and remains HTTPS-only.
+    if raw.len() > 2048 || reqwest::Url::parse(raw).ok()?.scheme() != "https" {
         return None;
     }
-    let host = url.host_str()?;
-    if host == "y.gtimg.cn" {
-        let id = url
-            .path()
-            .strip_prefix("/music/photo_new/T002R300x300M000")?
-            .strip_suffix(".jpg")?;
-        if !valid_qq_art_id(id) || url.query().is_some() {
+    let url = crate::sources::catalog_cover_url(raw)?;
+    if url.host_str()? == "y.gtimg.cn" {
+        // The shared validator has checked the exact host, path, id and query.
+        if !url.path().starts_with("/music/photo_new/T002R300x300M000") {
             return None;
         }
     } else {
-        if !valid_netease_host(host) || !valid_image_path_ext(url.path()) {
-            return None;
-        }
         let query = url.query()?;
         if query.len() > 256 {
             return None;
@@ -108,35 +69,20 @@ fn netease_variant(base: &reqwest::Url, size: Option<u32>) -> Option<reqwest::Ur
             pairs.append_pair("param", &format!("{s}y{s}"));
         }
     }
-    Some(url)
+    crate::sources::catalog_cover_url(url.as_str())
 }
 
 /// Validates a catalog cover URL against strict NetEase / QQ CDN allowlists and expands it
 /// into a descending-resolution variant ladder.
 pub(super) fn allowed_cover_variants(raw: &str) -> Option<(&'static str, Vec<reqwest::Url>)> {
-    if raw.len() > 2048 { return None; }
-    let url = reqwest::Url::parse(raw).ok()?;
-    if !matches!(url.scheme(), "https" | "http")
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return None;
-    }
+    let url = crate::sources::catalog_cover_url(raw)?;
     let host = url.host_str()?;
     if host == "y.gtimg.cn" {
-        if url.query().is_some() {
-            return None;
-        }
         let stem = url
             .path()
             .strip_prefix("/music/photo_new/T002")?
             .strip_suffix(".jpg")?;
         let (_, id) = stem.split_once("M000")?;
-        if !valid_qq_art_id(id) {
-            return None;
-        }
         let variants = [
             format!("https://y.gtimg.cn/music/photo_new/T002M000{id}.jpg"),
             format!("https://y.gtimg.cn/music/photo_new/T002R1200x1200M000{id}.jpg"),
@@ -149,14 +95,17 @@ pub(super) fn allowed_cover_variants(raw: &str) -> Option<(&'static str, Vec<req
         .collect();
         return Some(("qq", variants));
     }
-    if valid_netease_host(host) && valid_image_path_ext(url.path()) {
-        let variants = [None, Some(1600), Some(1080), Some(800)]
-            .into_iter()
-            .filter_map(|sz| netease_variant(&url, sz))
-            .collect();
-        return Some(("ncm", variants));
+    // A non-QQ URL passing the common validator belongs to NetEase.
+    let mut variants: Vec<reqwest::Url> = [None, Some(1600), Some(1080), Some(800)]
+        .into_iter()
+        .filter_map(|sz| netease_variant(&url, sz))
+        .collect();
+    if variants.is_empty() {
+        // A maximally-sized but valid original URL can grow when query
+        // pairs are re-encoded. Retain the validated original in that case.
+        variants.push(url);
     }
-    None
+    Some(("ncm", variants))
 }
 
 pub(super) async fn download_bounded(
@@ -259,5 +208,24 @@ mod tests {
 
         assert!(allowed_cover_variants("https://evil.example/art.jpg").is_none());
         assert!(allowed_cover_variants("file:///C:/Windows/win.ini").is_none());
+    }
+}
+
+#[test]
+fn download_and_persistence_have_identical_catalog_allowlists() {
+    for raw in [
+        "https://y.gtimg.cn/other.jpg",
+        "https://y.gtimg.cn/music/photo_new/T002R300x300M000good.jpg?x=evil",
+        "https://y.gtimg.cn/music/photo_new/T002garbageM000bad.jpg",
+        "http://y.gtimg.cn/music/photo_new/T002R300x300M000good.jpg",
+        "https://p4.music.126.net/a/b.webp?PARAM=300y300",
+        "https://p4.music.126.net/abc..xyz.jpg",
+        "https://p4.music.126.net/cover.svg",
+    ] {
+        assert_eq!(
+            crate::sources::safe_cover_url(raw).is_some(),
+            allowed_cover_variants(raw).is_some(),
+            "{raw}",
+        );
     }
 }

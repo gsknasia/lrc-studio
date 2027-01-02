@@ -67,8 +67,23 @@ try {
         check(one(".cover-res-badge")?.textContent.includes("800"), "cover resolution callback");
         click(one(".cover-card-art")); await wait(30);
         check(one(".cover-lightbox-card") && one(".cover-lightbox-title")?.textContent === candidate.album, "cover portal");
-        click(one(".cover-lightbox-footer button")); click(one(".cover-lightbox-footer button")); await wait(20);
+        const close=one(".cover-lightbox-close");
+        const apply=one(".cover-lightbox-footer button");
+        check(document.activeElement===close,"preview focuses close button");
+        close.blur();
+        window.dispatchEvent(new KeyboardEvent("keydown",{key:"Tab",cancelable:true}));
+        check(document.activeElement===close,"tab from body restores modal focus");
+        close.blur();
+        window.dispatchEvent(new KeyboardEvent("keydown",{key:"Tab",shiftKey:true,cancelable:true}));
+        check(document.activeElement===apply,"shift-tab from body restores last modal action");
+        window.dispatchEvent(new KeyboardEvent("keydown",{key:"Tab",cancelable:true}));
+        check(document.activeElement===close,"tab wraps from last modal action");
+        click(apply); click(apply); await wait(20);
         check(picked === cover && pickCount === 1, "manual cover callback");
+        // Opening another preview during its closing animation must refocus.
+        window.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape"})); await wait(20);
+        click(one(".cover-card-art")); await wait(20);
+        check(document.activeElement===one(".cover-lightbox-close"),"reopened preview regains focus");
         window.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape"})); await wait(200);
         check(!one(".cover-lightbox-card"), "escape closes portal");
         click(tabs()[0]); await wait(20);

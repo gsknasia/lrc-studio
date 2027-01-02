@@ -107,7 +107,7 @@ async fn run_pass2_fallbacks(
         all_candidates.extend(b2);
         stats.merge(s2);
     }
-    dedup_and_sort_candidates(all_candidates);
+    dedup_and_sort_candidates(all_candidates, title, artist, album, duration_ms);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,6 +190,9 @@ async fn run_apple_canonical_pass(
         all_candidates.extend(cb2);
         stats.merge(s2);
     }
+    // Merge duplicates before canonical scoring so a complete QQ recording is
+    // ranked using its own duration and album, not the earlier smartbox score.
+    dedup_and_sort_candidates(all_candidates, title, artist, album, duration_ms);
     // Re-score all candidates against canonical metadata too, keeping the higher score
     for c in all_candidates.iter_mut() {
         let s_core = score_candidate_with_aliases(
@@ -220,7 +223,7 @@ async fn run_apple_canonical_pass(
         );
         c.score = c.score.max(s_core).max(s_full);
     }
-    dedup_and_sort_candidates(all_candidates);
+    all_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
 }
 
 /// Order only already-verified members of the selected recording. A same
@@ -286,6 +289,25 @@ pub async fn auto_fetch_best_with_app(
     .await
 }
 
+fn distinct_qq_album_query(first_query: &str, title: &str, album: &str) -> Option<String> {
+    let title = title.trim();
+    let album = album.trim();
+    let clean_title = super::clean_title_for_search(title);
+    let clean_album = super::clean_title_for_search(album);
+    // Compare cleaned title and album independently. Cleaning an entire query
+    // with a top-level "feat." could remove the album portion and make two
+    // genuinely different queries appear equal.
+    let raw = format!("{title} {album}");
+    let alternatives = [
+        raw.clone(),
+        format!("{title} {clean_album}"),
+        format!("{clean_title} {album}"),
+        format!("{clean_title} {clean_album}"),
+    ];
+    (!alternatives.iter().any(|query| query.eq_ignore_ascii_case(first_query.trim())))
+        .then_some(raw)
+}
+
 pub async fn auto_fetch_best_with_options(
     client: &Client,
     title: &str,
@@ -331,7 +353,7 @@ pub async fn auto_fetch_best_with_options(
             .await;
     all_candidates.extend(b1);
     search_stats.merge(s1);
-    dedup_and_sort_candidates(&mut all_candidates);
+    dedup_and_sort_candidates(&mut all_candidates, title, artist, album, duration_ms);
 
     let best_after_p1 = all_candidates
         .iter()
@@ -359,14 +381,15 @@ pub async fn auto_fetch_best_with_options(
     } else if missing_qq_album {
         // A strong recording match already exists; look for the concrete album
         // with the literal title, without trying stripped-title fallbacks.
-        let album_query = format!("{} {}", title.trim(), album.trim());
-        if queries.first().is_some_and(|q| q != &album_query) {
-            let (more, stats) = search_qq_and_netease_with_stats(
+        if let Some(album_query) = queries.first().and_then(|q| distinct_qq_album_query(q, title, album)) {
+            let result = super::qqmusic::search_fallback(
                 client, &album_query, title, artist, album, duration_ms,
             ).await;
-            all_candidates.extend(more);
-            search_stats.merge(stats);
-            dedup_and_sort_candidates(&mut all_candidates);
+            search_stats.record_result(&result);
+            if let Ok(more) = result {
+                all_candidates.extend(more);
+                dedup_and_sort_candidates(&mut all_candidates, title, artist, album, duration_ms);
+            }
         }
     }
 
@@ -642,6 +665,16 @@ pub async fn auto_fetch_best_with_options(
 #[cfg(test)]
 mod album_priority_tests {
     use super::*;
+    #[test]
+    fn album_retry_is_distinct_from_literal_and_cleaned_first_query() {
+        assert!(distinct_qq_album_query("Echo Studio", "Echo", "Studio").is_none());
+        assert!(distinct_qq_album_query("Echo Studio", "Echo (feat. Bob)", "Studio").is_none());
+        assert_eq!(
+            distinct_qq_album_query("Echo feat. Bob Alice", "Echo feat. Bob", "Studio").as_deref(),
+            Some("Echo feat. Bob Studio"),
+        );
+    }
+
     #[test]
     fn verified_qq_same_album_wins_before_fetch_limit() {
         let other = SearchCandidate {

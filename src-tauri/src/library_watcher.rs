@@ -48,22 +48,88 @@ fn collect_changes(root: &Path, event: notify::Event, folders: &mut BTreeSet<Pat
         }
     }
 }
+/// Notify reports backend overflow as an error (or an explicit rescan flag).
+/// Keep collecting useful events, but mark the watch for re-registration.
+fn collect_settled_events(
+    root: &Path,
+    events: impl IntoIterator<Item = notify::Result<notify::Event>>,
+    folders: &mut BTreeSet<PathBuf>,
+) -> bool {
+    let mut needs_rescan = false;
+    for event in events {
+        match event {
+            Ok(event) => {
+                needs_rescan |= event.need_rescan();
+                collect_changes(root, event, folders);
+            }
+            Err(err) => {
+                eprintln!("Lyrics folder watch event failed: {err}");
+                needs_rescan = true;
+            }
+        }
+    }
+    needs_rescan
+}
+
+fn collect_rescan_folders(root: &Path, state: &AppState, folders: &mut BTreeSet<PathBuf>) {
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with('.')
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                folders.insert(entry.path());
+            }
+        }
+    }
+    // A deleted current song may no longer appear in read_dir.
+    if let Some(folder) = state.current_song.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().map(|song| PathBuf::from(&song.folder_path))
+    {
+        let absolute = std::path::absolute(&folder).unwrap_or(folder);
+        if absolute.parent() == Some(root) {
+            folders.insert(absolute);
+        }
+    }
+}
+
+fn new_watcher() -> notify::Result<(notify::RecommendedWatcher, std::sync::mpsc::Receiver<notify::Result<notify::Event>>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = notify::recommended_watcher(move |res| {
+        let _ = tx.send(res);
+    })?;
+    Ok((watcher, rx))
+}
+
 pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
     // Spawn local lyrics folder watcher for instant hot-reload when user/AI edits files
 
     std::thread::Builder::new()
         .name("lyrics-file-watcher".to_string())
         .spawn(move || {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let Ok(mut watcher) = notify::recommended_watcher(move |res| {
-                let _ = tx.send(res);
-            }) else {
+            let Ok((mut watcher, mut rx)) = new_watcher() else {
                 return;
             };
             let mut watched: Option<(PathBuf, Option<std::time::SystemTime>)> = None;
+            let mut rescan_after_error = false;
             loop {
                 let state = watch_handle.state::<AppState>();
                 let target = target_dir(&state);
+                if rescan_after_error && watched.is_none() {
+                    // Recreate the backend and queue, not only its path registration:
+                    // a failed Windows change buffer may otherwise stay broken or
+                    // keep delivering stale overflow events after rewatch.
+                    match new_watcher() {
+                        Ok((fresh, fresh_rx)) => {
+                            watcher = fresh;
+                            rx = fresh_rx;
+                        }
+                        Err(err) => {
+                            eprintln!("Cannot recover lyrics watcher: {err}");
+                            std::thread::sleep(Duration::from_secs(1));
+                            continue;
+                        }
+                    }
+                }
                 let identity = std::fs::metadata(&target).ok().map(|m| m.created().ok());
                 if watched.as_ref().map(|(path, created)| (path, *created)) != identity.map(|id| (&target, id)) {
                     if let Some((old, _)) = watched.take() {
@@ -81,29 +147,38 @@ pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
                     watched = Some((target.clone(), created));
                     refresh_library(&watch_handle);
                 }
-                let ev = match rx.recv_timeout(Duration::from_millis(500)) {
-                    Ok(Ok(ev)) => ev,
-                    Ok(Err(_)) => {
+                let mut folders = BTreeSet::new();
+                if rescan_after_error {
+                    // Events were lost: refresh all song directories, including
+                    // a removed current folder, after successful rewatch.
+                    rescan_after_error = false;
+                    collect_rescan_folders(&target, &state, &mut folders);
+                } else {
+                    let ev = match rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(ev) => ev,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    rescan_after_error |= collect_settled_events(&target, [ev], &mut folders);
+                    if rescan_after_error {
                         if let Some((old, _)) = watched.take() { let _ = watcher.unwatch(&old); }
+                    } else if folders.is_empty() {
                         continue;
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                let mut folders = BTreeSet::new();
-                collect_changes(&target, ev, &mut folders);
-                if folders.is_empty() {
-                    continue;
-                }
-                let started = Instant::now();
-                while started.elapsed() < Duration::from_millis(500) {
-                    match rx.recv_timeout(Duration::from_millis(120)) {
-                        Ok(Ok(event)) => collect_changes(&target, event, &mut folders),
-                        Ok(Err(_)) => {
-                            if let Some((old, _)) = watched.take() { let _ = watcher.unwatch(&old); }
-                            break;
+                    if !rescan_after_error {
+                        let started = Instant::now();
+                        while started.elapsed() < Duration::from_millis(500) {
+                            match rx.recv_timeout(Duration::from_millis(120)) {
+                                Ok(ev) => {
+                                    rescan_after_error |= collect_settled_events(&target, [ev], &mut folders);
+                                    if rescan_after_error {
+                                        if let Some((old, _)) = watched.take() { let _ = watcher.unwatch(&old); }
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
                         }
-                        _ => break,
                     }
                 }
                 // Delay until internal writes settle. Discarding this batch also lost external edits.
@@ -111,7 +186,10 @@ pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
                     let delay = Duration::from_millis(450).saturating_sub(last.elapsed());
                     drop(last);
                     std::thread::sleep(delay);
-                    for ev in rx.try_iter().take(4096).flatten() { collect_changes(&target, ev, &mut folders); }
+                    if collect_settled_events(&target, rx.try_iter().take(4096), &mut folders) {
+                        rescan_after_error = true;
+                        if let Some((old, _)) = watched.take() { let _ = watcher.unwatch(&old); }
+                    }
                 }
                 if !same_dir(&state, &target) {
                     continue;
@@ -200,4 +278,17 @@ fn dotted_folders_are_tracked_but_root_housekeeping_is_ignored() {
         collect_changes(Path::new("lib"), notify::Event::new(EventKind::Remove(notify::event::RemoveKind::Any)).add_path(p.into()), &mut folders);
     }
     assert_eq!(folders, BTreeSet::from(["lib/Mrs. GREEN APPLE".into()]));
+}
+
+#[test]
+fn overflow_during_settling_requests_rescan_without_losing_valid_events() {
+    let mut folders = BTreeSet::new();
+    let good = || notify::Event::new(EventKind::Create(notify::event::CreateKind::File));
+    let events = [
+        Ok(good().add_path("lib/a/lyric.lrc".into())),
+        Err(notify::Error::generic("watch overflow")),
+        Ok(good().add_path("lib/b/ruby.lrc".into())),
+    ];
+    assert!(collect_settled_events(Path::new("lib"), events, &mut folders));
+    assert_eq!(folders, BTreeSet::from(["lib/a".into(), "lib/b".into()]));
 }

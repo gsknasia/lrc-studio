@@ -38,7 +38,10 @@ export function FontSizeControl({
     if (!dragging.current) return;
     dragging.current = false;
     setDragValue(null);
-    if (pending.current !== value) onCommit(pending.current);
+    if (pending.current !== value) {
+      setDraft(String(pending.current));
+      onCommit(pending.current);
+    }
   };
   const rangeProps = {
     value: dragValue ?? value,
@@ -86,7 +89,7 @@ export function FontSizeControl({
         className="size-num-input"
         min={min}
         max={max}
-        value={draft}
+        value={dragValue !== null ? String(dragValue) : draft}
         title={inputTitle ?? `${min}~${max}`}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {

@@ -50,7 +50,10 @@ pub fn sanitize_folder_name(artist: &str, title: &str) -> String {
         clean = clean.chars().take(100).collect();
     }
     clean = clean.trim_end_matches(['.', ' ']).to_string();
-    let stem = clean.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    if clean.is_empty() {
+        clean = "Unknown Song".to_string();
+    }
+    let stem = clean.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
     if matches!(stem.as_str(), "CON"|"PRN"|"AUX"|"NUL"|"COM1"|"COM2"|"COM3"|"COM4"|"COM5"|"COM6"|"COM7"|"COM8"|"COM9"|"LPT1"|"LPT2"|"LPT3"|"LPT4"|"LPT5"|"LPT6"|"LPT7"|"LPT8"|"LPT9") {
         clean.insert(0, '_');
     }
@@ -61,7 +64,7 @@ pub fn sanitize_folder_name(artist: &str, title: &str) -> String {
 /// the same backup validation and legacy fallback as a direct song load.
 fn read_lookup_meta(path: &Path) -> Option<SongMeta> {
     let meta = match read_optional(&path.join(META_FILE)) {
-        Ok(Some(raw)) => serde_json::from_str::<SongMeta>(raw.trim_start_matches('\u{feff}')).ok(),
+        Ok(Some(raw)) => serde_json::from_str::<SongMeta>(super::strip_bom(&raw)).ok(),
         _ => None,
     };
     meta.or_else(|| super::load_song_locked(path).ok().map(|song| song.meta))
@@ -318,7 +321,7 @@ pub(crate) fn find_local_recording(
     };
     let mut seen = std::collections::HashSet::new();
     if let Some(index) = read_optional(&root.join(INDEX_FILE)).ok().flatten()
-        .and_then(|s| serde_json::from_str::<BTreeMap<String, LibraryIndexEntry>>(&s).ok())
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, LibraryIndexEntry>>(super::strip_bom(&s)).ok())
     {
         for (id, item) in index {
             if is_pure_numeric_folder(&id) {

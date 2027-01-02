@@ -17,7 +17,7 @@ pub fn export_ai_translation_template(
          # 任务: 请将每行 `# 原文:` 翻译为自然流畅的中文，直接写在紧随其后的 `[mm:ss.xxx]` 后面。\n\
          # 规则: 1) 严格保留所有 `[mm:ss.xxx]` 时间戳不变；2) 不要合并行、不要省略重复副歌；3) 直接输出完整 LRC 内容即可，无需额外解释。\n",
         meta.title.replace(['\r', '\n'], " "),
-        if meta.artist.is_empty() { "未知歌手" } else { &meta.artist }
+        if meta.artist.trim().is_empty() { "未知歌手".to_string() } else { meta.artist.replace(['\r', '\n'], " ") }
     );
     for line in lines {
         if line.text.trim().is_empty() {

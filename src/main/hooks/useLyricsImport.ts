@@ -73,9 +73,10 @@ export function useLyricsImport({
         rawRoma: importRoma.trim() ? importRoma : null,
         rawTrans: importTrans.trim() ? importTrans : null,
       };
-      let loaded: LoadedSong;
+      type ImportResult = { song: LoadedSong; published: boolean };
+      let result: ImportResult;
       try {
-        loaded = await invoke<LoadedSong>("import_local_lrc", { ...args, allowPartial: false });
+        result = await invoke<ImportResult>("import_local_lrc", { ...args, allowPartial: false });
       } catch (err) {
         const message = String(err);
         if (message.startsWith("NO_MATCH:")) {
@@ -85,9 +86,10 @@ export function useLyricsImport({
         if (!message.startsWith("PARTIAL:")) throw err;
         if (!await confirmImport(fmt(t.partialImport, { rows: message.slice(8) }), { kind: "warning" })) return;
         if (request !== selectionId.current) return;
-        loaded = await invoke<LoadedSong>("import_local_lrc", { ...args, allowPartial: true });
+        result = await invoke<ImportResult>("import_local_lrc", { ...args, allowPartial: true });
       }
-      if (request !== selectionId.current) return;
+      const selectionStillCurrent = request === selectionId.current;
+      const { song: loaded, published } = result;
       setImportText("");
       setImportRoma("");
       setImportTrans("");
@@ -96,9 +98,11 @@ export function useLyricsImport({
       setImportArtistRaw(activeArtist);
       titleEditedManually.current = false;
       artistEditedManually.current = false;
-      setEditingSong(null);
-      setManualPlayingOverride(Boolean(player?.connected && player.title && !matchesPlayingTrack(player, { title, artist })));
-      setTab("lyrics");
+      if (selectionStillCurrent) {
+        setEditingSong(published ? null : loaded);
+        if (published) setManualPlayingOverride(Boolean(player?.connected && player.title && !matchesPlayingTrack(player, loaded.meta)));
+        setTab("lyrics");
+      } // A competing selection must not hide the fact that the import was saved.
       if (loaded.read_warnings?.length) {
         showToast(`${t.toastImported}（${loaded.read_warnings.join("；")}）`);
       } else {
@@ -244,7 +248,7 @@ export function useLyricsImport({
         artist,
       });
       if (request !== selectionId.current) return;
-      if (player?.connected && matchesPlayingTrack(player, { title, artist })) {
+      if (player?.connected && matchesPlayingTrack(player, reloaded.meta)) {
         setEditingSong(null);
         setManualPlayingOverride(false);
       } else {
@@ -261,10 +265,11 @@ export function useLyricsImport({
   };
 
   useEffect(() => {
-    if (!player?.connected || !player.title || importText || importTrans || importRoma || importBusy) return;
-    if (!titleEditedManually.current) setImportTitleRaw(player.title);
-    if (!artistEditedManually.current) setImportArtistRaw(player.artist);
-  }, [player?.connected, player?.title, player?.artist]);
+    if (importText || importTrans || importRoma || importBusy) return;
+    const connected = Boolean(player?.connected && player.title);
+    if (!titleEditedManually.current) setImportTitleRaw(connected ? player!.title : "");
+    if (!artistEditedManually.current) setImportArtistRaw(connected ? player!.artist : "");
+  }, [player?.connected, player?.title, player?.artist, importText, importTrans, importRoma, importBusy]);
 
   return {
     importSlot, setImportSlot, importText, setImportText, importRoma, setImportRoma,

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useEffect, useRef } from "react";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { LoaderCircle, X } from "lucide-react";
@@ -44,9 +44,32 @@ export function CoverLightbox({
   const cardRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    lightboxCloseBtnRef.current?.focus();
     return () => { if (previous?.isConnected) previous.focus(); };
-  }, [lightboxCloseBtnRef]);
+  }, []);
+  useLayoutEffect(() => {
+    if (!lightboxClosing) lightboxCloseBtnRef.current?.focus();
+  }, [lightboxCloseBtnRef, lightboxClosing]);
+  useEffect(() => {
+    const trapTab = (e: KeyboardEvent) => {
+      if (e.key !== "Tab" || !cardRef.current) return;
+      const dialog = cardRef.current;
+      const items = Array.from(dialog.querySelectorAll<HTMLElement>("button:not(:disabled), [tabindex='0']"));
+      const first = items[0], last = items[items.length - 1];
+      const active = document.activeElement;
+      if (!active || !items.includes(active as HTMLElement)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first)?.focus();
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault(); last?.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault(); first?.focus();
+      }
+    };
+    // Clicking a non-focusable part of the portal (or disabling the
+    // focused action) can move focus to body, outside React's portal.
+    window.addEventListener("keydown", trapTab);
+    return () => window.removeEventListener("keydown", trapTab);
+  }, []);
   return createPortal(
       <div
         className={`cover-lightbox-backdrop${lightboxClosing ? " is-closing" : ""}`}
@@ -55,13 +78,7 @@ export function CoverLightbox({
         aria-label={lightbox.title}
         onMouseDown={e => { backdropDown.current = e.target === e.currentTarget; }}
         onClick={e => { if (backdropDown.current && e.target === e.currentTarget) closeLightbox(); backdropDown.current = false; }}
-        onKeyDown={e => {
-          if (e.key !== "Tab") return;
-          const items = Array.from(cardRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled), [tabindex='0']") ?? []);
-          const first=items[0], last=items[items.length - 1];
-          if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
-          else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
-        }}
+
       >
         <div
           ref={cardRef}

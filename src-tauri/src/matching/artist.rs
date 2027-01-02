@@ -39,49 +39,76 @@ pub fn is_generic_artist_placeholder(token: &str) -> bool {
 }
 
 fn guest_marker_re() -> &'static Regex {
-    static GUEST: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"(?i)(?:feat(?:uring)?|ft|prod)\.?\s+").unwrap());
+    static GUEST: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(?:(?:feat(?:uring)?\.?|ft\.?)(?:\s*[:：]\s*|\s+)|(?:prod\.?|produced)(?:\s*[:：]\s*|\s+)(?:by\s+)?)").unwrap()
+    });
     &GUEST
 }
 
+fn opening(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '（' | '【')
+}
+fn closing(ch: char) -> bool {
+    matches!(ch, ')' | ']' | '）' | '】')
+}
+
+/// Balanced top-level bracket regions; nested parentheses inside artist aliases
+/// and credits must not turn commas/slashes into lead-artist separators.
+pub(crate) fn bracket_regions(s: &str) -> Vec<(usize, usize, &str)> {
+    let mut out = Vec::new();
+    let (mut depth, mut start, mut inner_start) = (0usize, 0usize, 0usize);
+    for (i, ch) in s.char_indices() {
+        if opening(ch) {
+            if depth == 0 {
+                start = i;
+                inner_start = i + ch.len_utf8();
+            }
+            depth += 1;
+        } else if closing(ch) && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                out.push((start, i + ch.len_utf8(), &s[inner_start..i]));
+            }
+        }
+    }
+    out
+}
+
+/// Find the first *top-level* guest marker. In "A & B feat. C & D" the
+/// entire tail is a guest credit, but "A (feat. C) / B" has two leads.
 fn find_guest_split(s: &str) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let mut scanned = 0usize;
     for m in guest_marker_re().find_iter(s) {
-        if m.start() == 0 {
+        for ch in s[scanned..m.start()].chars() {
+            if opening(ch) {
+                depth += 1;
+            }
+            if closing(ch) {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        scanned = m.end();
+        if depth != 0 || m.start() == 0 {
             continue;
         }
         let head = &s[..m.start()];
-        let prev = head.chars().next_back();
-        let has_head = !head
-            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '（' | '【'))
-            .is_empty();
-        if has_head && prev.is_none_or(|c| !c.is_ascii_alphanumeric()) {
+        if !head.trim().is_empty()
+            && head
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
             return Some((m.start(), m.end()));
         }
     }
     None
 }
 
-fn strip_guest_suffix(artist: &str) -> &str {
-    match find_guest_split(artist) {
-        Some((start, _)) => &artist[..start],
-        None => artist,
-    }
-}
-
-fn split_artist_with_guests(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = s.trim();
-    while let Some((start, end)) = find_guest_split(rest) {
-        let head = rest[..start].trim();
-        if !head.is_empty() {
-            out.push(head);
-        }
-        rest = rest[end..].trim();
-    }
-    if !rest.is_empty() {
-        out.push(rest);
-    }
-    out
+fn leading_guest_tail(s: &str) -> Option<&str> {
+    let s = s.trim();
+    let m = guest_marker_re().find(s)?;
+    (m.start() == 0).then(|| s[m.end()..].trim())
 }
 
 fn split_outside_parens(s: &str) -> Vec<&str> {
@@ -89,98 +116,155 @@ fn split_outside_parens(s: &str) -> Vec<&str> {
     let mut start = 0usize;
     let mut depth = 0usize;
     for (idx, ch) in s.char_indices() {
-        match ch {
-            '(' | '[' | '（' | '【' => depth += 1,
-            ')' | ']' | '）' | '】' => depth = depth.saturating_sub(1),
-            '/' | '、' | '&' | ',' | ';' | '×' if depth == 0 => {
-                parts.push(&s[start..idx]);
-                start = idx + ch.len_utf8();
-            }
-            _ => {}
+        if opening(ch) {
+            depth += 1;
+        } else if closing(ch) {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0
+            && matches!(
+                ch,
+                '/' | '／' | '、' | '&' | '＆' | ',' | '，' | ';' | '；' | '×'
+            )
+        {
+            parts.push(&s[start..idx]);
+            start = idx + ch.len_utf8();
         }
     }
     parts.push(&s[start..]);
     parts
 }
 
-/// Extract clean individual artist tokens from a multi-artist SMTC string and optional `(feat. ...)` in title,
-/// automatically excluding generic compilation placeholders (`Various Artists`, `群星`, `V.A.`, etc.).
+#[derive(Default)]
+struct Credits {
+    leads: Vec<Vec<String>>,
+    guests: Vec<Vec<String>>,
+}
+const MAX_CREDIT_DEPTH: usize = 12;
+
+fn add_token(group: &mut Vec<String>, token: &str) {
+    let token = token.trim();
+    let key = normalize_key(token);
+    if !is_generic_artist_placeholder(token)
+        && !key.is_empty()
+        && !group.iter().any(|t| normalize_key(t) == key)
+    {
+        group.push(token.to_owned());
+    }
+}
+
+fn add_group(groups: &mut Vec<Vec<String>>, group: Vec<String>) {
+    if group.is_empty() {
+        return;
+    }
+    if !groups.iter().any(|g| {
+        g.len() == group.len()
+            && g.iter()
+                .all(|x| group.iter().any(|y| normalize_key(x) == normalize_key(y)))
+    }) {
+        groups.push(group);
+    }
+}
+
+fn merge_guest_credit(out: &mut Credits, tail: &str, depth: usize) {
+    if depth > MAX_CREDIT_DEPTH {
+        return;
+    }
+    let parsed = parse_artist_credit(tail, depth);
+    for group in parsed.leads.into_iter().chain(parsed.guests) {
+        add_group(&mut out.guests, group);
+    }
+}
+
+fn parse_artist_credit(s: &str, depth: usize) -> Credits {
+    let mut out = Credits::default();
+    if depth > MAX_CREDIT_DEPTH {
+        return out;
+    }
+    let (lead, guest_tail) =
+        find_guest_split(s).map_or((s, None), |(start, end)| (&s[..start], Some(&s[end..])));
+    for part in split_outside_parens(lead) {
+        let mut base = String::new();
+        let mut group = Vec::new();
+        let mut aliases = Vec::new();
+        let mut cursor = 0;
+        for (start, end, inner) in bracket_regions(part) {
+            base.push_str(&part[cursor..start]);
+            cursor = end;
+            let inner = inner.trim();
+            if let Some(tail) = leading_guest_tail(inner) {
+                merge_guest_credit(&mut out, tail, depth + 1);
+            } else if !inner.to_ascii_lowercase().starts_with("cv") {
+                // Parenthesized localized aliases all belong to this lead,
+                // even when those aliases have their own parentheses.
+                let nested = parse_artist_credit(inner, depth + 1);
+                for alias in nested.leads.into_iter().flatten() {
+                    add_token(&mut aliases, &alias);
+                }
+                for guest in nested.guests {
+                    add_group(&mut out.guests, guest);
+                }
+            }
+        }
+        base.push_str(&part[cursor..]);
+        add_token(&mut group, &base);
+        for alias in aliases {
+            add_token(&mut group, &alias);
+        }
+        add_group(&mut out.leads, group);
+    }
+    if let Some(tail) = guest_tail {
+        merge_guest_credit(&mut out, tail, depth + 1);
+    }
+    out
+}
+
+/// A top-level title guest marker, excluding ambiguous bare words such as
+/// "ft" and "prod" unless clearly punctuated as credits.
+pub(crate) fn title_guest_split(title: &str) -> Option<(usize, usize)> {
+    let (start, end) = find_guest_split(title)?;
+    let marker = title[start..end].trim().to_ascii_lowercase();
+    (marker.starts_with("feat")
+        || marker.contains('.')
+        || marker.contains(':')
+        || marker.contains('：')
+        || marker.starts_with("prod") && marker.contains("by "))
+    .then_some((start, end))
+}
+
+fn title_guest_groups(title: &str, depth: usize) -> Vec<Vec<String>> {
+    if depth > MAX_CREDIT_DEPTH {
+        return Vec::new();
+    }
+    let mut out = Credits::default();
+    let (head, tail) = title_guest_split(title).map_or((title, None), |(start, end)| {
+        (&title[..start], Some(&title[end..]))
+    });
+    for (_, _, inner) in bracket_regions(head) {
+        if let Some(tail) = leading_guest_tail(inner) {
+            merge_guest_credit(&mut out, tail, depth + 1);
+        } else {
+            for group in title_guest_groups(inner, depth + 1) {
+                add_group(&mut out.guests, group);
+            }
+        }
+    }
+    if let Some(tail) = tail {
+        merge_guest_credit(&mut out, tail, depth + 1);
+    }
+    out.guests
+}
+
+/// Extract lead artists, explicit guests and localized aliases without promoting
+/// trailing guest collaborators to leads. Generic compilation names are ignored.
 pub fn extract_artist_tokens(artist: &str, title: &str) -> Vec<String> {
-    static PAREN_RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"[\(\[（【][^)\]）】]*[\)\]）】]").unwrap());
-    static FEAT_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?i)(?:feat\.?|ft\.?|featuring|prod\.?)\s+([^)\]）】]+)").unwrap()
-    });
-
-    static LEADING_GUEST_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:feat(?:uring)?|ft|prod)\.?\s+").unwrap()
-    });
-
-    let mut raw_parts: Vec<String> = Vec::new();
-    for part in split_outside_parens(artist) {
-        let stripped = PAREN_RE.replace_all(part, "");
-        for seg in split_artist_with_guests(&stripped) {
-            let t = seg.trim();
-            if !t.is_empty() && !is_generic_artist_placeholder(t) {
-                raw_parts.push(t.to_string());
-            }
-        }
-        for cap in PAREN_RE.find_iter(part) {
-            let inner = cap
-                .as_str()
-                .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '（' | '）' | '【' | '】'))
-                .trim();
-            if inner.is_empty() || inner.to_ascii_lowercase().starts_with("cv") {
-                continue;
-            }
-            if let Some(m) = LEADING_GUEST_RE.find(inner) {
-                let guest_tail = inner[m.end()..].trim();
-                for sub in guest_tail.split(['/', '、', '&', ',', ';', '×']) {
-                    for seg in split_artist_with_guests(sub) {
-                        let t = seg.trim();
-                        if !t.is_empty() && !is_generic_artist_placeholder(t) {
-                            raw_parts.push(t.to_string());
-                        }
-                    }
-                }
-            } else if !is_generic_artist_placeholder(inner) {
-                for alias in inner.split(['/', '、', ';']) {
-                    for seg in split_artist_with_guests(alias) {
-                        let alias = seg.trim();
-                        if !alias.is_empty() && !is_generic_artist_placeholder(alias) {
-                            raw_parts.push(alias.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for cap in FEAT_RE.captures_iter(title) {
-        let full = cap.get(0).unwrap();
-        let prefix = title[..full.start()].trim_end();
-        let prev = title[..full.start()].chars().next_back();
-        if prev.is_some_and(|c| c.is_ascii_alphanumeric()) {
-            continue;
-        }
-        let marker = full.as_str().split_whitespace().next().unwrap_or_default();
-        if matches!(marker.to_ascii_lowercase().as_str(), "ft" | "prod")
-            && !prefix.ends_with(['(', '（', '[', '【']) {
-            continue;
-        }
-        let inner = cap[1].trim();
-        for sub in inner.split(['/', '、', '&', ',']) {
-            let cleaned = PAREN_RE.replace_all(sub, "");
-            let t = cleaned.trim();
-            if !t.is_empty() && !is_generic_artist_placeholder(t) {
-                raw_parts.push(t.to_string());
-            }
-        }
-    }
-
+    let parsed = parse_artist_credit(artist, 0);
     let mut seen = HashSet::new();
-    raw_parts
+    parsed
+        .leads
         .into_iter()
+        .chain(parsed.guests)
+        .chain(title_guest_groups(title, 0))
+        .flatten()
         .filter(|s| seen.insert(normalize_key(s)))
         .collect()
 }
@@ -268,7 +352,8 @@ pub fn artist_token_matches(expected: &str, cand: &str) -> bool {
         if shorter.len() == 1 && is_artist_modifier_word(&shorter[0]) {
             return false;
         }
-        return longer[..pos].iter()
+        return longer[..pos]
+            .iter()
             .chain(&longer[pos + shorter.len()..])
             .all(|w| is_artist_modifier_word(w));
     }
@@ -293,12 +378,12 @@ pub fn artist_match_ratio(
         return None;
     }
 
-    let combined_cand = if cand_artist_aliases.is_empty() {
-        cand_artist.to_string()
-    } else {
-        format!("{} / {}", cand_artist, cand_artist_aliases.join(" / "))
-    };
-    let cand_tokens = extract_artist_tokens(&combined_cand, cand_title);
+    let mut cand_tokens = extract_artist_tokens(cand_artist, cand_title);
+    for alias in cand_artist_aliases {
+        for token in leads(alias) {
+            add_token(&mut cand_tokens, &token);
+        }
+    }
     if cand_tokens.is_empty() {
         return Some(0.0);
     }
@@ -319,88 +404,88 @@ pub fn artist_match_ratio(
 
 /// Guest credits in the title or after "feat." are not evidence of a matching lead.
 fn leads(artist: &str) -> Vec<String> {
-    split_outside_parens(artist).into_iter().flat_map(|part| {
-        extract_artist_tokens(strip_guest_suffix(part).trim_end_matches([' ', '(', '（', '[', '【']), "")
-    }).collect()
+    lead_groups(artist).into_iter().flatten().collect()
 }
 
-/// Split lead artists into collaborator groups where parenthesized aliases belong
-/// to the same collaborator, deduplicating repeated collaborator groups.
+/// Aliases inside parentheses belong to the same collaborator group, not an
+/// additional lead.
 fn lead_groups(artist: &str) -> Vec<Vec<String>> {
-    let mut groups: Vec<Vec<String>> = Vec::new();
-    for part in split_outside_parens(artist) {
-        let tokens = extract_artist_tokens(strip_guest_suffix(part).trim_end_matches([' ', '(', '（', '[', '【']), "");
-        if tokens.is_empty() {
-            continue;
-        }
-        let dup = groups.iter().any(|existing| {
-            existing.len() == tokens.len()
-                && existing
-                    .iter()
-                    .all(|x| tokens.iter().any(|y| normalize_key(x) == normalize_key(y)))
-        });
-        if !dup {
-            groups.push(tokens);
-        }
-    }
-    groups
+    parse_artist_credit(artist, 0).leads
 }
 
 fn exact_group_matches(a: &[String], b: &[String]) -> bool {
     a.iter().any(|x| {
         b.iter().any(|y| {
             normalize_key(x) == normalize_key(y)
-                || (x.is_ascii()
-                    && y.is_ascii()
-                    && artist_token_matches(x, y))
+                || (x.is_ascii() && y.is_ascii() && artist_token_matches(x, y))
         })
     })
 }
 
-fn bijective_groups_match(left: &[Vec<String>], right: &[Vec<String>]) -> bool {
-    if left.is_empty() || left.len() != right.len() {
+/// Use an augmenting-path matching rather than accepting all pairwise hits
+/// when artist lists exceed a fixed count. Alias collisions must never count
+/// one collaborator twice.
+fn injective_groups_match(left: &[Vec<String>], right: &[Vec<String>]) -> bool {
+    if left.len() > right.len() {
         return false;
     }
-    let n = left.len();
-    // Quick bidirectional necessity check
-    if !left
+    let edges: Vec<Vec<usize>> = left
         .iter()
-        .all(|a| right.iter().any(|b| exact_group_matches(a, b)))
-        || !right
-            .iter()
-            .all(|b| left.iter().any(|a| exact_group_matches(a, b)))
-    {
-        return false;
-    }
-    if n <= 1 {
-        return true;
-    }
-    // Exact 1-to-1 bipartite matching (small collaborator count; cap recursion cleanly)
-    if n > 8 {
-        return true;
-    }
-    fn assign(
-        idx: usize,
-        left: &[Vec<String>],
-        right: &[Vec<String>],
-        used: &mut [bool],
-    ) -> bool {
-        if idx == left.len() {
-            return true;
-        }
-        for j in 0..right.len() {
-            if !used[j] && exact_group_matches(&left[idx], &right[j]) {
-                used[j] = true;
-                if assign(idx + 1, left, right, used) {
-                    return true;
+        .map(|a| {
+            right
+                .iter()
+                .enumerate()
+                .filter_map(|(j, b)| exact_group_matches(a, b).then_some(j))
+                .collect()
+        })
+        .collect();
+    let mut owner: Vec<Option<usize>> = vec![None; right.len()];
+    // Iterative alternating-path search, bounded by the finite credit lists.
+    for root in 0..left.len() {
+        let mut queue = std::collections::VecDeque::from([root]);
+        let mut seen_left = vec![false; left.len()];
+        seen_left[root] = true;
+        let mut via: Vec<Option<usize>> = vec![None; right.len()];
+        let mut back: Vec<Option<usize>> = vec![None; left.len()];
+        let mut free = None;
+        while let Some(i) = queue.pop_front() {
+            for &j in &edges[i] {
+                if via[j].is_some() {
+                    continue;
                 }
-                used[j] = false;
+                via[j] = Some(i);
+                if let Some(prior) = owner[j] {
+                    if !seen_left[prior] {
+                        seen_left[prior] = true;
+                        back[prior] = Some(j);
+                        queue.push_back(prior);
+                    }
+                } else {
+                    free = Some(j);
+                    break;
+                }
+            }
+            if free.is_some() {
+                break;
             }
         }
-        false
+        let Some(mut j) = free else {
+            return false;
+        };
+        loop {
+            let i = via[j].expect("matching predecessor");
+            owner[j] = Some(i);
+            if i == root {
+                break;
+            }
+            j = back[i].expect("matching path");
+        }
     }
-    let mut used = vec![false; n];
-    assign(0, left, right, &mut used)
+    true
+}
+
+fn bijective_groups_match(left: &[Vec<String>], right: &[Vec<String>]) -> bool {
+    !left.is_empty() && left.len() == right.len() && injective_groups_match(left, right)
 }
 
 pub(crate) fn lead_agreement(expected: &str, actual: &str, aliases: &[String]) -> Option<bool> {
@@ -409,18 +494,15 @@ pub(crate) fn lead_agreement(expected: &str, actual: &str, aliases: &[String]) -
         return None;
     }
     let act_groups = lead_groups(actual);
-    let alias_tokens: Vec<String> = aliases
-        .iter()
-        .flat_map(|alias| leads(alias))
-        .collect();
+    let alias_tokens: Vec<String> = aliases.iter().flat_map(|alias| leads(alias)).collect();
     // Aliases are not extra artists. Never infer a match from a title credit.
     let primary_group = exp_groups.first()?;
-    let primary_hit = act_groups
+    let primary_hit = act_groups.iter().any(|g| {
+        g.iter()
+            .any(|b| primary_group.iter().any(|p| artist_token_matches(p, b)))
+    }) || alias_tokens
         .iter()
-        .any(|g| g.iter().any(|b| primary_group.iter().any(|p| artist_token_matches(p, b))))
-        || alias_tokens
-            .iter()
-            .any(|b| primary_group.iter().any(|p| artist_token_matches(p, b)));
+        .any(|b| primary_group.iter().any(|p| artist_token_matches(p, b)));
     // A shared secondary credit alone cannot identify a collaboration.
     Some(
         primary_hit
@@ -440,11 +522,6 @@ pub(crate) fn same_artist(a: &str, b: &str) -> bool {
     let left = lead_groups(a);
     let right = lead_groups(b);
     bijective_groups_match(&left, &right)
-}
-
-/// Extract featured artists embedded in a title like `"Song (feat. Artist B)"`.
-pub(crate) fn extract_title_featured_artists(title: &str) -> Vec<String> {
-    extract_artist_tokens("", title)
 }
 
 /// Check whether `actual`'s primary (`[0]`) lead artist matches one of `expected`'s
@@ -486,7 +563,10 @@ pub(crate) fn same_artist_with_aliases(
     if let Some(first) = left.first_mut() {
         for alias in a_aliases {
             for tok in leads(alias) {
-                if !first.iter().any(|x| normalize_key(x) == normalize_key(&tok)) {
+                if !first
+                    .iter()
+                    .any(|x| normalize_key(x) == normalize_key(&tok))
+                {
                     first.push(tok);
                 }
             }
@@ -495,7 +575,10 @@ pub(crate) fn same_artist_with_aliases(
     if let Some(first) = right.first_mut() {
         for alias in b_aliases {
             for tok in leads(alias) {
-                if !first.iter().any(|x| normalize_key(x) == normalize_key(&tok)) {
+                if !first
+                    .iter()
+                    .any(|x| normalize_key(x) == normalize_key(&tok))
+                {
                     first.push(tok);
                 }
             }
@@ -504,22 +587,75 @@ pub(crate) fn same_artist_with_aliases(
     bijective_groups_match(&left, &right)
 }
 
-/// An explicit guest must be present in the other credit; a provider may
-/// express it as an ordinary collaborator rather than a title suffix.
-pub(crate) fn explicit_guests_agree(a: &str, at: &str, b: &str, bt: &str) -> bool {
-    let guests = |artist: &str, title: &str| {
-        let mut out = extract_title_featured_artists(title);
-        for part in split_outside_parens(artist) {
-            if let Some((_, end)) = find_guest_split(part) {
-                out.extend(extract_artist_tokens(part[end..].trim_end_matches([')', '）', ']', '】']), ""));
+fn groups_with_aliases(mut groups: Vec<Vec<String>>, aliases: &[String]) -> Vec<Vec<String>> {
+    if let Some(first) = groups.first_mut() {
+        for alias in aliases {
+            for token in leads(alias) {
+                add_token(first, &token);
             }
         }
-        out
-    };
-    let ag = guests(a, at);
-    let bg = guests(b, bt);
-    let aa = extract_artist_tokens(a, at);
-    let ba = extract_artist_tokens(b, bt);
-    ag.iter().all(|g| ba.iter().any(|x| artist_token_matches(g, x)))
-        && bg.iter().all(|g| aa.iter().any(|x| artist_token_matches(g, x)))
+    }
+    groups
+}
+
+fn all_credits(
+    artist: &str,
+    title: &str,
+    aliases: &[String],
+) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+    let parsed = parse_artist_credit(artist, 0);
+    let mut all = groups_with_aliases(parsed.leads, aliases);
+    let mut guests = parsed.guests;
+    for group in title_guest_groups(title, 0) {
+        add_group(&mut guests, group);
+    }
+    // A provider may list the guest in both artist and title; do not count it twice.
+    for group in &guests {
+        if !all.iter().any(|other| exact_group_matches(group, other)) {
+            all.push(group.clone());
+        }
+    }
+    (all, guests)
+}
+
+/// An explicit guest must be identifiable in the other recording's credits;
+/// aliases belong to the primary artist only and are never new collaborators.
+pub(crate) fn explicit_guests_agree(
+    a: &str,
+    at: &str,
+    a_aliases: &[String],
+    b: &str,
+    bt: &str,
+    b_aliases: &[String],
+) -> bool {
+    let (aa, ag) = all_credits(a, at, a_aliases);
+    let (ba, bg) = all_credits(b, bt, b_aliases);
+    injective_groups_match(&ag, &ba) && injective_groups_match(&bg, &aa)
+}
+
+/// Merge the same complete collaboration whether a guest is expressed in the
+/// title, in the artist field, or as an ordinary collaborator.
+pub(crate) fn same_recording_artists(
+    a: &str,
+    at: &str,
+    a_aliases: &[String],
+    b: &str,
+    bt: &str,
+    b_aliases: &[String],
+) -> bool {
+    if !explicit_guests_agree(a, at, a_aliases, b, bt, b_aliases) {
+        return false;
+    }
+    let left_leads = groups_with_aliases(lead_groups(a), a_aliases);
+    let right_leads = groups_with_aliases(lead_groups(b), b_aliases);
+    if !left_leads.iter().any(|g| {
+        right_leads
+            .iter()
+            .any(|other| exact_group_matches(g, other))
+    }) {
+        return false;
+    }
+    let (left, _) = all_credits(a, at, a_aliases);
+    let (right, _) = all_credits(b, bt, b_aliases);
+    bijective_groups_match(&left, &right)
 }

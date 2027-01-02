@@ -12,27 +12,23 @@ use super::{score_candidate_with_aliases, FetchedLyrics};
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 fn check_response_code(val: &Value) -> Result<(), String> {
-    if let Some(code) = val.get("code").and_then(|v| v.as_i64()) {
-        if matches!(code, 406 | 429 | -460) { return Err(format!("网易云限流 ({code})")); }
-        if code != 200 { return Err(format!("网易云 API error ({code})")); }
-    }
+    let code = val.get("code").and_then(Value::as_i64)
+        .ok_or_else(|| "网易云 API returned no status code".to_string())?;
+    if matches!(code, 406 | 429 | -460) { return Err(format!("网易云限流 ({code})")); }
+    if code != 200 { return Err(format!("网易云 API error ({code})")); }
     Ok(())
 }
 
 fn thumbnail_url(raw: &str) -> Option<String> {
-    let mut url = reqwest::Url::parse(raw).ok()?;
-    if raw.len() > 2048 || !matches!(url.scheme(), "http" | "https")
-        || url.port().is_some() || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some()
-        || !url.host_str().and_then(|h| h.strip_suffix(".music.126.net")).and_then(|h| h.strip_prefix('p'))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b|b.is_ascii_digit()))
-        || ![".jpg",".jpeg",".png",".webp"].iter().any(|ext| url.path().to_ascii_lowercase().ends_with(ext)) {
+    let mut url = super::catalog_cover_url(raw)?;
+    // This adapter only accepts its own CDN.
+    if !url.host_str()?.ends_with(".music.126.net") {
         return None;
     }
-    url.set_scheme("https").ok()?;
     let keep: Vec<_> = url.query_pairs().filter(|(key, _)| !key.eq_ignore_ascii_case("param"))
         .map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
     url.query_pairs_mut().clear().extend_pairs(keep).append_pair("param", "300y300");
-    Some(url.into())
+    super::safe_cover_url(url.as_str())
 }
 
 #[test]
@@ -152,6 +148,40 @@ fn parse_netease_songs(
     out
 }
 
+// A successful empty endpoint is meaningful. A failed speculative fallback
+// must not turn it into an apparent outage; a successful fallback can rescue
+// an error or an empty result from the primary endpoint.
+fn prefer_successful_endpoint<T>(primary: Result<T, String>, fallback: Result<T, String>) -> Result<T, String> {
+    match fallback {
+        Ok(value) => Ok(value),
+        Err(fallback_error) => primary.or_else(|primary_error| {
+            if super::classify_provider_error(&fallback_error) == super::FetchFailureKind::RateLimited {
+                Err(fallback_error)
+            } else {
+                Err(primary_error)
+            }
+        }),
+    }
+}
+
+async fn search_endpoint(client: &Client, endpoint: &str, query: &str) -> Result<Vec<Value>, String> {
+    let resp = client.post(endpoint)
+        .header("Referer", "https://music.163.com/")
+        .header("Cookie", "os=pc")
+        .header("User-Agent", UA)
+        .form(&[("s", query), ("type", "1"), ("limit", "15"), ("offset", "0")])
+        .send()
+        .await
+        .map_err(|e| format!("网易云搜索请求失败: {e}"))?;
+    let val: Value = super::response_json(resp).await
+        .map_err(|e| format!("网易云搜索 JSON 解析失败: {e}"))?;
+    check_response_code(&val)?;
+    Ok(val.pointer("/result/songs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
 pub async fn search(
     client: &Client,
     query: &str,
@@ -160,82 +190,13 @@ pub async fn search(
     expected_album: &str,
     expected_duration_ms: u64,
 ) -> Result<Vec<SearchCandidate>, String> {
-    let mut first_err: Option<String> = None;
-    let mut songs: Vec<Value> = match client
-        .post("https://music.163.com/api/cloudsearch/pc")
-        .header("Referer", "https://music.163.com/")
-        .header("Cookie", "os=pc")
-        .header("User-Agent", UA)
-        .form(&[("s", query), ("type", "1"), ("limit", "15"), ("offset", "0")])
-        .send()
-        .await
-    {
-        Ok(resp) => match super::response_json::<Value>(resp).await {
-            Ok(val) => {
-                if let Err(err) = check_response_code(&val) {
-                    first_err = Some(err);
-                    Vec::new()
-                } else {
-                    val.pointer("/result/songs")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default()
-                }
-            }
-            Err(e) => {
-                first_err = Some(format!("网易云搜索 JSON 解析失败: {e}"));
-                Vec::new()
-            }
-        },
-        Err(e) => {
-            first_err = Some(format!("网易云搜索请求失败: {e}"));
-            Vec::new()
-        }
+    let first = search_endpoint(client, "https://music.163.com/api/cloudsearch/pc", query).await;
+    let songs = if first.as_ref().is_ok_and(|songs| !songs.is_empty()) {
+        first?
+    } else {
+        let fallback = search_endpoint(client, "https://music.163.com/api/search/get", query).await;
+        prefer_successful_endpoint(first, fallback)?
     };
-
-    // Fallback to classic `/api/search/get` if `/cloudsearch/pc` failed, was throttled, or returned empty.
-    if songs.is_empty() {
-        match client
-            .post("https://music.163.com/api/search/get")
-            .header("Referer", "https://music.163.com/")
-            .header("Cookie", "os=pc")
-            .header("User-Agent", UA)
-            .form(&[("s", query), ("type", "1"), ("limit", "15"), ("offset", "0")])
-            .send()
-            .await
-        {
-            Ok(resp2) => match super::response_json::<Value>(resp2).await {
-                Ok(val2) => {
-                    if let Err(err) = check_response_code(&val2) {
-                        if first_err.is_none() { first_err = Some(err); }
-                    } else {
-                        songs = val2
-                            .pointer("/result/songs")
-                            .and_then(|v| v.as_array())
-                            .cloned()
-                            .unwrap_or_default();
-                        first_err = None;
-                    }
-                }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(format!("网易云备用搜索解析失败: {e}"));
-                    }
-                }
-            },
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(format!("网易云备用搜索请求失败: {e}"));
-                }
-            }
-        }
-    }
-
-    if songs.is_empty() {
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-    }
 
     let mut out = parse_netease_songs(
         songs,
@@ -259,6 +220,20 @@ fn companion<'a>(val: &'a Value, preferred: &str, fallback: &str) -> &'a str {
         .unwrap_or("")
 }
 
+async fn checked_lyric_response(response: Result<reqwest::Response, reqwest::Error>) -> Result<Value, String> {
+    let response = response.map_err(|e| format!("网易云歌词请求失败: {e}"))?;
+    let val: Value = super::response_json(response).await
+        .map_err(|e| format!("网易云歌词 JSON 解析失败: {e}"))?;
+    check_response_code(&val)?;
+    Ok(val)
+}
+
+fn has_lyric_payload(val: &Value) -> bool {
+    ["/yrc/lyric", "/lrc/lyric"].iter().any(|path| val.pointer(path)
+        .and_then(Value::as_str)
+        .is_some_and(|lyric| !lyric.trim().is_empty()))
+}
+
 pub async fn fetch_lyrics(
     client: &Client,
     song_id: &str,
@@ -267,7 +242,7 @@ pub async fn fetch_lyrics(
     album: &str,
     duration_ms: u64,
 ) -> Result<FetchedLyrics, String> {
-    let resp = client
+    let response = client
         .post("https://music.163.com/api/song/lyric/v1")
         .header("Referer", "https://music.163.com/")
         .header("Cookie", "os=pc")
@@ -285,27 +260,13 @@ pub async fn fetch_lyrics(
             ("yrv", "0"),
         ])
         .send()
-        .await
-        .map_err(|e| format!("网易云歌词请求失败: {e}"))?;
+        .await;
 
-    let mut val: Value = super::response_json(resp)
-        .await
-        .map_err(|e| format!("网易云歌词 JSON 解析失败: {e}"))?;
-
-    let has_v1_lyric = !val
-        .pointer("/yrc/lyric")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .is_empty()
-        || !val
-            .pointer("/lrc/lyric")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .is_empty();
-    if !has_v1_lyric {
-        if let Ok(resp2) = client
+    let first = checked_lyric_response(response).await;
+    let val = if first.as_ref().is_ok_and(has_lyric_payload) {
+        first?
+    } else {
+        let response = client
             .get("https://music.163.com/api/song/lyric")
             .header("Referer", "https://music.163.com/")
             .header("Cookie", "os=pc")
@@ -318,15 +279,11 @@ pub async fn fetch_lyrics(
                 ("rv", "-1"),
             ])
             .send()
-            .await
-        {
-            if let Ok(val2) = super::response_json::<Value>(resp2).await {
-                if check_response_code(&val2).is_ok() || check_response_code(&val).is_ok() { val = val2; }
-            }
-        }
-    }
+            .await;
+        let fallback = checked_lyric_response(response).await;
+        prefer_successful_endpoint(first, fallback)?
+    };
 
-    check_response_code(&val)?;
     let yrc = val
         .pointer("/yrc/lyric")
         .and_then(|v| v.as_str())
@@ -392,11 +349,11 @@ pub async fn fetch_lyrics(
             p.offset_ms,
         )
     } else {
-        return Err("网易云未返回歌词".to_string());
+        return Err("not_found: 网易云未返回歌词".to_string());
     };
 
     if lines.is_empty() {
-        return Err("网易云歌词解析结果为空".to_string());
+        return Err("not_found: 网易云歌词解析结果为空".to_string());
     }
 
     let (tlyric, romalrc) = if source_label == "netease-yrc" {
@@ -536,4 +493,30 @@ fn native_yrc_rejects_numeric_overflow_without_zeroing() {
     assert!(parse_yrc_content_checked("[18446744073709551616,100](1,100,0)a").is_err());
     assert!(parse_yrc_content_checked("[1,100](1,18446744073709551616,0)a").is_err());
     assert_eq!(parse_yrc_content_checked("[1,100](1,100,0)a").unwrap()[0].start_ms, 1);
+}
+
+#[test]
+fn fallback_errors_cannot_replace_a_successful_empty_netease_endpoint() {
+    let empty_search: Vec<Value> = Vec::new();
+    let limited = check_response_code(&serde_json::json!({"code":-460})).unwrap_err();
+    assert_eq!(
+        prefer_successful_endpoint(Ok(empty_search), Err(limited.clone())).unwrap(),
+        Vec::<Value>::new(),
+    );
+    let empty_lyric = serde_json::json!({"code":200,"lrc":{"lyric":""}});
+    assert!(!has_lyric_payload(&empty_lyric));
+    assert_eq!(
+        prefer_successful_endpoint(Ok(empty_lyric.clone()), Err(limited.clone())).unwrap(),
+        empty_lyric,
+    );
+    let populated_lyric = serde_json::json!({"code":200,"lrc":{"lyric":"[00:00.00]Test"}});
+    assert_eq!(
+        prefer_successful_endpoint(Ok(empty_lyric), Ok(populated_lyric.clone())).unwrap(),
+        populated_lyric,
+    );
+    assert_eq!(
+        prefer_successful_endpoint(Err(limited), Ok(populated_lyric.clone())).unwrap(),
+        populated_lyric,
+    );
+    assert!(prefer_successful_endpoint::<Value>(Err("timeout".into()), Err("bad json".into())).is_err());
 }

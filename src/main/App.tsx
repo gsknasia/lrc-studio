@@ -114,7 +114,7 @@ export default function App() {
     player, playingSong, setPlayingSong, setEditingSong,
     manualPlayingOverride, setManualPlayingOverride, selectionId, localSongs,
     setLocalSongs, fetchStatus, displayPosMs, setDisplayPosMs, clockRef, song,
-    isDetachedEditing, canReturnToPlaying, playingSongRef, viewingWakeRef,
+    isDetachedEditing, canReturnToPlaying, playingSongRef, viewingWakeRef, songRevisionRef,
     handleReturnToPlaying, syncAfterEdit, handleInspectLocalSong,
     handlePlayLocalSong,
   } = usePlayerSync({
@@ -127,7 +127,7 @@ export default function App() {
     handlePlayerGlobalOffsetChange,
   } = useCalibration({
     settings, t, player, playingSong, setSettings, setPlayingSong, setEditingSong,
-    setLocalSongs, showToast,
+    setLocalSongs, showToast, songRevisionRef,
   });
 
   const {
@@ -178,7 +178,7 @@ export default function App() {
     }
     if (!playingSongRef.current) return;
     playingLibRowRef.current?.scrollIntoView({
-      behavior: "smooth",
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
       block: "center",
     });
     setJumpFlash(true);
@@ -217,7 +217,7 @@ export default function App() {
       sc.removeEventListener("wheel", onUserInteract);
       sc.removeEventListener("pointerdown", onUserInteract);
     };
-  }, [viewMode]);
+  }, [viewMode, modeTransition]);
 
   useEffect(() => {
     if (
@@ -249,6 +249,10 @@ export default function App() {
     const startTop = container.scrollTop;
     const delta = targetTop - startTop;
     if (Math.abs(delta) < 2) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      container.scrollTop = targetTop;
+      return;
+    }
 
     if (smoothScrollRafRef.current) {
       cancelAnimationFrame(smoothScrollRafRef.current);
@@ -286,9 +290,9 @@ export default function App() {
           ? t.smtcNetEase
           : t.playerOtherLabel;
 
-  const rawPosition = playbackPosition(clockRef.current, performance.now());
+  const rawPosition = player?.connected ? playbackPosition(clockRef.current, performance.now()) : 0;
   const progressPct =
-    player && player.duration_ms > 0
+    player?.connected && player.duration_ms > 0
       ? Math.min(100, (rawPosition / player.duration_ms) * 100)
       : 0;
 
@@ -345,7 +349,7 @@ export default function App() {
         onGlobalOffsetChange={handlePlayerGlobalOffsetChange}
         playingLibRowRef={playingLibRowRef}
         jumpFlash={jumpFlash}
-        canReturnToPlaying={canReturnToPlaying}
+        canReturnToPlaying={Boolean(player?.connected && canReturnToPlaying)}
         onReturnToPlaying={handleReturnToPlaying}
         onJumpToPlaying={handleJumpToPlayingInLibrary}
         onInspectLocalSong={handleInspectLocalSong}
@@ -367,7 +371,7 @@ export default function App() {
         />
 
         <div ref={contentScrollRef} className="content-scroll">
-          {canReturnToPlaying &&
+          {player?.connected && canReturnToPlaying &&
             (tab === "lyrics" || tab === "files" || tab === "search") && (
               <div className="detached-banner">
                 <span>

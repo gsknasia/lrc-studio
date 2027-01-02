@@ -26,6 +26,20 @@ use super::FetchedLyrics;
 
 pub(super) const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
+fn check_response_codes(val: &Value) -> Result<(), String> {
+    for path in ["/code", "/req/code", "/retcode"] {
+        if let Some(code) = val.pointer(path).and_then(Value::as_i64) {
+            if matches!(code, 406 | 429 | -460) {
+                return Err(format!("rate_limited: QQ音乐 API ({code})"));
+            }
+            if code != 0 {
+                return Err(format!("QQ音乐 API error ({code})"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn fetch_lyrics(
     client: &Client,
     source_id: &str,
@@ -98,13 +112,20 @@ pub async fn fetch_lyrics(
         return Ok(fetched);
     }
 
-    if let Some(err) = failures.iter().find(|e| super::classify_provider_error(e) == super::FetchFailureKind::RateLimited) {
-        return Err(err.clone());
+    Err(choose_fetch_error(&failures))
+}
+
+fn choose_fetch_error(failures: &[String]) -> String {
+    use super::FetchFailureKind::{NetworkError, NotFound, RateLimited};
+    // Prefer a verified empty result from any supported lyric endpoint over a
+    // later speculative fallback failure. Invalid payloads must not be tagged
+    // NotFound by endpoint parsers.
+    for kind in [NotFound, RateLimited, NetworkError] {
+        if let Some(error) = failures.iter().find(|e| super::classify_provider_error(e) == kind) {
+            return error.clone();
+        }
     }
-    if let Some(err) = failures.iter().find(|e| super::classify_provider_error(e) == super::FetchFailureKind::NetworkError) {
-        return Err(err.clone());
-    }
-    Err("QQ音乐未返回有效歌词".to_string())
+    "not_found: QQ音乐未返回有效歌词".to_string()
 }
 
 async fn fetch_via_musicu(
@@ -163,8 +184,10 @@ async fn fetch_via_musicu(
         .await
         .map_err(|e| format!("GetPlayLyricInfo JSON 解析失败: {e}"))?;
 
+    check_response_codes(&val)?;
     let data = val
         .pointer("/req/data")
+        .filter(|value| value.is_object())
         .ok_or_else(|| "GetPlayLyricInfo 缺少 data 字段".to_string())?;
 
     let raw_lyric = data.get("lyric").and_then(|v| v.as_str()).unwrap_or("");
@@ -208,7 +231,8 @@ async fn fetch_via_lyric_download(
         .map_err(|e| format!("lyric_download 请求失败: {e}"))?;
     let body = String::from_utf8_lossy(&super::response_bytes(resp).await?).into_owned();
 
-    let raw_lyric = extract_xml_cdata(&body, "content").unwrap_or_default();
+    let raw_lyric = extract_xml_cdata(&body, "content")
+        .ok_or_else(|| "lyric_download 缺少 content 字段".to_string())?;
     let raw_trans = extract_xml_cdata(&body, "contentts").unwrap_or_default();
     let raw_roma = extract_xml_cdata(&body, "contentroma").unwrap_or_default();
 
@@ -246,10 +270,17 @@ async fn fetch_via_fcg_lrc(
         .map_err(|e| format!("fcg_query_lyric_new 请求失败: {e}"))?;
     let val: Value = super::response_json(resp).await.map_err(|e| e.to_string())?;
 
+    check_response_codes(&val)?;
+    if !val.is_object() || (val.get("lyric").is_none()
+        && val.get("code").and_then(Value::as_i64) != Some(0)
+        && val.get("retcode").and_then(Value::as_i64) != Some(0)) {
+        return Err("fcg_query_lyric_new returned an invalid response".into());
+    }
     let lrc_b64 = val.get("lyric").and_then(|v| v.as_str()).unwrap_or("");
     let trans_b64 = val.get("trans").and_then(|v| v.as_str()).unwrap_or("");
 
-    let lrc = qrc::unescape_xml(&decode_base64_utf8(lrc_b64).unwrap_or_default());
+    let lrc = qrc::unescape_xml(&decode_base64_utf8(lrc_b64)
+        .ok_or_else(|| "fcg_query_lyric_new returned invalid base64 lyrics".to_string())?);
     let trans = qrc::unescape_xml(&decode_base64_utf8(trans_b64).unwrap_or_default());
 
     build_qq_lyrics(
@@ -341,7 +372,7 @@ pub(super) fn build_qq_lyrics(
     };
 
     if lines.is_empty() {
-        return Err("QQ音乐歌词内容为空".to_string());
+        return Err("not_found: QQ音乐歌词内容为空".to_string());
     }
 
     // Downgrade pseudo-LRC (e.g. every line stamped `[00:00.00]`) to `Plain` so the
@@ -410,4 +441,15 @@ pub(super) fn build_qq_lyrics(
 fn oversized_online_lrc_is_rejected_instead_of_truncated() {
     let text = format!("[00:01]A\n[00:02]{}\n[00:03]B\n[00:07]C", "x".repeat(33_000));
     assert!(build_qq_lyrics("1", "Song", "Artist", "", 0, &text, "", "").is_err());
+}
+
+#[test]
+fn valid_empty_qq_lyric_is_not_a_network_failure() {
+    let error = build_qq_lyrics("123:mid", "Fixture", "Artist", "", 180_000, "", "", "")
+        .unwrap_err();
+    assert_eq!(super::classify_provider_error(&error), super::FetchFailureKind::NotFound);
+    assert_eq!(choose_fetch_error(&["rate_limited: QQ音乐 API (429)".into(), error.clone()]), error);
+    let error = check_response_codes(&json!({"code":0,"req":{"code":429}})).unwrap_err();
+    assert_eq!(super::classify_provider_error(&error), super::FetchFailureKind::RateLimited);
+    assert!(check_response_codes(&json!({"code":0,"req":{"code":0}})).is_ok());
 }

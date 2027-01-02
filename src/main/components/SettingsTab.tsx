@@ -550,10 +550,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <span className="setting-row-title">{t.lyricsDirTitle}</span>
               <span className="setting-row-desc">{t.lyricsDirDesc}</span>
             </div>
-            <div style={{ display: "flex", gap: 8 }}>
+            <div className="lyrics-dir-controls">
               <input
                 className="input"
                 value={directory}
+                aria-label={t.lyricsDirTitle}
                 onChange={(e) => setDirectory(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || e.keyCode === 229) return;

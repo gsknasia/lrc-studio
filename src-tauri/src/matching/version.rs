@@ -3,9 +3,9 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 // Only classify explicit version annotations. "Live and Learn" is a song title.
-static LABEL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)[(（\[【]([^()（）\[\]【】]+)[)）\]】]|\s+[-–—]\s+(.+)$").unwrap()
-});
+static PAREN_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)[(（\[【]([^()（）\[\]【】]+)[)）\]】]").unwrap());
+static DASH_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+[-–—]\s+(.+)$").unwrap());
 static KIND: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?ix)
  (?P<instrumental>(?-u:\b)(?:instrumental|inst\.?|off[\s-]*vocals?|karaoke)(?-u:\b)|伴奏|純音樂|纯音乐|カラオケ)
@@ -41,6 +41,16 @@ static GUEST_PAREN_LABEL: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+// Guest names may literally contain "Mix", "Piano", "Live" or "DJ".
+// Within a guest annotation retain only a clearly appended version label,
+// not those words in the artist's name. "feat. Bob Remix" is a distinct
+// declared mix; "feat. Little Mix" alone is an artist credit.
+static GUEST_VERSION_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s+(?:remix|rmx|(?:live|piano|orchestral?|acoustic|instrumental|english|japanese|chinese|korean|dj)\s*(?:ver(?:sion)?\.?|edit|版)|(?:TV|game)\s+size)\s*$").unwrap()
+});
+static EXPLICIT_ORCHESTRA: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*with\s+orchestra\s*$").unwrap());
+
 static BARE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\s+(instrumental|off[ -]?vocal|karaoke|remix|live|sped up|slowed|tv size|伴奏|(?:english|japanese|chinese|korean|piano|orchestral?)\s+ver(?:sion)?\.?|game size|extended(?: mix)?)$",
@@ -51,19 +61,33 @@ fn signature(title: &str) -> (Vec<String>, bool) {
     let title = title.trim();
     // Keep the entire dash-delimited credit. For an unlabelled remix the full
     // title is the only safe identity (e.g. "Night A Remix" vs "Night B Remix").
-    let bare = BARE
-        .captures(title)
-        .filter(|_| !LABEL.captures_iter(title).any(|c| c.get(2).is_some()));
-    let labels = LABEL
-        .captures_iter(title)
-        .filter_map(|c| {
-            if let Some(paren) = c.get(1) {
-                let s = paren.as_str();
-                Some(s)
-            } else {
-                c.get(2).map(|m| m.as_str())
+    let dash = DASH_LABEL.captures(title);
+    let bare = BARE.captures(title).filter(|_| {
+        dash.is_none()
+            && super::artist::title_guest_split(title)
+                .is_none_or(|(_, end)| GUEST_VERSION_SUFFIX.is_match(title[end..].trim()))
+    });
+    // A dash can precede parenthetical credits; process parentheses
+    // independently and remove them from the dash label (case-independent).
+    // Otherwise a lower/upper-case "Feat. DJ" nested in the dash would be
+    // interpreted as a DJ version.
+    let dash_base = dash.as_ref().map(|d| {
+        let mut label = d[1].to_owned();
+        // Remove nested annotations as balanced groups by stripping the
+        // innermost matched parentheses first. Limit passes for malformed input.
+        for _ in 0..12 {
+            let stripped = PAREN_LABEL.replace_all(&label, "").into_owned();
+            if stripped == label {
+                break;
             }
-        });
+            label = stripped;
+        }
+        label
+    });
+    let labels = PAREN_LABEL
+        .captures_iter(title)
+        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+        .chain(dash_base.as_deref());
     let mut tags = Vec::new();
     let mut master = false;
     let mut bare_non_remix = None;
@@ -78,21 +102,32 @@ fn signature(title: &str) -> (Vec<String>, bool) {
         }
     }
     for label in labels.chain(bare_non_remix) {
-        // Guests such as DJ Snake are not a DJ version. Other explicit
-        // version annotations inside the same credit must still participate.
-        let guest = GUEST_PAREN_LABEL.is_match(label);
-        for hit in KIND.captures_iter(label) {
+        let label = label.trim();
+        let guest = GUEST_PAREN_LABEL.find(label);
+        let guest_version = guest.and_then(|m| {
+            let tail = label[m.end()..].trim();
+            GUEST_VERSION_SUFFIX
+                .find(tail)
+                .filter(|v| !tail[..v.start()].trim().is_empty())
+        });
+        if guest.is_some() && guest_version.is_none() && !EXPLICIT_ORCHESTRA.is_match(label) {
+            continue;
+        }
+        // Only classify the explicit suffix within an artist credit; preserve
+        // the whole label when computing a distinct remix identity.
+        let version_text = guest_version.map(|m| m.as_str()).unwrap_or(label);
+        for hit in KIND.captures_iter(version_text) {
             for name in KIND
                 .capture_names()
                 .flatten()
                 .filter(|name| hit.name(name).is_some())
             {
-                if name == "dj" && (guest || label.contains("(feat.") || label.contains("（feat.")) {
-                    continue;
-                }
                 match name {
                     "master" => master = true,
-                    "part" => tags.push(format!("part:{}", super::scoring::extract_digit_runs(hit.get(0).unwrap().as_str()).join(","))),
+                    "part" => tags.push(format!(
+                        "part:{}",
+                        super::scoring::extract_digit_runs(hit.get(0).unwrap().as_str()).join(",")
+                    )),
                     "remix" => tags.push(format!(
                         "remix:{}",
                         normalize_key(&KIND.replace_all(label, ""))
