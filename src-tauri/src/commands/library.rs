@@ -369,10 +369,11 @@ mod playback_tests {
     use super::*;
 
     #[test]
-    fn identity_checks_both_fields_when_available() {
+    fn identity_does_not_treat_missing_artist_as_wildcard() {
         assert!(matches_track(" Echo ", "ALPHA", "echo", " Alpha "));
-        assert!(matches_track("Echo", "", "Echo", "Alpha"));
-        assert!(matches_track("Echo", "Alpha", "Echo", ""));
+        assert!(!matches_track("Echo", "", "Echo", "Alpha"));
+        assert!(!matches_track("Echo", "Alpha", "Echo", ""));
+        assert!(matches_track("Echo", "", "Echo", ""));
         assert!(!matches_track("", "Alpha", "", "Alpha"));
         assert!(!matches_track("Echo", "Alpha", "Echo", "Gamma"));
         assert!(!matches_track("Echo", "Alpha", "Echo", "Alpha Duo"));
