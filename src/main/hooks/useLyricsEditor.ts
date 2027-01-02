@@ -90,7 +90,7 @@ export function useLyricsEditor({
       fileKind: rawKind,
       folderPath: song.folder_path,
     }).then((text) => {
-      if (active) setRaw({ key: rawKey, draft: { original: text, text } });
+      if (active && !drafts.current.has(rawKey)) setRaw({ key: rawKey, draft: { original: text, text } });
     }).catch((error) => {
       if (active) showToast(String(error));
     });

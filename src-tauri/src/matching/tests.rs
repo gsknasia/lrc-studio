@@ -249,7 +249,7 @@ fn qq_cover_prioritizes_the_reported_album_and_rejects_close_conflicts() {
 fn cover_title_and_artist_without_album_or_duration() {
     for (title, artist, catalog_title) in [
         ("インドア系ならトラックメイカー", "Yunomi", "インドア系ならトラックメイカー"),
-        ("Raving In The Simulation (feat. 陽)", "Genick", "Raving In The Simulation"),
+        ("Raving In The Simulation (feat. 陽)", "Genick / 陽", "Raving In The Simulation"),
     ] {
         let mut song = result(catalog_title, artist, 99.);
         song.cover_url = Some("verified-art".into());
@@ -506,9 +506,9 @@ fn second_pass_audit_matching_regressions() {
 
     // Third-pass regressions:
     // 1. Multi-byte UTF-8 punctuation in ASCII titles must never panic in word-boundary matching.
-    assert!(title_similarity("（Run）", "a（Run）b") >= 0.75);
-    assert!(title_similarity("【Love】", "x【Love】y") >= 0.75);
-    assert!(title_similarity("Don't Stop", "Dont Stop Believin'") >= 0.75);
+    assert!(title_similarity("（Run）", "a（Run）b") < MIN_AUTO_TITLE_SIM);
+    assert!(title_similarity("【Love】", "x【Love】y") < MIN_AUTO_TITLE_SIM);
+    assert!(title_similarity("Don't Stop", "Dont Stop Believin'") < MIN_AUTO_TITLE_SIM);
 
     // 2. `same_recording` must NOT collapse distinct non-version parentheticals or numbered parts.
     let part1 = result("Song (Part 1)", "Alice", 102.);
@@ -576,4 +576,27 @@ fn manual_binding_accepts_only_format_equivalence_without_hiding_real_conflicts(
         candidate.title = b.into();
         assert_eq!(manual_bind_mismatch(a, "nyamura/rinahamu", "", 180_000, &candidate), Some("version"));
     }
+}
+
+#[test]
+fn audit_mixed_version_guest_and_unknown_detail_guard() {
+    use super::{artist::artist_token_matches, scoring::title_similarity};
+    for tag in ["Live版", "DJ版", "Remix版", "翻唱版", "加速版", "2024 Mix", "Prodigy Remix", "FTW Remix", "feat. Bob Remix", "with Orchestra"] {
+        assert!(!versions_agree("Echo", &format!("Echo ({tag})"), 180_000, 180_000), "{tag}");
+    }
+    for (a,b) in [("Show","Show Me"),("Love","Love You"),("ありがとう","ありがとうさようなら")] {
+        assert!(title_similarity(a,b)<super::gate::MIN_AUTO_TITLE_SIM, "{a}/{b}");
+    }
+    assert!(!artist_token_matches("Taylor Swift","Taylor Swift Tribute"));
+    assert!(!artist_token_matches("Ben Folds","Ben Folds Five"));
+    let solo = result("Echo", "Alice", 102.);
+    let guest = result("Echo (feat. Bob)", "Alice", 101.);
+    assert!(select_recording(&[&solo, &guest]).is_none());
+    let cross = result("Echo", "Alice / Bob", 101.);
+    assert_eq!(select_recording(&[&guest, &cross]).unwrap().len(), 2);
+    let mut qq = solo.clone();
+    qq.source = "qqmusic".into();
+    qq.duration_ms = 0;
+    assert!(check_match(&qq, &["Echo".into()], &[("Alice".into(),"Echo".into())], "",180_000).is_err());
+    assert!(select_recording(&[&solo, &qq]).is_none());
 }

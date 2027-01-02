@@ -73,6 +73,8 @@ export interface SearchCandidate {
   album: string;
   duration_ms: number;
   has_verbatim_hint: boolean;
+  title_aliases?: string[];
+  artist_aliases?: string[];
   score: number;
   cover_url?: string | null;
 }

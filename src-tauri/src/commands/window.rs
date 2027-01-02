@@ -126,23 +126,14 @@ pub fn apply_pinned_position(overlay: &tauri::WebviewWindow, mode: &str, margin_
 }
 
 pub fn apply_main_window_zoom(app: &AppHandle, settings: &AppSettings) {
-    // Respect active zoom override (e.g. Viewing Mode locked to 1.0) so settings updates
-    // from either window never flash the main window back to Edit Mode's `ui_scale`.
-    if let Some(state) = app.try_state::<AppState>() {
-        if state
-            .main_zoom_override
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .is_some()
-        {
-            return;
+    let app_main = app.clone();
+    let scale = settings.ui_scale.clamp(0.85, 1.8);
+    let _ = app.run_on_main_thread(move || {
+        if app_main.try_state::<AppState>().is_some_and(|state| state.main_zoom_override.lock().ok().and_then(|g| *g).is_some()) { return; }
+        if let Some(main_win) = app_main.get_webview_window("main") {
+            let _ = main_win.set_zoom(scale);
         }
-    }
-    if let Some(main_win) = app.get_webview_window("main") {
-        let clamped = settings.ui_scale.clamp(0.85, 1.8);
-        let _ = main_win.set_zoom(clamped);
-    }
+    });
 }
 
 /// Temporarily override main window WebView zoom (e.g. `Some(1.0)` in Viewing Mode so
@@ -154,6 +145,7 @@ pub fn set_main_window_zoom_override(
     state: State<'_, AppState>,
     zoom: Option<f64>,
 ) {
+    if zoom.is_some_and(|z| !z.is_finite()) { return; }
     let clamped_override = zoom.map(|z| z.clamp(0.5, 2.0));
     if let Ok(mut guard) = state.main_zoom_override.lock() {
         *guard = clamped_override;

@@ -22,8 +22,9 @@ export const FPS_TICK_MARKS = [30, 60, 90, 120, 144, 180, 200, 240, 280, 300, 36
 /** Incomplete/invalid text is kept in the input until commit; it never writes settings. */
 export function fpsLimitFromInput(input: string): number | undefined {
   const text = input.trim();
-  if (!/^[+-]?\d+(?:\.\d+)?$/.test(text)) return undefined;
+  if (text === "") return 0;
+  if (!/^\+?\d+(?:\.\d+)?$/.test(text)) return undefined;
   const value = Number(text);
-  if (!Number.isFinite(value)) return undefined;
-  return fpsLimitFromSlider(value);
+  if (!Number.isFinite(value) || value < 0) return undefined;
+  return value === 0 ? 0 : fpsLimitFromSlider(value);
 }

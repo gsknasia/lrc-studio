@@ -158,8 +158,14 @@ pub fn extract_artist_tokens(artist: &str, title: &str) -> Vec<String> {
 
     for cap in FEAT_RE.captures_iter(title) {
         let full = cap.get(0).unwrap();
+        let prefix = title[..full.start()].trim_end();
         let prev = title[..full.start()].chars().next_back();
         if prev.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let marker = full.as_str().split_whitespace().next().unwrap_or_default();
+        if matches!(marker.to_ascii_lowercase().as_str(), "ft" | "prod")
+            && !prefix.ends_with(['(', '（', '[', '【']) {
             continue;
         }
         let inner = cap[1].trim();
@@ -202,8 +208,6 @@ fn is_artist_modifier_word(w: &str) -> bool {
             | "project"
             | "records"
             | "sound"
-            | "orchestra"
-            | "ensemble"
     )
 }
 
@@ -261,17 +265,12 @@ pub fn artist_token_matches(expected: &str, cand: &str) -> bool {
         let Some(pos) = word_subsequence_start(shorter, longer) else {
             return false;
         };
-        if shorter.len() == 1 {
-            if is_artist_modifier_word(&shorter[0]) {
-                return false;
-            }
-            let extras_ok = longer[..pos]
-                .iter()
-                .chain(&longer[pos + 1..])
-                .all(|w| is_artist_modifier_word(w));
-            return extras_ok;
+        if shorter.len() == 1 && is_artist_modifier_word(&shorter[0]) {
+            return false;
         }
-        return true;
+        return longer[..pos].iter()
+            .chain(&longer[pos + shorter.len()..])
+            .all(|w| is_artist_modifier_word(w));
     }
 
     // Non-ASCII aliases must match an entire normalized token.
@@ -320,17 +319,17 @@ pub fn artist_match_ratio(
 
 /// Guest credits in the title or after "feat." are not evidence of a matching lead.
 fn leads(artist: &str) -> Vec<String> {
-    let primary = strip_guest_suffix(artist);
-    extract_artist_tokens(primary.trim_end_matches([' ', '(', '（', '[', '【']), "")
+    split_outside_parens(artist).into_iter().flat_map(|part| {
+        extract_artist_tokens(strip_guest_suffix(part).trim_end_matches([' ', '(', '（', '[', '【']), "")
+    }).collect()
 }
 
 /// Split lead artists into collaborator groups where parenthesized aliases belong
 /// to the same collaborator, deduplicating repeated collaborator groups.
 fn lead_groups(artist: &str) -> Vec<Vec<String>> {
-    let primary = strip_guest_suffix(artist).trim_end_matches([' ', '(', '（', '[', '【']);
     let mut groups: Vec<Vec<String>> = Vec::new();
-    for part in split_outside_parens(primary) {
-        let tokens = extract_artist_tokens(part.trim_end_matches([' ', '(', '（', '[', '【']), "");
+    for part in split_outside_parens(artist) {
+        let tokens = extract_artist_tokens(strip_guest_suffix(part).trim_end_matches([' ', '(', '（', '[', '【']), "");
         if tokens.is_empty() {
             continue;
         }
@@ -353,7 +352,6 @@ fn exact_group_matches(a: &[String], b: &[String]) -> bool {
             normalize_key(x) == normalize_key(y)
                 || (x.is_ascii()
                     && y.is_ascii()
-                    && ascii_words(x).len() == ascii_words(y).len()
                     && artist_token_matches(x, y))
         })
     })
@@ -504,4 +502,24 @@ pub(crate) fn same_artist_with_aliases(
         }
     }
     bijective_groups_match(&left, &right)
+}
+
+/// An explicit guest must be present in the other credit; a provider may
+/// express it as an ordinary collaborator rather than a title suffix.
+pub(crate) fn explicit_guests_agree(a: &str, at: &str, b: &str, bt: &str) -> bool {
+    let guests = |artist: &str, title: &str| {
+        let mut out = extract_title_featured_artists(title);
+        for part in split_outside_parens(artist) {
+            if let Some((_, end)) = find_guest_split(part) {
+                out.extend(extract_artist_tokens(part[end..].trim_end_matches([')', '）', ']', '】']), ""));
+            }
+        }
+        out
+    };
+    let ag = guests(a, at);
+    let bg = guests(b, bt);
+    let aa = extract_artist_tokens(a, at);
+    let ba = extract_artist_tokens(b, bt);
+    ag.iter().all(|g| ba.iter().any(|x| artist_token_matches(g, x)))
+        && bg.iter().all(|g| aa.iter().any(|x| artist_token_matches(g, x)))
 }

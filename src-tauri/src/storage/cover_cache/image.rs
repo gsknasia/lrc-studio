@@ -86,7 +86,7 @@ pub fn validate_complete_image_bytes(bytes: &[u8]) -> Option<ImageInfo> {
                 return None;
             }
             let riff_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-            (bytes.len() >= riff_len.saturating_add(8)).then_some(info)
+            (riff_len >= 22 && bytes.len() >= riff_len.saturating_add(8)).then_some(info)
         }
     }
 }

@@ -102,6 +102,11 @@ pub(crate) fn check_match_with_albums(
     {
         return Err("version conflict");
     }
+    if accepted_pairs.iter().all(|(artist, title)| {
+        !super::artist::explicit_guests_agree(artist, title, &cand.artist, &cand.title)
+    }) && !accepted_pairs.is_empty() {
+        return Err("featured artist conflict");
+    }
     let t_sim = candidate_best_title_sim(accepted_titles, cand);
     if t_sim < MIN_AUTO_TITLE_SIM {
         return Err("title mismatch");
@@ -120,6 +125,10 @@ pub(crate) fn check_match_with_albums(
             }
             None => {}
         }
+    }
+    if cand.source == "qqmusic" && expected_duration_ms > 0
+        && cand.duration_ms == 0 && album != Some(true) {
+        return Err("unverified duration");
     }
     if !duration_ok(expected_duration_ms, cand.duration_ms, album) {
         return Err("duration conflict");

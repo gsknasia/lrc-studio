@@ -11,11 +11,25 @@ use super::{score_candidate_with_aliases, FetchedLyrics};
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
+fn check_response_code(val: &Value) -> Result<(), String> {
+    if let Some(code) = val.get("code").and_then(|v| v.as_i64()) {
+        if matches!(code, 406 | 429 | -460) { return Err(format!("网易云限流 ({code})")); }
+        if code != 200 { return Err(format!("网易云 API error ({code})")); }
+    }
+    Ok(())
+}
+
 fn thumbnail_url(raw: &str) -> Option<String> {
     let mut url = reqwest::Url::parse(raw).ok()?;
-    if !matches!(url.scheme(), "http" | "https") { return None; }
+    if raw.len() > 2048 || !matches!(url.scheme(), "http" | "https")
+        || url.port().is_some() || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some()
+        || !url.host_str().and_then(|h| h.strip_suffix(".music.126.net")).and_then(|h| h.strip_prefix('p'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b|b.is_ascii_digit()))
+        || ![".jpg",".jpeg",".png",".webp"].iter().any(|ext| url.path().to_ascii_lowercase().ends_with(ext)) {
+        return None;
+    }
     url.set_scheme("https").ok()?;
-    let keep: Vec<_> = url.query_pairs().filter(|(key, _)| key != "param")
+    let keep: Vec<_> = url.query_pairs().filter(|(key, _)| !key.eq_ignore_ascii_case("param"))
         .map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
     url.query_pairs_mut().clear().extend_pairs(keep).append_pair("param", "300y300");
     Some(url.into())
@@ -158,8 +172,8 @@ pub async fn search(
     {
         Ok(resp) => match super::response_json::<Value>(resp).await {
             Ok(val) => {
-                if val.get("code").and_then(|v| v.as_i64()).is_some_and(|c| c == 406 || c == 429) {
-                    first_err = Some("网易云搜索触发限流 (HTTP 406/429)".to_string());
+                if let Err(err) = check_response_code(&val) {
+                    first_err = Some(err);
                     Vec::new()
                 } else {
                     val.pointer("/result/songs")
@@ -192,10 +206,8 @@ pub async fn search(
         {
             Ok(resp2) => match super::response_json::<Value>(resp2).await {
                 Ok(val2) => {
-                    if val2.get("code").and_then(|v| v.as_i64()).is_some_and(|c| c == 406 || c == 429) {
-                        if first_err.is_none() {
-                            first_err = Some("网易云搜索触发限流 (HTTP 406/429)".to_string());
-                        }
+                    if let Err(err) = check_response_code(&val2) {
+                        if first_err.is_none() { first_err = Some(err); }
                     } else {
                         songs = val2
                             .pointer("/result/songs")
@@ -309,11 +321,12 @@ pub async fn fetch_lyrics(
             .await
         {
             if let Ok(val2) = super::response_json::<Value>(resp2).await {
-                val = val2;
+                if check_response_code(&val2).is_ok() || check_response_code(&val).is_ok() { val = val2; }
             }
         }
     }
 
+    check_response_code(&val)?;
     let yrc = val
         .pointer("/yrc/lyric")
         .and_then(|v| v.as_str())
@@ -324,7 +337,11 @@ pub async fn fetch_lyrics(
         .unwrap_or("");
 
     let (mut lines, lyric_type, source_label, offset_ms) = if !yrc.trim().is_empty() {
-        let parsed = parse_yrc_content_checked(yrc)?;
+        let parsed = match parse_yrc_content_checked(yrc) {
+            Ok(lines) => lines,
+            Err(err) if !lrc.trim().is_empty() => { eprintln!("YRC fallback: {err}"); Vec::new() }
+            Err(err) => return Err(err),
+        };
         let yrc_valid =
             !parsed.is_empty() && crate::model::lrc::has_valid_timeline(&parsed);
         if yrc_valid {
@@ -395,12 +412,16 @@ pub async fn fetch_lyrics(
     };
 
     if !tlyric.trim().is_empty() {
-        let pairs = parse_companion_lrc_for_target(tlyric, offset_ms)?;
-        merge_companion_lines(&mut lines, &pairs, true);
+        match parse_companion_lrc_for_target(tlyric, offset_ms) {
+            Ok(pairs) => { merge_companion_lines(&mut lines, &pairs, true); }
+            Err(err) => eprintln!("Ignoring invalid tlyric: {err}"),
+        }
     }
     if !romalrc.trim().is_empty() {
-        let pairs = parse_companion_lrc_for_target(romalrc, offset_ms)?;
-        merge_companion_lines(&mut lines, &pairs, false);
+        match parse_companion_lrc_for_target(romalrc, offset_ms) {
+            Ok(pairs) => { merge_companion_lines(&mut lines, &pairs, false); }
+            Err(err) => eprintln!("Ignoring invalid romalrc: {err}"),
+        }
     }
 
     Ok(FetchedLyrics {

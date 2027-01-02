@@ -73,6 +73,11 @@ body,
   transition: opacity 150ms ease;
   z-index: 20;
   white-space: nowrap;
+  max-width: calc(100% - 16px);
+  flex-wrap: wrap;
+  justify-content: center;
+  box-sizing: border-box;
+  border-radius: 14px;
 }
 
 .overlay-shell.unlocked:hover .overlay-toolbar,
@@ -182,7 +187,7 @@ body,
   display: inline-flex;
   align-items: center;
   line-height: var(--ov-main-lh, 1.25);
-  height: var(--ov-main-lh, auto);
+  min-height: var(--ov-main-lh, auto);
 }
 
 .lyric-rt {
@@ -197,7 +202,7 @@ body,
 .karaoke-chunk {
   display: inline-block;
   line-height: var(--ov-main-lh, 1.25);
-  height: var(--ov-main-lh, auto);
+  min-height: var(--ov-main-lh, auto);
   white-space: pre-wrap;
   background-clip: text;
   -webkit-background-clip: text;

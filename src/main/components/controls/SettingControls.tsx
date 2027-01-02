@@ -15,6 +15,7 @@ export interface FontSizeControlProps {
   unit?: string;
   inline?: boolean;
   inputTitle?: string;
+  commitOnRelease?: boolean;
   onCommit: (next: number) => void;
 }
 
@@ -26,9 +27,35 @@ export function FontSizeControl({
   unit = "px",
   inline = false,
   inputTitle,
+  commitOnRelease = false,
   onCommit,
 }: FontSizeControlProps) {
   const [draft, setDraft] = useState(String(value));
+  const [dragValue, setDragValue] = useState<number | null>(null);
+  const dragging = useRef(false);
+  const pending = useRef(value);
+  const finishDrag = () => {
+    if (!dragging.current) return;
+    dragging.current = false;
+    setDragValue(null);
+    if (pending.current !== value) onCommit(pending.current);
+  };
+  const rangeProps = {
+    value: dragValue ?? value,
+    onPointerDown: (e: React.PointerEvent<HTMLInputElement>) => {
+      if (!commitOnRelease) return;
+      dragging.current = true; pending.current = value;
+      e.currentTarget.setPointerCapture(e.pointerId);
+    },
+    onPointerUp: finishDrag,
+    onLostPointerCapture: finishDrag,
+    onPointerCancel: () => { dragging.current = false; setDragValue(null); },
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+      const next = Number(e.target.value);
+      if (dragging.current && commitOnRelease) { pending.current = next; setDragValue(next); }
+      else onCommit(next);
+    },
+  };
 
   useEffect(() => {
     setDraft(String(value));
@@ -87,8 +114,7 @@ export function FontSizeControl({
           type="range"
           min={min}
           max={max}
-          value={value}
-          onChange={(e) => onCommit(Number(e.target.value))}
+          {...rangeProps}
         />
         {numBox}
       </div>
@@ -105,8 +131,7 @@ export function FontSizeControl({
         type="range"
         min={min}
         max={max}
-        value={value}
-        onChange={(e) => onCommit(Number(e.target.value))}
+        {...rangeProps}
       />
     </div>
   );

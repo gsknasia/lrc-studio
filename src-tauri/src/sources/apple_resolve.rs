@@ -166,6 +166,7 @@ fn catalog_match(title: &str, artist: &str, ms: u64, t: &ItunesTrack) -> bool {
     let sim = title_similarity(title, &t.title);
     let tight = ms > 0 && t.duration_ms > 0 && ms.abs_diff(t.duration_ms) <= 2000;
     versions_agree(title, &t.title, ms, t.duration_ms)
+        && !crate::matching::decision::primary_title_conflict(title, &t.title)
         && !is_unwanted_cover_or_alt(title, &t.title)
         && duration_compatible(ms, t.duration_ms)
         && match lead_agreement(artist, &t.artist, &[]) {
@@ -179,6 +180,23 @@ fn rank_track(title: &str, ms: u64, a: &ItunesTrack, b: &ItunesTrack) -> std::cm
     let delta = |t: &ItunesTrack| if ms > 0 && t.duration_ms > 0 { ms.abs_diff(t.duration_ms) } else { u64::MAX };
     title_similarity(title, &b.title).total_cmp(&title_similarity(title, &a.title))
         .then_with(|| delta(a).cmp(&delta(b)))
+}
+
+fn select_catalog_track<'a>(tracks: &'a [ItunesTrack], title: &str, artist: &str, album: &str, ms: u64, localized: bool) -> Option<&'a ItunesTrack> {
+    let mut hits = tracks.iter().filter(|t| catalog_match(title, artist, ms, t)
+        && (!localized || is_meaningful_resolution(title, artist, t))).collect::<Vec<_>>();
+    let exact_album = |t: &ItunesTrack| crate::matching::scoring::album_match_status(album, &t.album, title) == Some(true);
+    hits.sort_by(|a,b| exact_album(b).cmp(&exact_album(a)).then_with(||rank_track(title,ms,a,b)));
+    let first = *hits.first()?;
+    if hits.iter().skip(1).any(|other|
+        other.track_id != first.track_id
+        && exact_album(other) == exact_album(first)
+        && rank_track(title, ms, first, other).is_eq()
+        && (normalize_key(&other.title) != normalize_key(&first.title)
+            || normalize_key(&other.artist) != normalize_key(&first.artist)
+            || artist.trim().is_empty())
+    ) { return None; }
+    Some(first)
 }
 
 fn duration_compatible(expected_ms: u64, cand_ms: u64) -> bool {
@@ -225,7 +243,7 @@ pub async fn resolve_original_metadata(
     client: &Client,
     title: &str,
     artist: &str,
-    _album: &str,
+    album: &str,
     duration_ms: u64,
 ) -> Option<ResolvedCanonical> {
     let clean_t = clean_title_for_search(title);
@@ -251,13 +269,7 @@ pub async fn resolve_original_metadata(
     // Step 2: Find best matching US trackId (matching input title + duration) and look up its exact
     // same trackId on JP and CN storefronts! This handles pure translations like `Show` -> `唱`,
     // `Idol` -> `アイドル`, `Gurenge` -> `紅蓮華`, `KICK BACK / Kenshi Yonezu` -> `米津玄師`.
-    let matched_us_id = us_list
-        .iter()
-        .filter(|t| {
-            catalog_match(title, artist, duration_ms, t)
-        })
-        .min_by(|a,b| rank_track(title, duration_ms, a, b))
-        .map(|t| t.track_id);
+    let matched_us_id = select_catalog_track(&us_list, title, artist, album, duration_ms, false).map(|t| t.track_id);
 
     if let Some(tid) = matched_us_id {
         let (lk_jp, lk_cn) = tokio::join!(
@@ -289,12 +301,7 @@ pub async fn resolve_original_metadata(
     // Step 3: Fallback to direct JP catalog search results when Sony/regional labels assign
     // different trackIds across US & JP (e.g. `Spinning Globe` -> `地球儀 - Spinning Globe` / `米津玄師`).
     // Require strict duration match when duration_ms is known so we never pick an unrelated song!
-    let best_jp = jp_list
-        .into_iter()
-        .filter(|t| {
-            catalog_match(title, artist, duration_ms, t) && is_meaningful_resolution(title,artist,t)
-        })
-        .min_by(|a,b| rank_track(title, duration_ms, a, b));
+    let best_jp = select_catalog_track(&jp_list, title, artist, album, duration_ms, true).cloned();
 
     if let Some(t) = best_jp {
         let cjk_core = extract_cjk_core(&t.title);

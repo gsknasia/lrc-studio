@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CachedCoverPayload, PlayerSnapshot } from "../../shared/types";
 import { quantizedRgbFingerprint } from "./coverSelection";
-import { clearCoverMemoryCache, fetchCoverCandidates } from "./coverLookup";
+import { clearCoverMemoryCache, fetchCoverCandidates, invalidatePendingCoverLookups } from "./coverLookup";
 import { decodeImage, sampleImageRgbWithDims, sampleImageRgb, pickVisualCoverCluster } from "./coverSampling";
 
 export { clearCoverMemoryCache } from "./coverLookup";
@@ -29,6 +29,18 @@ export interface CoverInfo {
   note?: CoverNote;
 }
 
+function safeDisplayCover(raw: string): string {
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif|bmp);base64,/i.test(raw)) return raw;
+  if (!raw || raw.length > 2048) return "";
+  try {
+    const url = new URL(raw);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.port || url.hash) return "";
+    if (url.hostname !== "y.gtimg.cn" && !/^p\d+\.music\.126\.net$/.test(url.hostname)) return "";
+    if (!/\.(?:jpe?g|png|webp)$/i.test(url.pathname)) return "";
+    url.protocol = "https:";
+    return url.href;
+  } catch { return ""; }
+}
 function inferUrlSourceLabel(url: string): string {
   if (!url) return "";
   if (url.startsWith("data:")) return "SMTC";
@@ -42,7 +54,8 @@ export function useCoverArt(
   source: string,
   local: string,
 ) {
-  const primary = player?.thumbnail_data_url ?? "";
+  const primary = safeDisplayCover(player?.thumbnail_data_url ?? "");
+  local = safeDisplayCover(local);
   const { title, artist, app_id: appId, connected } = player ?? {};
   // A lyric provider can return a different edition of the same track.
   // Never use its album as evidence for the currently playing release.
@@ -85,6 +98,7 @@ export function useCoverArt(
   const thumbFpRef = useRef<{ primary: string; fp: string | null }>({ primary: "", fp: null });
   const manualRequest = useRef<typeof request | null>(null);
   const recordingRef = useRef(recording);
+  useEffect(() => { invalidatePendingCoverLookups(); }, [recording]);
   recordingRef.current = recording;
   const requestRef = useRef(request);
   requestRef.current = request;
@@ -211,8 +225,13 @@ export function useCoverArt(
         album: album ?? "",
         thumbFp,
         appId,
-      }).catch(() => null);
+      }).catch(() => undefined);
       if (cancelled) return;
+      if (cached === undefined) {
+        // I/O failure isn't a cache miss: do not bypass manual priority.
+        publish(edge > 0 ? primary : "", edge > 0 ? primaryMeta : {});
+        return;
+      }
       if (cached && (cached.manual || Math.min(cached.width, cached.height) > edge)) {
         publish(cached.data_url, {
           sourceLabel: cached.source_label,
@@ -318,19 +337,20 @@ export function useCoverArt(
   // A same-release automatic lyric search may finish before or after the dedicated
   // artwork query. Manual lyric changes never publish this event.
   useEffect(() => {
-    if (!connected || !album.trim()) return;
     let active = true;
     const subscription = listen<[string, string, string, string, string]>("auto-cover", ({ payload }) => {
       const [app, track, singer, release, url] = payload;
-      if (active && app === appId && track === title && singer === artist && release === album) {
-        setHint({ recording, url });
+      const live = recordingRef.current;
+      if (active && live.connected && live.album.trim() && app === live.appId && track === live.title && singer === live.artist && release === live.album) {
+        const safe = safeDisplayCover(url);
+        if (safe) setHint({ recording: live, url: safe });
       }
     });
     return () => {
       active = false;
       void subscription.then((stop) => stop()).catch(console.error);
     };
-  }, [connected, album, appId, title, artist, recording]);
+  }, []);
 
   useEffect(() => {
     if (hint?.recording !== recording || !current || !source || !title || !artist || !appId) return;

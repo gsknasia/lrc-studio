@@ -267,9 +267,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             />
           </div>
           <div className="progress-times">
-            <span>{formatTimeClock(displayPosMs)}</span>
+            <span>{player?.connected ? formatTimeClock(displayPosMs) : "--:--"}</span>
             <span>
-              {player?.duration_ms
+              {player?.connected && player.duration_ms
                 ? formatTimeClock(player.duration_ms)
                 : "--:--"}
             </span>

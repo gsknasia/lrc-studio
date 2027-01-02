@@ -49,6 +49,11 @@ pub fn sanitize_folder_name(artist: &str, title: &str) -> String {
     if clean.chars().count() > 100 {
         clean = clean.chars().take(100).collect();
     }
+    clean = clean.trim_end_matches(['.', ' ']).to_string();
+    let stem = clean.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON"|"PRN"|"AUX"|"NUL"|"COM1"|"COM2"|"COM3"|"COM4"|"COM5"|"COM6"|"COM7"|"COM8"|"COM9"|"LPT1"|"LPT2"|"LPT3"|"LPT4"|"LPT5"|"LPT6"|"LPT7"|"LPT8"|"LPT9") {
+        clean.insert(0, '_');
+    }
     clean
 }
 
@@ -56,7 +61,7 @@ pub fn sanitize_folder_name(artist: &str, title: &str) -> String {
 /// the same backup validation and legacy fallback as a direct song load.
 fn read_lookup_meta(path: &Path) -> Option<SongMeta> {
     let meta = match read_optional(&path.join(META_FILE)) {
-        Ok(Some(raw)) => serde_json::from_str::<SongMeta>(&raw).ok(),
+        Ok(Some(raw)) => serde_json::from_str::<SongMeta>(raw.trim_start_matches('\u{feff}')).ok(),
         _ => None,
     };
     meta.or_else(|| super::load_song_locked(path).ok().map(|song| song.meta))

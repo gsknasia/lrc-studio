@@ -221,11 +221,7 @@ pub fn update_settings(
 ) -> Result<AppSettings, String> {
     let initial_live = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let preview = merge_settings_patch(&initial_live, base_settings.as_ref(), &new_settings);
-    let want_dir_change = initial_live.lyrics_dir != preview.lyrics_dir;
-    if want_dir_change {
-        validate_lyrics_dir(&preview.lyrics_dir)?;
-    }
-
+    // Validate the final merged directory only when committing under settings_update.
     let shortcut_changed =
         initial_live.global_shortcut_enabled != preview.global_shortcut_enabled;
     let want_shortcut = preview.global_shortcut_enabled;
@@ -242,9 +238,6 @@ pub fn update_settings(
         let live_snapshot = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut candidate = merge_settings_patch(&live_snapshot, base_settings.as_ref(), &new_settings);
         apply_geo(&mut candidate);
-        if shortcut_changed {
-            candidate.global_shortcut_enabled = want_shortcut;
-        }
         let directory_changed = live_snapshot.lyrics_dir != candidate.lyrics_dir;
         let startup_changed = live_snapshot.auto_start != candidate.auto_start;
         let prev_auto_start = live_snapshot.auto_start;
@@ -256,6 +249,9 @@ pub fn update_settings(
 
         // Run Windows Registry and disk persistence completely OUTSIDE `state.settings` lock.
         let res = (|| -> Result<(), String> {
+            if directory_changed {
+                validate_lyrics_dir(&candidate.lyrics_dir)?;
+            }
             if startup_changed {
                 apply_auto_start(candidate.auto_start)?;
             }

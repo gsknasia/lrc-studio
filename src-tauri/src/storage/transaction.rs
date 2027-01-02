@@ -157,7 +157,7 @@ fn is_windows_name_surrogate_reparse_point(path: &Path) -> bool {
     }
 }
 
-fn linked(path: &Path, md: &fs::Metadata) -> bool {
+pub(crate) fn linked(path: &Path, md: &fs::Metadata) -> bool {
     if md.file_type().is_symlink() {
         return true;
     }

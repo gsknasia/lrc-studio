@@ -202,6 +202,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             <div className="setting-row-ctrl">
               <FontSizeControl
                 inline
+                commitOnRelease
                 min={85}
                 max={180}
                 unit="%"
@@ -472,7 +473,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   if (e.key === "Escape") setOffsetDraft(null);
                 }}
                 onBlur={() => {
-                  const value = Number(offsetDraft);
+                  const value = Math.max(-600_000, Math.min(600_000, Number(offsetDraft)));
                   if (offsetDraft?.trim() && Number.isSafeInteger(value) && value !== offsetMs) {
                     onOffsetChange(value - offsetMs);
                   }

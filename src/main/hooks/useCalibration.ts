@@ -20,13 +20,15 @@ interface Options {
   t: Messages;
   player: PlayerSnapshot | null;
   playingSong: LoadedSong | null;
+  setSettings: (settings: AppSettings | null) => void;
+  setPlayingSong: React.Dispatch<React.SetStateAction<LoadedSong | null>>;
   setEditingSong: React.Dispatch<React.SetStateAction<LoadedSong | null>>;
   setLocalSongs: React.Dispatch<React.SetStateAction<SongMeta[]>>;
   showToast: (message: string) => void;
 }
 
 export function useCalibration({
-  settings, t, player, playingSong, setEditingSong,
+  settings, t, player, playingSong, setSettings, setPlayingSong, setEditingSong,
   setLocalSongs, showToast,
 }: Options) {
   const activePlayerKey = useMemo(() => {
@@ -42,10 +44,15 @@ export function useCalibration({
 
   const onError = (err: unknown) => showToast(fmt(t.toastOffsetFailed, { err: String(err) }));
   const folder = playingSong?.folder_path ?? "";
-  const songWriter = useOffsetWriter(folder, false, onError);
-  const globalWriter = useOffsetWriter(activePlayerKey, true, onError);
-  const pendingSongOffset = songWriter.value(folder);
-  const pendingGlobalOffset = globalWriter.value(activePlayerKey);
+  const songWriter = useOffsetWriter(folder, false, onError, undefined, saved => {
+    const update = (song: LoadedSong | null) => song?.folder_path === saved.folder_path
+      ? { ...song, meta: { ...song.meta, offset_ms: saved.meta.offset_ms } } : song;
+    setPlayingSong(update);
+    setEditingSong(update);
+  });
+  const globalWriter = useOffsetWriter(activePlayerKey, true, onError, setSettings);
+  const pendingSongOffset = songWriter.value(folder, playingSong?.meta.offset_ms);
+  const pendingGlobalOffset = globalWriter.value(activePlayerKey, getPlayerOffsetFromSettings(settings, activePlayerKey));
   const displayedSongOffset =
     pendingSongOffset ?? playingSong?.meta.offset_ms ?? 0;
   const displayedGlobalOffset =

@@ -51,7 +51,26 @@ test("FPS slider maps legacy unlimited to far right and accepts 30–400", async
   assert.equal(fpsLimitFromInput("9999"), 0);
   assert.equal(fpsLimitFromInput("144"), 144);
   assert.equal(fpsLimitFromInput("1"), 30);
-  for (const incomplete of ["", "-", ".", "1.", "foo", "Infinity"]) {
+  assert.equal(fpsLimitFromInput("0"), 0);
+  assert.equal(fpsLimitFromInput(""), 0);
+  assert.equal(fpsLimitFromInput("-1"), undefined);
+  for (const incomplete of ["-", ".", "1.", "foo", "Infinity"]) {
     assert.equal(fpsLimitFromInput(incomplete), undefined);
   }
+});
+
+test("offset queue retains acknowledged value until UI observes it", async () => {
+  const { offsetQueue } = await import("../src/shared/queuedWrites.ts");
+  const writes = [];
+  const writer = offsetQueue(async job => { writes.push(job.value); }, () => {}, error => { throw error; });
+  writer.add("song", 0, 100);
+  await writer.flush();
+  assert.equal(writer.value("song", 0), 100);
+  writer.add("song", 0, 100);
+  await writer.flush();
+  assert.deepEqual(writes, [100, 200]);
+  assert.equal(writer.value("song", 200), null);
+  writer.add("song", 300, 100);
+  await writer.flush();
+  assert.equal(writes.at(-1), 400);
 });

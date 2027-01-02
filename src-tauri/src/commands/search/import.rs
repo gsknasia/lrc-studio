@@ -171,6 +171,7 @@ pub async fn import_local_lrc(
     let snap = state.player.snapshot_light();
 
     let unwrapped = unwrap_qrc_or_text(&raw_content);
+    let (_, _, imported_album) = extract_qrc_meta_tags(&unwrapped);
 
     let (mut lines, lyric_type, source_name, imported_offset_ms, untimed_count) =
         if looks_like_qrc(&unwrapped) {
@@ -246,11 +247,7 @@ pub async fn import_local_lrc(
     let meta = SongMeta {
         title: final_title,
         artist: final_artist,
-        album: if same {
-            snap.album.clone()
-        } else {
-            String::new()
-        },
+        album: imported_album.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| if same { snap.album.clone() } else { String::new() }),
         duration_ms: if same { snap.duration_ms } else { 0 },
         source: source_name,
         source_id: None,
@@ -266,23 +263,19 @@ pub async fn import_local_lrc(
 
     let app_bg = app.clone();
     let expected_lyrics_dir = settings.lyrics_dir.clone();
+    let publish_dir = expected_lyrics_dir.clone();
+    let publish_track = crate::player::RecordingKey::from(&snap);
     let mut loaded = tokio::task::spawn_blocking(move || -> Result<LoadedSong, String> {
         let st = app_bg.state::<AppState>();
         let current = || {
-            st.track_generation.load(Ordering::SeqCst) == generation
-                && st
+            st
                     .settings
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .lyrics_dir
                     == expected_lyrics_dir
-                && (!same
-                    || st.player.still_playing_track(
-                        &snap.app_id,
-                        &snap.title,
-                        &snap.artist,
-                        &snap.album,
-                    ))
+                && (!same || (st.track_generation.load(Ordering::SeqCst) == generation
+                    && st.player.still_playing_track(&snap.app_id, &snap.title, &snap.artist, &snap.album)))
         };
         if !current() {
             return Err("Track or library changed".into());
@@ -310,14 +303,12 @@ pub async fn import_local_lrc(
         ));
     }
     refresh_library(&app);
-    publish_selection(
-        &app,
-        &state,
-        generation,
-        "ready",
-        Some(loaded.clone()),
-        true,
-    )?;
+    if state.track_generation.load(Ordering::SeqCst) == generation
+        && state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir == publish_dir
+        && crate::player::RecordingKey::from(&state.player.snapshot_light()) == publish_track
+    {
+        let _ = publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true);
+    }
     Ok(loaded)
 }
 

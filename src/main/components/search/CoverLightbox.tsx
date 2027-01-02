@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from "react";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { LoaderCircle, X } from "lucide-react";
@@ -39,15 +40,31 @@ export function CoverLightbox({
   setLightbox, setCoverResMap, activeManualKey, applyingCoverUrl, resettingCover,
   handleResetCover, handlePickCover, t,
 }: CoverLightboxProps) {
+  const backdropDown = useRef(false);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    lightboxCloseBtnRef.current?.focus();
+    return () => { if (previous?.isConnected) previous.focus(); };
+  }, [lightboxCloseBtnRef]);
   return createPortal(
       <div
         className={`cover-lightbox-backdrop${lightboxClosing ? " is-closing" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={lightbox.title}
-        onClick={closeLightbox}
+        onMouseDown={e => { backdropDown.current = e.target === e.currentTarget; }}
+        onClick={e => { if (backdropDown.current && e.target === e.currentTarget) closeLightbox(); backdropDown.current = false; }}
+        onKeyDown={e => {
+          if (e.key !== "Tab") return;
+          const items = Array.from(cardRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled), [tabindex='0']") ?? []);
+          const first=items[0], last=items[items.length - 1];
+          if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+          else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+        }}
       >
         <div
+          ref={cardRef}
           className={`cover-lightbox-card${lightboxClosing ? " is-closing" : ""}`}
           onClick={(e) => e.stopPropagation()}
         >

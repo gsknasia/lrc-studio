@@ -1,16 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppSettings } from "./types";
+import type { AppSettings, LoadedSong } from "./types";
 import { applySettings, collectSettings, isCurrentSettingsRevision, offsetQueue } from "./queuedWrites";
 
-export function useOffsetWriter(key: string, global: boolean, onError: (error: unknown) => void) {
+export function useOffsetWriter(key: string, global: boolean, onError: (error: unknown) => void,
+  onSettings?: (settings: AppSettings) => void, onSong?: (song: LoadedSong) => void) {
   const [, redraw] = useState(0);
   const fail = useRef(onError);
   fail.current = onError;
+  const callbacks = useRef({ onSettings, onSong });
+  callbacks.current = { onSettings, onSong };
   const [writer] = useState(() => offsetQueue(
     async job => {
-      if (global) await invoke("set_player_global_offset", { playerKey: job.key, offsetMs: job.value });
-      else await invoke("set_song_offset", { folderPath: job.key, offsetMs: job.value });
+      if (global) {
+        const saved = await invoke<AppSettings>("set_player_global_offset", { playerKey: job.key, offsetMs: job.value });
+        callbacks.current.onSettings?.(saved);
+      } else {
+        const saved = await invoke<LoadedSong>("set_song_offset", { folderPath: job.key, offsetMs: job.value });
+        callbacks.current.onSong?.(saved);
+      }
     },
     () => redraw(n => n + 1),
     error => fail.current(error),
@@ -18,8 +26,11 @@ export function useOffsetWriter(key: string, global: boolean, onError: (error: u
   useEffect(() => () => { void writer.flush(); }, [key, writer]);
   useEffect(() => {
     const drain = () => { void writer.flush(); };
+    const onVisibility = () => { if (document.hidden) drain(); };
+    document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", drain);
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", drain);
       drain();
     };
@@ -106,10 +117,13 @@ export function useQueuedSettings(onError: (error: unknown) => void) {
     if (inFlight.current) await inFlight.current;
     if (queued.current) await flush();
   };
-  const saveSettings = (next: AppSettings) => {
+  const saveSettings = (value: AppSettings | ((current: AppSettings) => AppSettings)) => {
     const current = latestDisplay.current;
     if (!current) return;
-    queued.current = collectSettings(current, next, queued.current);
+    const next = typeof value === "function" ? value(current) : value;
+    // Objects are based on the render's snapshot. Functional edits explicitly
+    // operate on the latest optimistic value, including rapid wheel events.
+    queued.current = collectSettings(typeof value === "function" ? current : settings ?? current, next, queued.current);
     sync();
     window.clearTimeout(timer.current);
     // Discrete changes (particularly GPU restart and library switches) save immediately.
@@ -125,8 +139,11 @@ export function useQueuedSettings(onError: (error: unknown) => void) {
       timer.current = undefined;
       void flush();
     };
+    const onVisibility = () => { if (document.hidden) drain(); };
+    document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", drain);
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", drain);
       drain();
     };

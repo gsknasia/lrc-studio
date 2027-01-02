@@ -24,9 +24,16 @@ export function collectSettings(base: AppSettings, next: AppSettings, pending?: 
   const settings = changes(base, next);
   delete settings.overlay;
   delete settings.revision;
+  delete settings.player_offsets;
+  delete settings.global_offset_ms;
+  const overlay = changes(base.overlay, next.overlay);
+  delete overlay.window_x;
+  delete overlay.window_y;
+  delete overlay.window_width;
+  delete overlay.window_height;
   return {
     settings: { ...pending?.settings, ...settings },
-    overlay: { ...pending?.overlay, ...changes(base.overlay, next.overlay) },
+    overlay: { ...pending?.overlay, ...overlay },
   };
 }
 
@@ -40,7 +47,7 @@ export function applySettings(base: AppSettings, ...patches: (Patch | undefined)
   return result;
 }
 
-type PendingOffset = { key: string; value: number };
+type PendingOffset = { key: string; value: number; original: number; acknowledged?: boolean };
 
 // Capture the key and value together. A completion can only clear its own entry,
 // including when switching A -> B -> A while previous writes are still in flight.
@@ -54,24 +61,36 @@ export function offsetQueue(write: (job: PendingOffset) => Promise<void>, notify
     const job = queued;
     queued = undefined;
     if (job) {
-      tail = tail.then(() => write(job)).catch(fail).finally(() => {
-        if (latest.get(job.key) === job) {
-          latest.delete(job.key);
-          notify();
-        }
+      tail = tail.then(() => write(job)).then(() => {
+        if (latest.get(job.key) === job) { job.acknowledged = true; notify(); }
+      }).catch(error => {
+        if (latest.get(job.key) === job) { latest.delete(job.key); notify(); }
+        fail(error);
       });
     }
     return tail;
   };
   return {
     flush,
-    value: (key: string) => latest.get(key)?.value ?? null,
+    value: (key: string, observed?: number) => {
+      const job = latest.get(key);
+      if (job?.acknowledged && observed !== undefined && (observed === job.value || observed !== job.original)) {
+        latest.delete(key);
+        return null;
+      }
+      return job?.value ?? null;
+    },
     add(key: string, base: number, delta: number) {
       if (!key) return;
       if (queued && queued.key !== key) void flush();
-      const value = (latest.get(key)?.value ?? base) + delta;
+      let prev = latest.get(key);
+      if (prev?.acknowledged && (base === prev.value || base !== prev.original)) { latest.delete(key); prev = undefined; }
+      const value = (prev?.value ?? base) + delta;
       if (!Number.isSafeInteger(value)) return;
-      queued = { key, value };
+      for (const [oldKey, oldJob] of latest) {
+        if (oldKey !== key && oldJob.acknowledged) latest.delete(oldKey);
+      }
+      queued = { key, value, original: base };
       latest.set(key, queued);
       clearTimeout(timer);
       timer = setTimeout(flush, 400);

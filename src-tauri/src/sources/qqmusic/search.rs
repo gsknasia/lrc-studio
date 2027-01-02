@@ -204,9 +204,13 @@ pub async fn search(
         expected_artist,
         expected_album,
         expected_duration_ms,
-        false,
+        false, true,
     )
     .await
+}
+
+pub(crate) async fn search_fallback(client: &Client, query: &str, title: &str, artist: &str, album: &str, duration: u64) -> Result<Vec<SearchCandidate>, String> {
+    search_inner(client, query, title, artist, album, duration, false, false).await
 }
 
 /// Permissive manual search for user-entered queries (Lyric Search & Cover Search):
@@ -228,7 +232,7 @@ pub async fn search_manual(
         expected_artist,
         expected_album,
         expected_duration_ms,
-        true,
+        true, false,
     )
     .await
 }
@@ -267,6 +271,7 @@ async fn search_inner(
     expected_album: &str,
     expected_duration_ms: u64,
     manual: bool,
+    allow_title_fallback: bool,
 ) -> Result<Vec<SearchCandidate>, String> {
     let mut results = Vec::new();
     let mut attempts = SearchAttempts::default();
@@ -326,7 +331,7 @@ async fn search_inner(
         // - Adding an artist or album name after the title frequently returns 0 hits (e.g. `地球儀 米津玄師`).
         // - Tracks whose QQ title embeds `(feat. ...)` often need the literal title WITH `(feat. ...)`,
         //   while bilingual tracks need the core title WITHOUT trailing parenthesized translations.
-        if !has_promising_qq_hit(&results, expected_title, expected_artist) {
+        if allow_title_fallback && !has_promising_qq_hit(&results, expected_title, expected_artist) {
             let raw_t = expected_title.trim();
             let clean_t = crate::sources::clean_title_for_search(raw_t);
             let translated_base = crate::matching::normalize::search_translation_base(&clean_t);

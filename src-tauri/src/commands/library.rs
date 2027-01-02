@@ -119,9 +119,7 @@ pub fn set_song_offset(
 fn matches_track(title: &str, artist: &str, other_title: &str, other_artist: &str) -> bool {
     !title.trim().is_empty()
         && title.trim().eq_ignore_ascii_case(other_title.trim())
-        && (artist.trim().is_empty()
-            || other_artist.trim().is_empty()
-            || artist.trim().eq_ignore_ascii_case(other_artist.trim()))
+        && artist.trim().eq_ignore_ascii_case(other_artist.trim())
 }
 
 
@@ -141,13 +139,16 @@ pub fn reset_to_playing_track(
     }
     let root = PathBuf::from(state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone());
     let result = load_local_recording(&root, &snap.artist, &snap.title, &snap.album, snap.duration_ms);
-    let status = match &result {
-        Ok(Some(_)) => "ready".to_owned(),
-        Ok(None) => "not_found".to_owned(),
-        Err(err) => format!("error: {err}"),
-    };
-    publish_selection(&app, &state, generation, &status, result.as_ref().ok().cloned().flatten(), true)?;
-    result
+    if state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir != root.to_string_lossy()
+        || !state.player.still_playing_track(&snap.app_id, &snap.title, &snap.artist, &snap.album) {
+        return Err("Track or library changed".into());
+    }
+    let loaded = result?;
+    publish_selection(&app, &state, generation, if loaded.is_some() { "ready" } else { "not_found" }, loaded.clone(), true)?;
+    if loaded.is_none() {
+        *state.last_loaded_track_key.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+    Ok(loaded)
 }
 
 /// Mark or unmark a song as having no lyrics (e.g. instrumental tracks).
@@ -173,19 +174,7 @@ pub fn set_song_no_lyrics(
         let (_, folder) = load_target_song(&state, Some(target_folder))?;
         mark_internal_write(&state);
         update_song_no_lyrics(&folder, no_lyrics)?;
-        mark_internal_write(&state);
-        let reloaded = load_song_from_folder(&folder)?;
-        let is_current = state
-            .current_song
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|s| s.folder_path == reloaded.folder_path);
-        refresh_library(&app);
-        if is_current {
-            publish_selection(&app, &state, generation, "ready", Some(reloaded.clone()), true)?;
-        }
-        return Ok(reloaded);
+        return reload_after_edit(&app, &state, &folder);
     }
 
     if let Some(raw_title) = explicit_title {
@@ -212,8 +201,9 @@ pub fn set_song_no_lyrics(
         mark_internal_write(&state);
         let loaded = load_song_from_folder(&folder)?;
         refresh_library(&app);
-        if matches_player {
-            publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true)?;
+        if matches_player && state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir == lyrics_dir.to_string_lossy()
+            && state.player.still_playing_track(&snap.app_id, &snap.title, &snap.artist, &snap.album) {
+            let _ = publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true);
         }
         return Ok(loaded);
     }
@@ -228,19 +218,7 @@ pub fn set_song_no_lyrics(
         let (_, folder) = load_target_song(&state, None)?;
         mark_internal_write(&state);
         update_song_no_lyrics(&folder, no_lyrics)?;
-        mark_internal_write(&state);
-        let reloaded = load_song_from_folder(&folder)?;
-        let is_current = state
-            .current_song
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|s| s.folder_path == reloaded.folder_path);
-        refresh_library(&app);
-        if is_current {
-            publish_selection(&app, &state, generation, "ready", Some(reloaded.clone()), true)?;
-        }
-        return Ok(reloaded);
+        return reload_after_edit(&app, &state, &folder);
     }
 
     if !no_lyrics {
@@ -277,7 +255,10 @@ pub fn set_song_no_lyrics(
     mark_internal_write(&state);
     let loaded = load_song_from_folder(&folder)?;
     refresh_library(&app);
-    publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true)?;
+    if state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir == lyrics_dir.to_string_lossy()
+        && state.player.still_playing_track(&snap.app_id, &snap.title, &snap.artist, &snap.album) {
+        let _ = publish_selection(&app, &state, generation, "ready", Some(loaded.clone()), true);
+    }
     Ok(loaded)
 }
 

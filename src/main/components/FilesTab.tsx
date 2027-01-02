@@ -199,7 +199,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
               className="input"
               value={importTitle}
               onChange={(e) => onImportTitleChange(e.target.value)}
-              placeholder={player?.title || t.importTitlePlaceholder}
+              placeholder={(player?.connected ? player.title : "") || t.importTitlePlaceholder}
             />
           </div>
           <div className="field">
@@ -208,7 +208,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
               className="input"
               value={importArtist}
               onChange={(e) => onImportArtistChange(e.target.value)}
-              placeholder={player?.artist || t.importArtistPlaceholder}
+              placeholder={(player?.connected ? player.artist : "") || t.importArtistPlaceholder}
             />
           </div>
         </div>
@@ -265,7 +265,7 @@ export const FilesTab: React.FC<FilesTabProps> = ({
           <button
             type="button"
             className="btn"
-            disabled={!(importTitle.trim() || player?.title)}
+            disabled={!(importTitle.trim() || (player?.connected && player.title))}
             onClick={onMarkImportNoLyrics}
           >
             <Ban size={14} /> {t.markNoLyricsBtn}

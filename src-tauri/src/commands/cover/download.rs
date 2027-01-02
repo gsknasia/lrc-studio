@@ -2,14 +2,37 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use reqwest::Client;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
+use std::sync::atomic::Ordering;
 
 use super::urls::{allowed_cover_variants, cover_http_client, download_bounded};
-use crate::commands::{emit_main, AppState};
+use crate::commands::{emit_main, wait_while_current, AppState};
 use crate::storage::{
     canonical_cover_player_scope, cover_cache_id, manual_cover_id, validate_complete_image_bytes,
     write_cached_cover_with_options, CachedCoverData, ImageInfo, MAX_COVER_BYTES,
 };
+
+#[derive(Clone, Copy)]
+struct CoverRequest {
+    epoch: u64,
+    generation: u64,
+    revision: u64,
+}
+impl CoverRequest {
+    fn capture(st: &AppState) -> Self {
+        Self {
+            epoch: st.cover_cache_epoch.load(Ordering::SeqCst),
+            generation: st.track_generation.load(Ordering::SeqCst),
+            revision: st.player.snapshot_light().cover_revision,
+        }
+    }
+    fn current(self, st: &AppState, app: &str, title: &str, artist: &str, album: &str) -> bool {
+        self.epoch == st.cover_cache_epoch.load(Ordering::SeqCst)
+            && self.generation == st.track_generation.load(Ordering::SeqCst)
+            && self.revision == st.player.snapshot_light().cover_revision
+            && st.player.still_playing_track(app, title, artist, album)
+    }
+}
 
 struct DownloadedCover {
     source_tag: &'static str,
@@ -120,6 +143,7 @@ pub async fn download_best_cover(
     {
         return Ok(None);
     }
+    let request = CoverRequest::capture(&state);
     let Some(http) = cover_http_client() else {
         return Ok(None);
     };
@@ -150,9 +174,7 @@ pub async fn download_best_cover(
             .spawn(async move { download_best_variant_for_source(&client, tag, variants).await });
     }
     let Some(best) = collect_best_download(downloads, || {
-        state
-            .player
-            .still_playing_track(&app_id, &title, &artist, &album)
+        request.current(&state, &app_id, &title, &artist, &album)
     })
     .await
     else {
@@ -176,13 +198,15 @@ pub async fn download_best_cover(
     let data_root = state.data_root.clone();
     let source_tag = best.source_tag;
     let bytes = best.bytes;
-    let player = state.player.clone();
+    let app_bg = app.clone();
     let app_id_chk = app_id.clone();
     let title_chk = title.clone();
     let artist_chk = artist.clone();
     let album_chk = album.clone();
     let Some(saved) = tokio::task::spawn_blocking(move || {
-        if !player.still_playing_track(&app_id_chk, &title_chk, &artist_chk, &album_chk) {
+        let st = app_bg.state::<AppState>();
+        let _mutation = st.cover_cache_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if !request.current(&st, &app_id_chk, &title_chk, &artist_chk, &album_chk) {
             return Ok(None);
         }
         let mut protect = vec![manual_id.as_str()];
@@ -205,10 +229,7 @@ pub async fn download_best_cover(
         emit_main(&app, "cover-cache-updated", ());
     }
 
-    if !state
-        .player
-        .still_playing_track(&app_id, &title, &artist, &album)
-    {
+    if !request.current(&state, &app_id, &title, &artist, &album) {
         return Ok(None);
     }
     Ok(Some(saved))
@@ -243,29 +264,34 @@ pub async fn apply_manual_cover(
         return Err("不支持的封面图片地址".into());
     };
     let http = cover_http_client().ok_or("HTTP 客户端初始化失败")?;
-    let downloaded = download_best_variant_for_source(http, source_tag, variants)
-        .await
-        .ok_or("封面图片下载或解析失败")?;
+    let request = CoverRequest::capture(&state);
+    let downloaded = wait_while_current(
+        download_best_variant_for_source(http, source_tag, variants),
+        || request.current(&state, &app_id, &title, &artist, &album)
+    ).await.ok_or("当前播放曲目或封面已切换")?.ok_or("封面图片下载或解析失败")?;
 
     let player_scope = canonical_cover_player_scope(Some(&app_id), &source);
     let cache_id = manual_cover_id(&player_scope, &title, &artist, &album);
+    let legacy_id = (player_scope != source).then(|| manual_cover_id(&source, &title, &artist, &album));
     let data_root = state.data_root.clone();
     let bytes = downloaded.bytes;
-    let player = state.player.clone();
+    let app_bg = app.clone();
     let source_url_saved = url;
-    let saved = tokio::task::spawn_blocking(move || {
-        if !player.still_playing_track(&app_id, &title, &artist, &album) {
+    let saved = tokio::task::spawn_blocking(move || -> Result<CachedCoverData, String> {
+        let st = app_bg.state::<AppState>();
+        let _mutation = st.cover_cache_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        if !request.current(&st, &app_id, &title, &artist, &album) {
             return Err("当前播放曲目已切换".into());
         }
-        write_cached_cover_with_options(
-            &data_root,
-            &cache_id,
-            source_tag,
-            &bytes,
-            true,
-            Some(&source_url_saved),
-            &[],
-        )
+        let saved = write_cached_cover_with_options(
+            &data_root, &cache_id, source_tag, &bytes, true, Some(&source_url_saved), &[],
+        )?;
+        if let Some(legacy) = legacy_id {
+            if let Err(err) = crate::storage::remove_cached_cover(&data_root, &legacy) {
+                eprintln!("Legacy cover binding cleanup: {err}");
+            }
+        }
+        Ok(saved)
     })
     .await
     .map_err(|e| e.to_string())??;

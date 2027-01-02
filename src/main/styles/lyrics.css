@@ -39,8 +39,8 @@
   right: 0;
   top: 0;
   border-radius: 10px;
-  background: rgba(56, 249, 215, 0.075);
-  border: 1px solid rgba(56, 249, 215, 0.24);
+  background: light-dark(rgba(0, 128, 112, .10), rgba(56, 249, 215, 0.075));
+  border: 1px solid light-dark(rgba(0, 128, 112, .36), rgba(56, 249, 215, 0.24));
   pointer-events: none;
   z-index: 0;
   opacity: 0;

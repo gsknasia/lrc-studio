@@ -86,6 +86,7 @@ export default function OverlayApp() {
   const fpsLimitRef = useRef<number>(120);
   const overlayVisibleRef = useRef<boolean>(true);
   const wakeLoopRef = useRef<(() => void) | null>(null);
+  const sweepStageRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     fpsLimitRef.current = settings?.animation_fps_limit ?? 120;
     overlayVisibleRef.current = settings?.overlay.visible ?? true;
@@ -147,30 +148,34 @@ export default function OverlayApp() {
         lastEmittedLineIdx = -2;
       }
 
-      const isVerbatim = curSong?.meta.lyric_type === "verbatim";
-      if (!isVerbatim) {
-        // Line-level songs have NO per-character karaoke sweep — only re-render when the active line changes!
-        const idxNow = findActiveLineIndex(curSong?.lines ?? [], nextDisplay);
-        if (idxNow !== lastEmittedLineIdx || Number.isNaN(lastEmittedPos)) {
-          lastEmittedLineIdx = idxNow;
-          lastEmittedPos = nextDisplay;
-          setDisplayPosMs(nextDisplay);
-        }
-        // Ticks still wake us after a seek, pause or calibration change.
-        const next = curSong?.lines[idxNow + 1];
-        if (c.isPlaying && next) {
-          const wait = next.start_ms - (pos + c.effectiveOffsetMs);
-          lineTimer = window.setTimeout(ensureLoop, Math.min(60_000, Math.max(1, wait)));
-        }
-        return;
-      } else if (nextDisplay !== lastEmittedPos) {
+      const isVerbatim = curSong.meta.lyric_type === "verbatim";
+      const idxNow = findActiveLineIndex(curSong.lines, nextDisplay);
+      if (idxNow !== lastEmittedLineIdx || Number.isNaN(lastEmittedPos)) {
+        lastEmittedLineIdx = idxNow;
         lastEmittedPos = nextDisplay;
         setDisplayPosMs(nextDisplay);
       }
-
-      // Event-driven rAF: stop spinning completely when paused so V8/Chromium can GC & idle!
-      if (c.isPlaying && !document.hidden && overlayVisibleRef.current) {
+      // DOM-only updates between line changes; never reconcile the entire
+      // React overlay at the monitor refresh rate.
+      const selected = idxNow >= 0 ? curSong.lines[idxNow] : null;
+      if (isVerbatim && selected) {
+        for (const el of sweepStageRef.current?.querySelectorAll<HTMLElement>("[data-sweep-start]") ?? []) {
+          const start = Number(el.dataset.sweepStart);
+          const end = Number(el.dataset.sweepEnd);
+          const pct = (computeSweepProgress(start, end, nextDisplay) * 100).toFixed(2) + "%";
+          if (el.style.getPropertyValue("--sweep") !== pct) el.style.setProperty("--sweep", pct);
+        }
+      }
+      if (!c.isPlaying) return;
+      const words = isVerbatim ? selected?.words ?? [] : [];
+      const activeWord = words.some(w => nextDisplay >= w.start_ms && nextDisplay < w.start_ms + w.duration_ms);
+      if (activeWord) {
         rafId = requestAnimationFrame(loop);
+      } else {
+        const nextWord = words.find(w => w.start_ms > nextDisplay)?.start_ms;
+        const nextLine = curSong.lines[idxNow + 1]?.start_ms;
+        const wakeAt = Math.min(nextWord ?? Infinity, nextLine ?? Infinity);
+        if (Number.isFinite(wakeAt)) lineTimer = window.setTimeout(ensureLoop, Math.min(60_000, Math.max(1, wakeAt - nextDisplay)));
       }
     };
 
@@ -337,7 +342,10 @@ export default function OverlayApp() {
   };
 
   const writer = useOffsetWriter(song?.folder_path ?? "", false, err =>
-    setFailure(fmt(t.toastOffsetFailed, { err: String(err) })));
+    setFailure(fmt(t.toastOffsetFailed, { err: String(err) })), undefined, saved =>
+      setSong(current => current?.folder_path === saved.folder_path
+        ? { ...current, meta: { ...current.meta, offset_ms: saved.meta.offset_ms } } : current));
+  writer.value(song?.folder_path ?? "", song?.meta.offset_ms);
   const nudgeOffset = (delta: number) => {
     if (song) writer.add(song.folder_path, song.meta.offset_ms, delta);
   };
@@ -360,11 +368,12 @@ export default function OverlayApp() {
     }
   };
 
+  const renderSweepPos = playbackPosition(clockRef.current, performance.now()) + clockRef.current.effectiveOffsetMs;
   const renderChunk = (chunk: TimedCharChunk, key: string, forceFull: boolean) => {
     const prog = forceFull
       ? 1
       : chunk.isVerbatim
-        ? computeSweepProgress(chunk.startMs, chunk.endMs, displayPosMs)
+        ? computeSweepProgress(chunk.startMs, chunk.endMs, renderSweepPos)
         : activeIdx >= 0
           ? 1
           : 0;
@@ -373,9 +382,12 @@ export default function OverlayApp() {
       <span
         key={key}
         className="karaoke-chunk"
+        data-sweep-start={!forceFull && chunk.isVerbatim ? chunk.startMs : undefined}
+        data-sweep-end={!forceFull && chunk.isVerbatim ? chunk.endMs : undefined}
         style={{
-          backgroundImage: `linear-gradient(90deg, ${overlay.active_color} ${pct}%, ${overlay.inactive_color} ${pct}%)`,
-        }}
+          "--sweep": pct + "%",
+          backgroundImage: `linear-gradient(90deg, ${overlay.active_color} var(--sweep), ${overlay.inactive_color} var(--sweep))`,
+        } as React.CSSProperties}
       >
         {chunk.text}
       </span>
@@ -406,17 +418,15 @@ export default function OverlayApp() {
             <span className="tb-drag" onMouseDown={e => { if (e.button === 0) handleStartDrag(); }}>
               <GripHorizontal size={13} /> {t.overlayDrag}
             </span>
-          ) : (
+          ) : overlay.position_mode === "top_center" ? (
             <button
               className="tb-btn active"
               title={t.overlayUnpinTitle}
               onClick={() => patchOverlay({ position_mode: "custom" })}
             >
-              {overlay.position_mode === "bottom_center"
-                ? t.overlayPinnedBottom
-                : t.overlayPinnedTop}
+              {t.overlayPinnedTop}
             </button>
-          )}
+          ) : null}
           <button
             className={`tb-btn ${overlay.position_mode === "bottom_center" ? "active" : ""}`}
             title={t.overlayPinBottomTitle}
@@ -511,6 +521,7 @@ export default function OverlayApp() {
           <>
             <div
               className="lyric-main-line"
+              ref={sweepStageRef}
               style={
                 {
                   fontSize: `${overlay.font_size}px`,
@@ -548,7 +559,7 @@ export default function OverlayApp() {
                 }
 
                 const rtProg = seg.isVerbatim
-                  ? computeSweepProgress(seg.startMs, seg.endMs, displayPosMs)
+                  ? computeSweepProgress(seg.startMs, seg.endMs, renderSweepPos)
                   : activeIdx >= 0
                     ? 1
                     : 0;
@@ -562,13 +573,16 @@ export default function OverlayApp() {
                     </span>
                     <span
                       className="lyric-rt karaoke-chunk"
+                      data-sweep-start={seg.isVerbatim ? seg.startMs : undefined}
+                      data-sweep-end={seg.isVerbatim ? seg.endMs : undefined}
                       style={{
+                        "--sweep": rtPct + "%",
                         fontSize: `${overlay.ruby_font_size}px`,
                         fontFamily: formatCssFontFamily(
                           overlay.ruby_font_family || overlay.font_family,
                         ),
-                        backgroundImage: `linear-gradient(90deg, ${overlay.active_color} ${rtPct}%, ${overlay.inactive_color} ${rtPct}%)`,
-                      }}
+                        backgroundImage: `linear-gradient(90deg, ${overlay.active_color} var(--sweep), ${overlay.inactive_color} var(--sweep))`,
+                      } as React.CSSProperties}
                     >
                       {seg.reading}
                     </span>

@@ -30,7 +30,7 @@
 **LrcStudio** is a lightweight, open-source Windows desktop lyrics application built with **Rust + Tauri v2 + React**. Connecting natively to **Windows SMTC** (**NetEase Cloud Music, QQ Music, Apple Music**, and other Windows players), it combines three workflows in one app:
 
 1. **Desktop Verbatim Lyrics Overlay** — frameless, click-through, pixel-locked multi-layer alignment with karaoke word sweep, offline Japanese furigana, Korean romanization, and translations.
-2. **Apple Music-Style Viewing Mode** — frameless high-refresh stage (up to **240fps / Native**) with spring-physics scrolling, dynamic album-art ambient blur, and playback/seek controls.
+2. **Apple Music-Style Viewing Mode** — frameless high-refresh stage (up to **400fps / Native**) with spring-physics scrolling, dynamic album-art ambient blur, and playback/seek controls.
 3. **Local AI-Friendly Lyrics Studio** — crash-safe 5-digit plain-text song folders with live hot-reload, offline ruby/romaji annotation, encrypted 3-file `.qrc` import, and dual-source HD cover search & caching.
 
 ---
@@ -47,7 +47,7 @@
 - **Spring-Physics & Karaoke Sweep**: One-click switch from the top-right button into a frameless horizontal stage with `dt`-independent critically damped spring scrolling, synchronized word + `<rt>` sweep, soft bokeh blur (clears on hover or click-to-peek), and natural dimmed intro transitions.
 - **Decoupled Controls, Lyrics Toggle & Responsive Stage**: Auto-hiding translucent top-right toolbar with its own **Furigana / Romaji / Translation** toggles independent from the Desktop Overlay, plus a one-click **Show / Hide Lyrics** toggle. Hiding lyrics or playing a track marked **No Lyrics / Instrumental** smoothly centers the album cover, metadata, and progress bar; large/fullscreen (2K/4K) windows automatically scale up artwork and typography while preserving compact window balance.
 - **SMTC Playback & Seek**: Built-in previous / play-pause / next controls where supported; click the progress bar or any synced lyric to seek, or drag to preview time before releasing (optional experimental **Force SMTC Seek** in Settings for players that do not advertise seek support).
-- **Fluid Liquid Backdrop, High-Refresh & Low Memory**: Native `1.0` scale with independent **Main Lyric scale (`70%–160%` / `Ctrl + Wheel`)** and **Translation size**; **`30 / 60 / 90 / 120 / 240 / Native`** FPS cap; 3 selectable ambient motion styles (**Calm / Lively / Reactive**) composited onto a lightweight `256×256` canvas from pre-baked `128×128` feathered artwork layers with flash-free cover & backdrop crossfades; viewport layer culling, and WebView2 suspension (`TrySuspend`) + working-set trimming when minimized to tray.
+- **Fluid Liquid Backdrop, High-Refresh & Low Memory**: Native `1.0` scale with independent **Main Lyric scale (`70%–160%` / `Ctrl + Wheel`)** and **Translation size**; **`30–400 FPS / Native`** FPS cap; 3 selectable ambient motion styles (**Calm / Lively / Reactive**) composited onto a lightweight `256×256` canvas from pre-baked `128×128` feathered artwork layers with flash-free cover & backdrop crossfades; viewport layer culling, and WebView2 suspension (`TrySuspend`) + working-set trimming when minimized to tray.
 
 ### 3. Multi-Source Lyrics, Dual-Source HD Covers & Local Cache
 - **Strict Anti-Mismatch Auto-Fetching**: Verifies artist identity (preventing short ASCII substring and guest-only false matches), recording version/remix compatibility, and duration bounds (`≤ 15 s`, or `≤ 8 s` across differing albums), while supporting NetEase multi-language aliases and Apple Music cross-region title resolution (`Show` → `唱`, `Spinning Globe` → `地球儀`).
@@ -122,7 +122,7 @@ Choose either package from [GitHub Releases](https://github.com/gsknasia/lrc-stu
 
 ### Prerequisites
 - **OS**: Windows 10 / 11 (64-bit)
-- **Node.js**: v20+ (v18+ supported)
+- **Node.js**: v22+
 - **Rust**: Stable toolchain (1.80+)
 - **C/C++ Build Tools**: Visual Studio Build Tools ("Desktop development with C++") for `x86_64-pc-windows-msvc` (recommended), or `x86_64-pc-windows-gnu` with a C compiler / Zig.
 

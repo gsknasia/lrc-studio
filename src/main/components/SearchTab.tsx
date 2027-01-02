@@ -129,7 +129,6 @@ export const SearchTab: React.FC<SearchTabProps> = ({
 
   useEffect(() => {
     if (!lightbox || lightboxClosing) return;
-    lightboxCloseBtnRef.current?.focus();
     const img = lightboxImgRef.current;
     if (img && img.complete && img.naturalWidth > 0 && !lightbox.loaded) {
       const w = img.naturalWidth;

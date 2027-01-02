@@ -47,6 +47,7 @@ fn valid_image_path_ext(path: &str) -> bool {
 // Some CDN responses are displayable in WebView2 but cannot be read by canvas.
 // Only accept the two catalog thumbnail formats, never arbitrary image URLs.
 fn sample_url(raw: &str) -> Option<reqwest::Url> {
+    if raw.len() > 2048 { return None; }
     let url = reqwest::Url::parse(raw).ok()?;
     if url.scheme() != "https"
         || url.port().is_some()
@@ -75,7 +76,7 @@ fn sample_url(raw: &str) -> Option<reqwest::Url> {
         }
         let mut saw_param = false;
         for (k, v) in url.query_pairs() {
-            if k == "param" {
+            if k.eq_ignore_ascii_case("param") {
                 if v != "64y64" {
                     return None;
                 }
@@ -94,7 +95,7 @@ fn netease_variant(base: &reqwest::Url, size: Option<u32>) -> Option<reqwest::Ur
     let _ = url.set_scheme("https");
     let kept: Vec<(String, String)> = url
         .query_pairs()
-        .filter(|(k, _)| k != "param")
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("param"))
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     url.set_query(None);
@@ -113,6 +114,7 @@ fn netease_variant(base: &reqwest::Url, size: Option<u32>) -> Option<reqwest::Ur
 /// Validates a catalog cover URL against strict NetEase / QQ CDN allowlists and expands it
 /// into a descending-resolution variant ladder.
 pub(super) fn allowed_cover_variants(raw: &str) -> Option<(&'static str, Vec<reqwest::Url>)> {
+    if raw.len() > 2048 { return None; }
     let url = reqwest::Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "https" | "http")
         || url.port().is_some()

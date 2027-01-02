@@ -146,20 +146,18 @@ pub async fn apply_search_candidate(
             ));
         }
     }
+    let original_dir = state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir.clone();
     let current = || {
-        state.track_generation.load(Ordering::SeqCst) == generation
-            && (!bind_to_current_track
-                || state.player.still_playing_track(
-                    &snap.app_id,
-                    &snap.title,
-                    &snap.artist,
-                    &snap.album,
-                ))
+        state.settings.lock().unwrap_or_else(|e| e.into_inner()).lyrics_dir == original_dir
+            && (!bind_to_current_track || (state.track_generation.load(Ordering::SeqCst) == generation
+                && state.player.still_playing_track(&snap.app_id, &snap.title, &snap.artist, &snap.album)))
     };
     if !current() {
         return Err("Track changed".into());
     }
-    let mut fetched = sources::fetch_candidate(&state.http, &candidate).await?;
+    let mut fetched = crate::commands::wait_while_current(
+        sources::fetch_candidate(&state.http, &candidate), &current
+    ).await.ok_or("Track or library changed")??;
     if classify_lyric_quality(&fetched.lines, fetched.lyric_type.clone())
         == LyricQualityIssue::Empty
     {
@@ -251,20 +249,14 @@ pub async fn apply_search_candidate(
     let loaded = tokio::task::spawn_blocking(move || -> Result<LoadedSong, String> {
         let st = app_bg.state::<AppState>();
         let bg_current = || {
-            st.track_generation.load(Ordering::SeqCst) == generation
-                && st
+            st
                     .settings
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .lyrics_dir
                     == expected_lyrics_dir
-                && (!bind_to_current_track
-                    || st.player.still_playing_track(
-                        &snap_app_id,
-                        &snap_title,
-                        &snap_artist,
-                        &snap_album,
-                    ))
+                && (!bind_to_current_track || (st.track_generation.load(Ordering::SeqCst) == generation
+                    && st.player.still_playing_track(&snap_app_id, &snap_title, &snap_artist, &snap_album)))
         };
         if !bg_current() {
             return Err("Track changed".into());
@@ -288,18 +280,17 @@ pub async fn apply_search_candidate(
     .await
     .map_err(|e| e.to_string())??;
     refresh_library(&app);
-    if !current() {
-        return Err("Track changed".into());
-    }
-    if bind_to_current_track || !snap.connected {
-        publish_selection(
+    if current() && state.track_generation.load(Ordering::SeqCst) == generation
+        && (bind_to_current_track || (!snap.connected && !state.player.snapshot_light().connected)) {
+        // Persistence already succeeded. A concurrent switch only suppresses publication.
+        let _ = publish_selection(
             &app,
             &state,
             generation,
             "ready",
             Some(loaded.clone()),
             true,
-        )?;
+        );
     }
     Ok(loaded)
 }

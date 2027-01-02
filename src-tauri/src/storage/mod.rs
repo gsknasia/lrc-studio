@@ -72,7 +72,7 @@ mod tests {
         fs::create_dir_all(&f1).unwrap();
         fs::write(
             f1.join(LYRIC_FILE),
-            "[00:01.00]沈むように溶けてゆくように\n",
+            "[ti:]\n[ar:]\n[00:01.00]test\n",
         )
         .unwrap();
 

@@ -209,6 +209,7 @@ export function useLyricStage({
     let lastDrawNow = 0;
     let lastTimeTextSec = -1;
     let lastBackdrop = -Infinity;
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
     let lastProgress = -1;
     const updateSweep = (index: number, status: number, position: number) => {
       const items = sweepElsRef.current[index];
@@ -282,7 +283,7 @@ export function useLyricStage({
       const posMs = rawPos + c.effectiveOffsetMs;
 
       // Update ambient liquid mesh backdrop & progress bar even in no-lyrics / empty mode
-      if (c.isPlaying && bgCanvasRef.current && now - lastBackdrop >= 1000 / 30 - 0.5) {
+      if (!reducedMotion.matches && c.isPlaying && bgCanvasRef.current && now - lastBackdrop >= 1000 / 30 - 0.5) {
         lastBackdrop = now;
         const motion = backdropMotionRef.current;
         if (motion === "calm") {
@@ -428,7 +429,7 @@ export function useLyricStage({
               ? 0
               : Math.min(4.6, dist === 1 ? 1.6 : dist === 2 ? 3.0 : 4.4);
 
-          if (isFirstFrame || i < visStart - 1 || i > visEnd + 1) {
+          if (reducedMotion.matches || isFirstFrame || i < visStart - 1 || i > visEnd + 1) {
             sp.y = targetY;
             sp.vy = 0;
             sp.scale = targetScale;

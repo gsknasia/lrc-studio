@@ -111,7 +111,7 @@ export default function App() {
   });
 
   const {
-    player, playingSong, setEditingSong,
+    player, playingSong, setPlayingSong, setEditingSong,
     manualPlayingOverride, setManualPlayingOverride, selectionId, localSongs,
     setLocalSongs, fetchStatus, displayPosMs, setDisplayPosMs, clockRef, song,
     isDetachedEditing, canReturnToPlaying, playingSongRef, viewingWakeRef,
@@ -126,7 +126,7 @@ export default function App() {
     displayedGlobalOffset, resettingLibrary, resetLibrary, handleOffsetChange,
     handlePlayerGlobalOffsetChange,
   } = useCalibration({
-    settings, t, player, playingSong, setEditingSong,
+    settings, t, player, playingSong, setSettings, setPlayingSong, setEditingSong,
     setLocalSongs, showToast,
   });
 

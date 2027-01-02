@@ -193,6 +193,8 @@ pub struct AppState {
     pub settings_update: Mutex<()>,
     pub calibration: Arc<Mutex<()>>,
     pub track_generation: AtomicU64,
+    pub cover_cache_epoch: AtomicU64,
+    pub cover_cache_mutation: Mutex<()>,
     pub cover_probe_generation: tokio::sync::watch::Sender<u64>,
     pub last_internal_write_at: Mutex<Instant>,
     pub main_zoom_override: Mutex<Option<f64>>,
@@ -256,22 +258,22 @@ pub(crate) fn reload_after_edit(
     folder: &Path,
 ) -> Result<LoadedSong, String> {
     mark_internal_write(state);
-    let reloaded = load_song_from_folder(folder)?;
-    let changed = {
+    let mut reloaded = load_song_from_folder(folder)?;
+    for _ in 0..4 {
+        let seq = state.song_broadcast.seq.load(std::sync::atomic::Ordering::SeqCst);
+        let generation = state.track_generation.load(std::sync::atomic::Ordering::SeqCst);
+        reloaded = load_song_from_folder(folder)?;
         let mut live = state.current_song.lock().unwrap_or_else(|e| e.into_inner());
-        if live.as_ref().is_some_and(|s| s.folder_path == reloaded.folder_path) {
-            *live = Some(reloaded.clone());
-            state
-                .song_broadcast
-                .seq
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            true
-        } else {
-            false
+        if !live.as_ref().is_some_and(|s| s.folder_path == reloaded.folder_path) { break; }
+        if state.song_broadcast.seq.load(std::sync::atomic::Ordering::SeqCst) != seq
+            || state.track_generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            continue;
         }
-    };
-    if changed {
+        *live = Some(reloaded.clone());
+        state.song_broadcast.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(live);
         state.song_broadcast.notify.notify_one();
+        break;
     }
     refresh_library(app);
     Ok(reloaded)
@@ -406,6 +408,20 @@ pub fn start_settings_applier(app: AppHandle) {
                 if effects.reconcile_shortcut {
                     if let Err(err) = apply_global_shortcut(&app, saved.global_shortcut_enabled) {
                         eprintln!("Global shortcut reconcile failed: {err}");
+                        if saved.global_shortcut_enabled {
+                            let _serialize = state.settings_update.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut live = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            if live.revision == saved.revision && live.global_shortcut_enabled {
+                                live.global_shortcut_enabled = false;
+                                if let Err(save_err) = crate::storage::save_settings(&state.data_root, &live) {
+                                    eprintln!("Shortcut rollback persistence failed: {save_err}");
+                                }
+                                commit_settings_revision(&state, &mut live, PendingSettingsEffects {
+                                    emit_ui: true, ..Default::default()
+                                });
+                                notify_settings_applier(&state);
+                            }
+                        }
                     }
                 }
                 if effects.apply_full {

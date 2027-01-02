@@ -61,7 +61,7 @@ export function useLyricsImport({
     const activeArtist = player?.connected ? player.artist : "";
     const title =
       importTitle.trim() || activeTitle || t.manualImportDefaultTitle;
-    const artist = importArtist.trim() || activeArtist || "";
+    const artist = importArtist.trim() || (title.trim().toLocaleLowerCase() === activeTitle.trim().toLocaleLowerCase() ? activeArtist : "");
     const request = ++selectionId.current;
     importing.current = true;
     setImportBusy(true);
@@ -92,6 +92,8 @@ export function useLyricsImport({
       setImportRoma("");
       setImportTrans("");
       setImportSlot("lyric");
+      setImportTitleRaw(activeTitle);
+      setImportArtistRaw(activeArtist);
       titleEditedManually.current = false;
       artistEditedManually.current = false;
       setEditingSong(null);
@@ -103,7 +105,7 @@ export function useLyricsImport({
         showToast(t.toastImported);
       }
     } catch (e) {
-      showToast(fmt(t.toastImportFailed, { err: String(e) }));
+      if (request === selectionId.current) showToast(fmt(t.toastImportFailed, { err: String(e) }));
     } finally {
       importing.current = false;
       setImportBusy(false);
@@ -189,6 +191,7 @@ export function useLyricsImport({
 
         if (!titleEditedManually.current && !fileInferredTitle && metaTitle) {
           nextTitle = metaTitle;
+          if (!metaArtist && !artistEditedManually.current && !fileInferredArtist) nextArtist = "";
           fileInferredTitle = true;
         }
         if (!artistEditedManually.current && !fileInferredArtist && metaArtist) {
@@ -228,7 +231,7 @@ export function useLyricsImport({
     const activeTitle = player?.connected ? player.title : "";
     const activeArtist = player?.connected ? player.artist : "";
     const title = (importTitle.trim() || activeTitle || "").trim();
-    const artist = (importArtist.trim() || activeArtist || "").trim();
+    const artist = (importArtist.trim() || (title.toLocaleLowerCase() === activeTitle.trim().toLocaleLowerCase() ? activeArtist : "")).trim();
     if (!title || importing.current) return;
     importing.current = true;
     setImportBusy(true);

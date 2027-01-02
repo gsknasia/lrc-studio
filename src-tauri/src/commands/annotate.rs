@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::annotator::korean::{contains_hangul, hangul_to_romaji};
 use crate::annotator::romaji::contains_kanji;
@@ -16,7 +16,7 @@ use crate::commands::{
 use crate::model::{LoadedSong, RubySpan, RubyValidationStatus};
 use crate::storage::{
     export_ai_translation_template, load_custom_readings, load_song_from_folder, read_optional,
-    save_roma_file, save_ruby_and_roma_files, save_single_line_ruby_file, upsert_custom_reading,
+    save_roma_file, save_ruby_and_roma_files, upsert_custom_reading,
     LYRIC_FILE,
 };
 
@@ -153,12 +153,8 @@ pub async fn regenerate_single_line_ruby(
     );
     let folder = verify_folder_within_library(&lyrics_dir, &target_folder)?;
     let song = load_song_from_folder(&folder)?;
-    let line_text = song
-        .lines
-        .get(line_index)
-        .ok_or_else(|| "行号越界".to_string())?
-        .text
-        .clone();
+    let original_line = song.lines.get(line_index).ok_or("行号越界")?.clone();
+    let line_text = original_line.text.clone();
     let custom_readings = load_custom_readings(&lyrics_dir);
 
     let line_for_worker = line_text.clone();
@@ -174,24 +170,20 @@ pub async fn regenerate_single_line_ruby(
             .lyrics_dir,
     );
     let folder = verify_folder_within_library(&live_dir, &folder)?;
-    let mut fresh = load_song_from_folder(&folder)?;
-    let line = fresh
-        .lines
-        .get_mut(line_index)
-        .ok_or_else(|| "行号越界".to_string())?;
-    if line.text != line_text {
-        return Err("原歌词行已变更，请重试单行修复".to_string());
-    }
-    line.rubies = rubies;
-    line.ruby_status = if line.rubies.is_empty() {
-        RubyValidationStatus::None
-    } else {
-        RubyValidationStatus::Verified
-    };
-
-    mark_internal_write(&state);
-    save_single_line_ruby_file(&folder, &fresh.lines, line_index)?;
-    reload_after_edit(&app, &state, &folder)
+    let app_bg = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        mark_internal_write(&st);
+        crate::storage::edit_single_line_ruby(&folder, line_index, |line| {
+            if line.text != line_text || line.rubies != original_line.rubies || line.ruby_status != original_line.ruby_status {
+                return Err("原歌词或注音已变更，请重试单行修复".into());
+            }
+            line.rubies = rubies;
+            line.ruby_status = if line.rubies.is_empty() { RubyValidationStatus::None } else { RubyValidationStatus::Verified };
+            Ok(())
+        })?;
+        reload_after_edit(&app_bg, &st, &folder)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -311,42 +303,27 @@ pub fn update_ruby_span(
         return Err("注音读音不能包含 {、}、| 或换行符".to_string());
     }
 
-    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let lyrics_dir = PathBuf::from(&settings.lyrics_dir);
-    let (mut song, folder) = load_target_song(&state, folder_path.as_deref())?;
-
-    let line = song
-        .lines
-        .get_mut(line_index)
-        .ok_or_else(|| "行号越界".to_string())?;
-
-    let chars: Vec<char> = line.text.chars().collect();
-    if char_start >= char_end || char_end > chars.len() {
-        return Err("注音字符索引越界".to_string());
-    }
-    let base: String = chars[char_start..char_end].iter().collect();
-    if contains_ruby_syntax_chars(&base) {
-        return Err("所选歌词片段包含无法注音的特殊符号 {、}、| 或换行符".to_string());
-    }
-
-    // Remove overlapping spans in this range
-    line.rubies
-        .retain(|r| r.char_end <= char_start || r.char_start >= char_end);
-
-    if !trimmed_reading.is_empty() {
-        line.rubies.push(RubySpan {
-            char_start,
-            char_end,
-            base: base.clone(),
-            reading: trimmed_reading.to_string(),
-        });
-        line.rubies.sort_by_key(|r| r.char_start);
-    }
-
+    let (_, folder) = load_target_song(&state, folder_path.as_deref())?;
+    let lyrics_dir = folder.parent().ok_or("Invalid lyrics directory")?;
     mark_internal_write(&state);
-    save_single_line_ruby_file(&folder, &song.lines, line_index)?;
+    let base = crate::storage::edit_single_line_ruby(&folder, line_index, |line| {
+        let chars: Vec<char> = line.text.chars().collect();
+        if char_start >= char_end || char_end > chars.len() { return Err("注音字符索引越界".into()); }
+        let base: String = chars[char_start..char_end].iter().collect();
+        if contains_ruby_syntax_chars(&base) { return Err("所选歌词片段包含特殊符号".into()); }
+        line.rubies.retain(|r| r.char_end <= char_start || r.char_start >= char_end);
+        if !trimmed_reading.is_empty() {
+            line.rubies.push(RubySpan { char_start, char_end, base: base.clone(), reading: trimmed_reading.to_string() });
+            line.rubies.sort_by_key(|r| r.char_start);
+        }
+        Ok(base)
+    })?;
     if !trimmed_reading.is_empty() && save_to_global_dict {
-        upsert_custom_reading(&lyrics_dir, &base, trimmed_reading)?;
+        if let Err(err) = upsert_custom_reading(lyrics_dir, &base, trimmed_reading) {
+            // The lyric edit is already durable; reload it even if the dictionary failed.
+            let _ = reload_after_edit(&app, &state, &folder);
+            return Err(format!("注音已保存，但词典更新失败: {err}"));
+        }
     }
     reload_after_edit(&app, &state, &folder)
 }

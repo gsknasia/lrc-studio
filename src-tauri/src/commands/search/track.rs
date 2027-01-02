@@ -143,7 +143,7 @@ pub async fn handle_track_changed(
                 ) == title_norm
                 && crate::matching::artist::same_artist(&artist, &fetched.artist)
             {
-                if let Some(url) = fetched.cover_url.as_deref().filter(|url| !url.is_empty()) {
+                if let Some(url) = fetched.cover_url.as_deref().and_then(crate::sources::safe_cover_url) {
                     emit_main(
                         app,
                         "auto-cover",

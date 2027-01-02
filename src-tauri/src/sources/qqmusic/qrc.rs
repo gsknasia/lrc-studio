@@ -56,7 +56,7 @@ pub fn extract_qrc_meta_tags(content: &str) -> (Option<String>, Option<String>, 
     (ti, ar, al)
 }
 
-fn unescape_xml(s: &str) -> String {
+pub(super) fn unescape_xml(s: &str) -> String {
     s.replace("&apos;", "'")
         .replace("&quot;", "\"")
         .replace("&#34;", "\"")

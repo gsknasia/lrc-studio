@@ -89,7 +89,18 @@ pub(crate) fn primary_title_conflict(a: &str, b: &str) -> bool {
     };
     let ap = pair(a);
     let bp = pair(b);
-    !ap.1.is_empty() && ap.1 == bp.1 && !title_pairs_match(&ap, &bp)
+    if ap.1.is_empty() || ap.1 != bp.1 || ap.0 == bp.0 { return false; }
+    let allowed_translation = |s: &str, other: &str| {
+        super::normalize::search_translation_base(&clean_title_for_search(s))
+            .is_some_and(|base| normalize_key(&base) == normalize_key(&clean_title_for_search(other)))
+    };
+    if allowed_translation(a, b) || allowed_translation(b, a) { return false; }
+    // Remaster compatibility is decided by the duration-aware version gate.
+    let remaster = |s: &str| s.to_ascii_lowercase().contains("remaster");
+    if (remaster(a) || remaster(b)) && (ap.0 == ap.1 || bp.0 == bp.1) {
+        return !title_pairs_match(&ap, &bp);
+    }
+    true
 }
 
 fn with_title_feat(artist: &str, title: &str) -> Option<String> {
@@ -108,13 +119,16 @@ fn same_recording(a: &SearchCandidate, b: &SearchCandidate) -> bool {
     let b_pairs = candidate_title_pairs(b);
     // A shared alias cannot undo an explicit conflict between primary titles.
     if let (Some(ap), Some(bp)) = (a_pairs.first(), b_pairs.first()) {
-        if !ap.1.is_empty() && ap.1 == bp.1 && !title_pairs_match(ap, bp) {
+        if !ap.1.is_empty() && ap.1 == bp.1 && primary_title_conflict(&a.title, &b.title) {
             return false;
         }
     }
     let title_match = a_pairs
         .iter()
         .any(|ap| b_pairs.iter().any(|bp| title_pairs_match(ap, bp)));
+    if !super::artist::explicit_guests_agree(&a.artist, &a.title, &b.artist, &b.title) {
+        return false;
+    }
     let artist_match =
         same_artist_with_aliases(&a.artist, &a.artist_aliases, &b.artist, &b.artist_aliases)
             || with_title_feat(&a.artist, &a.title).is_some_and(|af| {
@@ -125,9 +139,8 @@ fn same_recording(a: &SearchCandidate, b: &SearchCandidate) -> bool {
             });
     title_match
         && artist_match
-        && (a.duration_ms == 0
-            || b.duration_ms == 0
-            || a.duration_ms.abs_diff(b.duration_ms) <= 3500)
+        && ((a.duration_ms == 0 && b.duration_ms == 0)
+            || (a.duration_ms > 0 && b.duration_ms > 0 && a.duration_ms.abs_diff(b.duration_ms) <= 3500))
 }
 
 /// Input is score-sorted. Only fetch and merge translations within the winning recording.

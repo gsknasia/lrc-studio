@@ -109,8 +109,8 @@ pub(crate) fn contains_at_word_boundary(haystack_raw: &str, needle_raw: &str) ->
 pub fn title_similarity(expected_title: &str, cand_title: &str) -> f64 {
     let et_clean_raw = clean_title_for_search(expected_title);
     let ct_clean_raw = clean_title_for_search(cand_title);
-    let et_noparen_raw = strip_trailing_paren(&et_clean_raw);
-    let ct_noparen_raw = strip_trailing_paren(&ct_clean_raw);
+    let et_noparen_raw = search_translation_base(&et_clean_raw).unwrap_or_else(|| et_clean_raw.clone());
+    let ct_noparen_raw = search_translation_base(&ct_clean_raw).unwrap_or_else(|| ct_clean_raw.clone());
 
     let et_raw = normalize_key(expected_title);
     let ct_raw = normalize_key(cand_title);
@@ -171,7 +171,10 @@ pub fn title_similarity(expected_title: &str, cand_title: &str) -> f64 {
                 min_l >= 3
             };
             if min_l >= 3 && ratio >= 0.45 && boundary_ok {
-                best = best.max(0.75 + 0.2 * ratio);
+                let separator = [" - ", " – ", " — ", " / ", " ~ ", " ～ ", " : "]
+                    .iter().any(|sep| longer_raw.split(sep).any(|part| normalize_key(part) == *shorter));
+                // A plain containment is usually a different title, not a subtitle.
+                best = best.max(if separator { 0.75 + 0.2 * ratio } else { ordered_title_similarity(a, b).min(0.59) });
                 continue;
             }
         }

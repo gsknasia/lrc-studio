@@ -6,6 +6,7 @@ pub use qrc::{
     sanitize_qq_qrc_text,
 };
 pub use search::{search, search_manual};
+pub(crate) use search::search_fallback;
 pub(crate) use search::{
     search_album_cover_and_hits_via_smartbox, search_album_covers_via_smartbox, SmartboxAlbumHit,
 };
@@ -42,10 +43,14 @@ pub async fn fetch_lyrics(
     };
 
     let mut plain_fallback: Option<FetchedLyrics> = None;
+    let mut failures = Vec::<String>::new();
+    let mut capture = |result: Result<FetchedLyrics, String>| {
+        result.map_err(|err| { failures.push(err.clone()); err })
+    };
 
     // 1. Primary: musicu.fcg GetPlayLyricInfo (returns encrypted QRC verbatim + trans + roma)
     if let Ok(fetched) =
-        fetch_via_musicu(client, song_id, &song_mid, title, artist, album, duration_ms).await
+        capture(fetch_via_musicu(client, song_id, &song_mid, title, artist, album, duration_ms).await)
     {
         if !fetched.lines.is_empty() {
             if has_valid_timeline(&fetched.lines) && fetched.lyric_type != LyricType::Plain {
@@ -58,7 +63,7 @@ pub async fn fetch_lyrics(
     // 2. Fallback: classic lyric_download.fcg (encrypted QRC XML)
     if song_id > 0 {
         if let Ok(mut fetched) =
-            fetch_via_lyric_download(client, song_id, title, artist, album, duration_ms).await
+            capture(fetch_via_lyric_download(client, song_id, title, artist, album, duration_ms).await)
         {
             if !fetched.lines.is_empty() {
                 fetched.source_id = source_id.to_string();
@@ -75,7 +80,7 @@ pub async fn fetch_lyrics(
     // 3. Final QQ fallback: fcg_query_lyric_new.fcg (base64 standard LRC + trans)
     if !song_mid.is_empty() {
         if let Ok(mut fetched) =
-            fetch_via_fcg_lrc(client, &song_mid, title, artist, album, duration_ms).await
+            capture(fetch_via_fcg_lrc(client, &song_mid, title, artist, album, duration_ms).await)
         {
             if !fetched.lines.is_empty() {
                 fetched.source_id = source_id.to_string();
@@ -93,6 +98,12 @@ pub async fn fetch_lyrics(
         return Ok(fetched);
     }
 
+    if let Some(err) = failures.iter().find(|e| super::classify_provider_error(e) == super::FetchFailureKind::RateLimited) {
+        return Err(err.clone());
+    }
+    if let Some(err) = failures.iter().find(|e| super::classify_provider_error(e) == super::FetchFailureKind::NetworkError) {
+        return Err(err.clone());
+    }
     Err("QQ音乐未返回有效歌词".to_string())
 }
 
@@ -238,8 +249,8 @@ async fn fetch_via_fcg_lrc(
     let lrc_b64 = val.get("lyric").and_then(|v| v.as_str()).unwrap_or("");
     let trans_b64 = val.get("trans").and_then(|v| v.as_str()).unwrap_or("");
 
-    let lrc = decode_base64_utf8(lrc_b64).unwrap_or_default();
-    let trans = decode_base64_utf8(trans_b64).unwrap_or_default();
+    let lrc = qrc::unescape_xml(&decode_base64_utf8(lrc_b64).unwrap_or_default());
+    let trans = qrc::unescape_xml(&decode_base64_utf8(trans_b64).unwrap_or_default());
 
     build_qq_lyrics(
         song_mid,
@@ -344,14 +355,14 @@ pub(super) fn build_qq_lyrics(
     // Merge translation
     if !trans_text.trim().is_empty() {
         let trans_content = extract_qrc_lyric_content(trans_text);
-        let trans_pairs = if looks_like_qrc(&trans_content) {
+        let trans_pairs = (|| -> Result<Vec<(u64, String)>, String> { Ok(if looks_like_qrc(&trans_content) {
             parse_qrc_content_checked(&trans_content)?
                 .into_iter()
                 .map(|l| (l.start_ms, l.text))
                 .collect::<Vec<_>>()
         } else {
             parse_companion_lrc_checked(&trans_content)?
-        };
+        }) })().unwrap_or_else(|err| { eprintln!("Ignoring invalid QQ companion: {err}"); Vec::new() });
         let trans_pairs = map_companion_pairs_offset(trans_pairs, extract_lrc_offset_ms(&trans_content), offset_ms);
         let filtered: Vec<(u64, String)> = trans_pairs
             .into_iter()
@@ -364,14 +375,14 @@ pub(super) fn build_qq_lyrics(
     // Merge official romaji/transliteration
     if !roma_text.trim().is_empty() {
         let roma_content = extract_qrc_lyric_content(roma_text);
-        let roma_pairs = if looks_like_qrc(&roma_content) {
+        let roma_pairs = (|| -> Result<Vec<(u64, String)>, String> { Ok(if looks_like_qrc(&roma_content) {
             parse_qrc_content_checked(&roma_content)?
                 .into_iter()
                 .map(|l| (l.start_ms, l.text.trim().to_string()))
                 .collect::<Vec<_>>()
         } else {
             parse_companion_lrc_checked(&roma_content)?
-        };
+        }) })().unwrap_or_else(|err| { eprintln!("Ignoring invalid QQ companion: {err}"); Vec::new() });
         let roma_pairs = map_companion_pairs_offset(roma_pairs, extract_lrc_offset_ms(&roma_content), offset_ms);
         let filtered: Vec<(u64, String)> = roma_pairs
             .into_iter()

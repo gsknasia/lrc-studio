@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef, useLayoutEffect } from "react";
 
 import { fmt, type Messages } from "../../shared/i18n";
 import type { EditingRubyState } from "./LyricsTab";
@@ -18,8 +18,21 @@ export const RubyEditModal: React.FC<RubyEditModalProps> = ({
   onSave,
   t,
 }) => {
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const backdropDown = useRef(false);
+  useLayoutEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    modalRef.current?.querySelector<HTMLInputElement>(".input")?.focus();
+    return () => { if (previous?.isConnected) previous.focus(); };
+  }, []);
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Tab" && modalRef.current) {
+        const focusable = Array.from(modalRef.current.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled)"));
+        const first = focusable[0], last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+      }
       if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
         onClose();
       }
@@ -29,8 +42,10 @@ export const RubyEditModal: React.FC<RubyEditModalProps> = ({
   }, [onClose]);
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop"
+      onMouseDown={e => { backdropDown.current = e.target === e.currentTarget; }}
+      onClick={e => { if (backdropDown.current && e.target === e.currentTarget) onClose(); backdropDown.current = false; }}>
+      <div className="modal" role="dialog" aria-modal="true" aria-label={t.rubyModalTitle} ref={modalRef} onClick={(e) => e.stopPropagation()}>
         <h3 style={{ fontSize: 15 }}>{t.rubyModalTitle}</h3>
         <div style={{ fontSize: 13, color: "var(--muted)" }}>
           {t.rubyModalBase}
@@ -48,7 +63,6 @@ export const RubyEditModal: React.FC<RubyEditModalProps> = ({
           <label>{t.rubyModalInputLabel}</label>
           <input
             className="input"
-            autoFocus
             value={editingRuby.newReading}
             onChange={(e) =>
               onChange({ ...editingRuby, newReading: e.target.value })

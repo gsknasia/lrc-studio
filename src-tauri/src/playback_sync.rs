@@ -25,6 +25,8 @@ pub fn start(tick_handle: tauri::AppHandle) {
         let mut last_overlay_visible = true;
         let mut pending_track: Option<(crate::player::RecordingKey, Instant)> = None;
         let mut prev_track_duration_ms: u64 = 0;
+        let mut prev_actual_key = crate::player::RecordingKey::default();
+        let mut was_connected = false;
 
         loop {
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -38,6 +40,8 @@ pub fn start(tick_handle: tauri::AppHandle) {
             let state = tick_handle.state::<AppState>();
             commands::flush_geometry_if_due(&tick_handle);
             let snap = state.player.snapshot_light();
+            if was_connected && !snap.connected { state.track_generation.fetch_add(1, Ordering::SeqCst); }
+            was_connected = snap.connected;
             let active_player_key = model::detect_player_key(&snap.app_id).to_string();
             let global_off = state
                 .settings
@@ -186,12 +190,13 @@ pub fn start(tick_handle: tauri::AppHandle) {
                                 let raw_d = snap.duration_ms;
                                 // If SMTC still reports the previous track's stale duration, pass 0
                                 // so scoring won't falsely penalize the new song!
-                                let safe_d = if !dur_settled && raw_d == prev_track_duration_ms {
+                                let safe_d = if !dur_settled && raw_d == prev_track_duration_ms && track_key != prev_actual_key {
                                     0
                                 } else {
                                     prev_track_duration_ms = raw_d;
                                     raw_d
                                 };
+                                prev_actual_key = track_key.clone();
                                 let gen = {
                                     let mut last = state.last_loaded_track_key
                                         .lock().unwrap_or_else(|e| e.into_inner());

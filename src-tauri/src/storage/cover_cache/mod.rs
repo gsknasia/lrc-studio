@@ -212,7 +212,7 @@ fn read_blob_locked(dir: &Path, entry: &CoverIndexEntry) -> Result<CachedCoverDa
         }
         Err(_) => return Err(BlobReadError::TransientIo),
     };
-    if ensure_regular(&path).is_err() {
+    if super::transaction::linked(&path, &meta) {
         return Err(BlobReadError::MissingOrCorrupt);
     }
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_COVER_BYTES as u64 {
@@ -221,7 +221,7 @@ fn read_blob_locked(dir: &Path, entry: &CoverIndexEntry) -> Result<CachedCoverDa
     }
     let bytes = match read_bounded(&path, MAX_COVER_BYTES) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => {
             return Err(BlobReadError::MissingOrCorrupt);
         }
         Err(_) => return Err(BlobReadError::TransientIo),
@@ -262,34 +262,38 @@ fn gc_blob_if_unreferenced_locked(
     }
 }
 
-pub fn read_cached_cover(data_root: &Path, id: &str) -> Option<CachedCoverData> {
-    if !is_valid_cache_id(id) {
-        return None;
-    }
+pub fn read_cached_covers(data_root: &Path, ids: &[&str]) -> Result<Option<CachedCoverData>, String> {
     let dir = covers_cache_dir(data_root);
     let _guard = COVER_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !safe_cover_cache_hierarchy(data_root) {
-        return None;
+    for path in [data_root.to_path_buf(), data_root.join("cache"), dir.clone()] {
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Ok(md) if md.is_dir() && !super::transaction::linked(&path, &md) => {},
+            _ => return Err("Unsafe or unavailable cover cache directory".into()),
+        }
     }
-    let Ok(mut index) = load_index_locked(&dir) else {
-        return None;
-    };
-    if let Some(entry) = index.get(id).cloned() {
-        match read_blob_locked(&dir, &entry) {
-            Ok(data) => return Some(data),
-            Err(BlobReadError::TransientIo) => return None,
-            Err(BlobReadError::MissingOrCorrupt) => {
-                // Self-heal dangling index entry ONLY when blob is definitively missing or corrupt.
-                index.remove(id);
-                let _ = save_index_locked(&dir, &index);
+    let mut index = load_index_locked(&dir)?;
+    for id in ids.iter().copied().filter(|id| is_valid_cache_id(id)) {
+        if let Some(entry) = index.get(id).cloned() {
+            match read_blob_locked(&dir, &entry) {
+                Ok(data) => return Ok(Some(data)),
+                Err(BlobReadError::TransientIo) => return Err("Cover cache temporarily unavailable".into()),
+                Err(BlobReadError::MissingOrCorrupt) => {
+                    index.remove(id);
+                    save_index_locked(&dir, &index)?;
+                }
             }
         }
     }
-    None
+    Ok(None)
+}
+
+pub fn read_cached_cover(data_root: &Path, id: &str) -> Option<CachedCoverData> {
+    read_cached_covers(data_root, &[id]).ok().flatten()
 }
 
 pub fn read_track_cover(root: &Path, manual_id: &str, auto_id: &str) -> Option<CachedCoverData> {
-    read_cached_cover(root, manual_id).or_else(|| read_cached_cover(root, auto_id))
+    read_cached_covers(root, &[manual_id, auto_id]).ok().flatten()
 }
 
 pub fn write_cached_cover(
@@ -333,8 +337,10 @@ pub fn write_cached_cover_with_options(
         if !manual {
             for check_id in std::iter::once(id).chain(protect_manual_ids.iter().copied()) {
                 if let Some(existing) = index.get(check_id).filter(|e| e.manual).cloned() {
-                    if let Ok(data) = read_blob_locked(&dir, &existing) {
-                        return Ok(data);
+                    match read_blob_locked(&dir, &existing) {
+                        Ok(data) => return Ok(data),
+                        Err(BlobReadError::TransientIo) => return Err("Manual cover temporarily unavailable".into()),
+                        Err(BlobReadError::MissingOrCorrupt) => {}
                     }
                 }
             }
@@ -389,9 +395,10 @@ pub fn write_cached_cover_with_options(
 }
 
 pub fn remove_cached_cover(data_root: &Path, id: &str) -> Result<bool, String> {
-    if !is_valid_cache_id(id) {
-        return Ok(false);
-    }
+    remove_cached_covers(data_root, &[id])
+}
+
+pub fn remove_cached_covers(data_root: &Path, ids: &[&str]) -> Result<bool, String> {
     let dir = covers_cache_dir(data_root);
     let _guard = COVER_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !dir.exists() {
@@ -401,13 +408,14 @@ pub fn remove_cached_cover(data_root: &Path, id: &str) -> Result<bool, String> {
         return Err("Unsafe cover cache directory".into());
     }
     let mut index = load_index_locked(&dir)?;
-    let removed = index.remove(id);
-    if let Some(entry) = removed {
-        save_index_locked(&dir, &index)?;
+    let removed = ids.iter().filter(|id| is_valid_cache_id(id))
+        .filter_map(|id| index.remove(*id)).collect::<Vec<_>>();
+    if removed.is_empty() { return Ok(false); }
+    save_index_locked(&dir, &index)?;
+    for entry in removed {
         gc_blob_if_unreferenced_locked(&dir, &index, &entry.blob);
-        return Ok(true);
     }
-    Ok(false)
+    Ok(true)
 }
 
 fn is_cache_image_filename(name: &str) -> bool {

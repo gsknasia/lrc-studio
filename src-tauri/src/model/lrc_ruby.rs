@@ -29,9 +29,18 @@ pub fn serialize_ruby_lrc(lines: &[LyricLine]) -> String {
     out
 }
 
+fn append_escaped(out: &mut String, chars: impl IntoIterator<Item = char>) {
+    for ch in chars {
+        if matches!(ch, '\\' | '{' | '}' | '|') { out.push('\\'); }
+        out.push(if matches!(ch, '\r' | '\n') { ' ' } else { ch });
+    }
+}
+
 pub fn render_inline_ruby(text: &str, rubies: &[RubySpan]) -> String {
     if rubies.is_empty() {
-        return text.to_string();
+        let mut out = String::new();
+        append_escaped(&mut out, text.chars());
+        return out;
     }
     let chars: Vec<char> = text.chars().collect();
     let mut sorted = rubies.to_vec();
@@ -44,29 +53,27 @@ pub fn render_inline_ruby(text: &str, rubies: &[RubySpan]) -> String {
             continue;
         }
         if r.char_start > cursor {
-            for c in &chars[cursor..r.char_start] {
-                out.push(*c);
-            }
+            append_escaped(&mut out, chars[cursor..r.char_start].iter().copied());
         }
         out.push('{');
-        for c in &chars[r.char_start..r.char_end] {
-            out.push(*c);
-        }
+        append_escaped(&mut out, chars[r.char_start..r.char_end].iter().copied());
         out.push('|');
-        out.push_str(&r.reading);
+        append_escaped(&mut out, r.reading.chars());
         out.push('}');
         cursor = r.char_end;
     }
     if cursor < chars.len() {
-        for c in &chars[cursor..] {
-            out.push(*c);
-        }
+        append_escaped(&mut out, chars[cursor..].iter().copied());
     }
     out
 }
 
 /// Parse a single inline ruby expression `{base|reading}` into plain text + exact `RubySpan`s.
 pub fn parse_inline_ruby_expr(expr: &str) -> Result<(String, Vec<RubySpan>), String> {
+    parse_inline_ruby_expr_with_escapes(expr, true)
+}
+
+fn parse_inline_ruby_expr_with_escapes(expr: &str, escapes: bool) -> Result<(String, Vec<RubySpan>), String> {
     let mut plain = String::new();
     let mut rubies = Vec::new();
     let chars: Vec<char> = expr.chars().collect();
@@ -74,12 +81,22 @@ pub fn parse_inline_ruby_expr(expr: &str) -> Result<(String, Vec<RubySpan>), Str
     let mut plain_char_idx = 0usize;
 
     while i < chars.len() {
+        if escapes && chars[i] == '\\' && chars.get(i + 1).is_some_and(|c| matches!(c, '\\' | '{' | '}' | '|')) {
+            plain.push(chars[i + 1]);
+            plain_char_idx += 1;
+            i += 2;
+            continue;
+        }
         if chars[i] == '{' {
             let start = i + 1;
             let mut pipe_pos = None;
             let mut end_pos = None;
             let mut j = start;
             while j < chars.len() {
+                if escapes && chars[j] == '\\' && chars.get(j + 1).is_some_and(|c| matches!(c, '\\' | '{' | '}' | '|')) {
+                    j += 2;
+                    continue;
+                }
                 if chars[j] == '|' && pipe_pos.is_none() {
                     pipe_pos = Some(j);
                 } else if chars[j] == '}' {
@@ -91,8 +108,18 @@ pub fn parse_inline_ruby_expr(expr: &str) -> Result<(String, Vec<RubySpan>), Str
                 j += 1;
             }
             if let (Some(p), Some(e)) = (pipe_pos, end_pos) {
-                let base: String = chars[start..p].iter().collect();
-                let reading: String = chars[p + 1..e].iter().collect();
+                let unescape = |input: &[char]| {
+                    let mut out = String::new();
+                    let mut i = 0;
+                    while i < input.len() {
+                        if escapes && input[i] == '\\' && input.get(i+1).is_some_and(|c| matches!(c, '\\' | '{' | '}' | '|')) { i += 1; }
+                        out.push(input[i]);
+                        i += 1;
+                    }
+                    out
+                };
+                let base = unescape(&chars[start..p]);
+                let reading = unescape(&chars[p + 1..e]);
                 let base_len = base.chars().count();
                 if base_len == 0 {
                     return Err("发现空的注音基底 `{|...}`".to_string());
@@ -211,24 +238,38 @@ pub fn patch_single_line_ruby_lrc(
     existing_ruby_lrc: Option<&str>,
     lines: &[LyricLine],
     line_index: usize,
-) -> String {
+    target_offset: Option<i64>,
+) -> Result<String, String> {
     static LEADING_TS_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"^\[(\d{1,12}:\d{2}(?:[.:]\d{1,3})?)\]").unwrap()
     });
     let Some(existing) = existing_ruby_lrc.filter(|s| !s.trim().is_empty()) else {
-        return serialize_ruby_lrc(lines);
+        return Ok(serialize_ruby_lrc(lines));
     };
     let Some(target) = lines.get(line_index) else {
-        return serialize_ruby_lrc(lines);
+        return Err("Invalid lyric line index".into());
+    };
+    let ruby_offset = extract_lrc_offset_ms(existing);
+    let target_time = if ruby_offset.is_none() {
+        target.start_ms
+    } else {
+        super::adjust_companion_timestamp(target.start_ms, target_offset, ruby_offset)
+            .ok_or("Ruby timestamp outside representable range")?
     };
     let rendered = format!(
         "[{}]{}",
-        format_timestamp_ms(target.start_ms),
+        format_timestamp_ms(target_time),
         render_inline_ruby(&target.text, &target.rubies)
     );
-    let pairs = parse_ruby_companion_lrc(existing);
-    let matched = super::match_rows(lines, &pairs, |_| false);
-    let target_pair_idx = matched.get(line_index).copied().flatten();
+    let pairs = parse_ruby_companion_lrc_checked(existing)?;
+    let mapped = pairs.iter().enumerate().filter_map(|(i, (ts, text))| {
+        let ms = if ruby_offset.is_none() { Some(*ts) }
+            else { super::adjust_companion_timestamp(*ts, ruby_offset, target_offset) }?;
+        Some((i, (ms, text.clone())))
+    }).collect::<Vec<_>>();
+    let mapped_pairs = mapped.iter().map(|(_, pair)| pair.clone()).collect::<Vec<_>>();
+    let matched = super::match_rows(lines, &mapped_pairs, |_| false);
+    let target_pair_idx = matched.get(line_index).copied().flatten().map(|i| mapped[i].0);
 
     let clean_existing = existing.trim_start_matches('\u{feff}');
     let mut out_lines: Vec<String> = Vec::new();
@@ -258,7 +299,7 @@ pub fn patch_single_line_ruby_lrc(
         }
         if target_pair_idx.is_none()
             && !inserted
-            && tags.iter().any(|(_, ms)| *ms > target.start_ms)
+            && tags.iter().any(|(_, ms)| *ms > target_time)
         {
             out_lines.push(rendered.clone());
             inserted = true;
@@ -297,7 +338,8 @@ pub fn patch_single_line_ruby_lrc(
     }
     let mut out = out_lines.join("\n");
     out.push('\n');
-    out
+    parse_ruby_companion_lrc_checked(&out)?;
+    Ok(out)
 }
 
 /// Strictly apply a `ruby.lrc` file onto `LyricLine`s.
@@ -332,7 +374,13 @@ pub fn apply_ruby_lrc_strict_with_offset(
         };
 
         let expr = &pairs[pi].1;
-        match parse_inline_ruby_expr(expr) {
+        let mut decoded = parse_inline_ruby_expr(expr);
+        if expr.contains('\\') && !decoded.as_ref().is_ok_and(|(plain, _)| plain.trim() == line.text.trim()) {
+            if let Ok(legacy) = parse_inline_ruby_expr_with_escapes(expr, false) {
+                if legacy.0.trim() == line.text.trim() { decoded = Ok(legacy); }
+            }
+        }
+        match decoded {
             Ok((reconstructed, mut rubies)) => {
                 if reconstructed == line.text {
                     line.rubies = rubies;
@@ -419,7 +467,7 @@ fn multi_timestamp_ruby_and_single_line_patch_preserve_other_lines() {
         base: "明日".into(),
         reading: "あした".into(),
     }];
-    let patched = patch_single_line_ruby_lrc(Some(existing), &lines, 0);
+    let patched = patch_single_line_ruby_lrc(Some(existing), &lines, 0, None).unwrap();
     assert!(patched.contains("[00:01.000]{明日|あした}"));
     // Line 1's mismatched custom draft MUST remain intact!
     assert!(patched.contains("[00:05.000]{古い原文|そら}"));
@@ -435,8 +483,8 @@ fn multi_timestamp_ruby_and_single_line_patch_preserve_other_lines() {
     let dup_patched = patch_single_line_ruby_lrc(
         Some("[00:01.000][00:01.000]{明日|あす}\n"),
         &dup_lines,
-        0,
-    );
+        0, None,
+    ).unwrap();
     let reparsed = parse_ruby_companion_lrc(&dup_patched);
     assert_eq!(
         reparsed,
@@ -445,4 +493,22 @@ fn multi_timestamp_ruby_and_single_line_patch_preserve_other_lines() {
             (1000, "{明日|あす}".to_string()),
         ]
     );
+}
+
+#[test]
+fn audit_ruby_literal_escaped_text_and_offset_patch() {
+    let mut lines = crate::model::lrc::parse_lrc("[00:02.000]明日{a|b}へ").lines;
+    lines[0].rubies = vec![RubySpan { char_start: 0, char_end: 2, base:"明日".into(), reading:"あした".into() }];
+    let text = render_inline_ruby(&lines[0].text, &lines[0].rubies);
+    let (plain, spans) = parse_inline_ruby_expr(&text).unwrap();
+    assert_eq!(plain, lines[0].text);
+    assert_eq!(spans, lines[0].rubies);
+    let patch = patch_single_line_ruby_lrc(Some("[offset:500]\n[00:02.500]{明日|あす}\\{a\\|b\\}へ\n"), &lines, 0, Some(0)).unwrap();
+    assert!(patch.contains("[00:02.500]{明日|あした}"));
+    let mut verified = lines.clone();
+    verified[0].rubies.clear();
+    apply_ruby_lrc_strict_with_offset(&mut verified, &patch, Some(0));
+    assert_eq!(verified[0].rubies, lines[0].rubies);
+    let bad = format!("{}a", "[00:01.000]".repeat(MAX_LRC_TIMESTAMPS_PER_LINE + 1));
+    assert!(patch_single_line_ruby_lrc(Some(&bad), &lines, 0, None).is_err());
 }

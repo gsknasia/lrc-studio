@@ -81,9 +81,9 @@ async fn run_pass2_fallbacks(
 ) {
     if queries.len() >= 4 {
         let ((b2, s2), (b3, s3), (b4, s4)) = tokio::join!(
-            search_qq_and_netease_with_stats(client, &queries[1], title, artist, album, duration_ms),
-            search_qq_and_netease_with_stats(client, &queries[2], title, artist, album, duration_ms),
-            search_qq_and_netease_with_stats(client, &queries[3], title, artist, album, duration_ms),
+            super::search_qq_and_netease_fallback(client, &queries[1], title, artist, album, duration_ms),
+            super::search_qq_and_netease_fallback(client, &queries[2], title, artist, album, duration_ms),
+            super::search_qq_and_netease_fallback(client, &queries[3], title, artist, album, duration_ms),
         );
         all_candidates.extend(b2);
         all_candidates.extend(b3);
@@ -93,8 +93,8 @@ async fn run_pass2_fallbacks(
         stats.merge(s4);
     } else if queries.len() >= 3 {
         let ((b2, s2), (b3, s3)) = tokio::join!(
-            search_qq_and_netease_with_stats(client, &queries[1], title, artist, album, duration_ms),
-            search_qq_and_netease_with_stats(client, &queries[2], title, artist, album, duration_ms),
+            super::search_qq_and_netease_fallback(client, &queries[1], title, artist, album, duration_ms),
+            super::search_qq_and_netease_fallback(client, &queries[2], title, artist, album, duration_ms),
         );
         all_candidates.extend(b2);
         all_candidates.extend(b3);
@@ -102,7 +102,7 @@ async fn run_pass2_fallbacks(
         stats.merge(s3);
     } else if queries.len() >= 2 {
         let (b2, s2) =
-            search_qq_and_netease_with_stats(client, &queries[1], title, artist, album, duration_ms)
+            super::search_qq_and_netease_fallback(client, &queries[1], title, artist, album, duration_ms)
                 .await;
         all_candidates.extend(b2);
         stats.merge(s2);
@@ -144,7 +144,7 @@ async fn run_apple_canonical_pass(
     if resolved.cjk_core_title != resolved.title {
         accepted_titles.push(resolved.cjk_core_title.clone());
     }
-    if !resolved.artist.trim().is_empty() {
+    if !resolved.artist.trim().is_empty() && accepted_pairs.iter().any(|(a, _)| !crate::matching::artist::is_generic_artist_placeholder(a)) {
         accepted_pairs.push((resolved.artist.clone(), resolved.title.clone()));
     }
 

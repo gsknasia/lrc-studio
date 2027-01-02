@@ -284,3 +284,14 @@
     display: none;
   }
 }
+
+@media (max-width: 860px) {
+  .topbar-floating-drawer {
+    top: calc(100% + 8px);
+    right: 0;
+    max-width: min(92vw, 360px);
+    flex-wrap: wrap;
+    transform: translate3d(0, -6px, 0) scale(.96);
+  }
+  .topbar-floating-drawer.open { transform: translate3d(0,0,0) scale(1); }
+}

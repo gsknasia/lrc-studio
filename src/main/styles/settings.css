@@ -240,8 +240,8 @@ input[type="range"] {
 .switch-track {
   position: absolute;
   inset: 0;
-  background: rgba(148, 163, 184, 0.24);
-  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: light-dark(rgba(70, 86, 110, .25), rgba(148, 163, 184, 0.24));
+  border: 1px solid light-dark(rgba(70, 86, 110, .32), rgba(148, 163, 184, 0.2));
   border-radius: 999px;
   transition: all 160ms ease;
 }

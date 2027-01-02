@@ -51,8 +51,11 @@ impl FetchFailureKind {
 
 pub fn classify_provider_error(err: &str) -> FetchFailureKind {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("429")
+    if lower.contains("not_found:") || lower.contains("no lyrics") || err.contains("未返回有效歌词") || err.contains("未返回歌词") || err.contains("歌词解析结果为空") {
+        FetchFailureKind::NotFound
+    } else if lower.contains("429")
         || lower.contains("406")
+        || lower.contains("-460")
         || lower.contains("rate")
         || lower.contains("limit")
         || lower.contains("throttl")
@@ -89,6 +92,7 @@ impl ProviderSearchStats {
             Err(err) => {
                 match classify_provider_error(err) {
                     FetchFailureKind::RateLimited => self.rate_limited += 1,
+                    FetchFailureKind::NotFound => self.succeeded += 1,
                     _ => self.network_errors += 1,
                 }
                 self.last_error = Some(err.clone());
@@ -137,6 +141,20 @@ fn compensate_embedded_offsets_for_translation() {
     assert_eq!(companion_time(100, Some(200), None), None);
 }
 
+pub(crate) fn safe_cover_url(raw: &str) -> Option<String> {
+    if raw.len() > 2048 { return None; }
+    let mut u = reqwest::Url::parse(raw).ok()?;
+    if !matches!(u.scheme(), "http"|"https") || u.port().is_some() || !u.username().is_empty()
+        || u.password().is_some() || u.fragment().is_some() { return None; }
+    let h = u.host_str()?;
+    let ncm = h.strip_suffix(".music.126.net").and_then(|h| h.strip_prefix('p'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if h != "y.gtimg.cn" && !ncm { return None; }
+    if ![".jpg",".jpeg",".png",".webp"].iter().any(|ext| u.path().to_ascii_lowercase().ends_with(ext)) { return None; }
+    u.set_scheme("https").ok()?;
+    Some(u.into())
+}
+
 pub fn build_http_client() -> Client {
     Client::builder()
         .timeout(Duration::from_secs(5))
@@ -157,15 +175,25 @@ pub async fn search_qq_and_netease_with_stats(
     expected_album: &str,
     expected_duration_ms: u64,
 ) -> (Vec<SearchCandidate>, ProviderSearchStats) {
+    search_qq_and_netease_inner(client, query, expected_title, expected_artist, expected_album, expected_duration_ms, true).await
+}
+pub(crate) async fn search_qq_and_netease_fallback(
+    client: &Client, query: &str, title: &str, artist: &str, album: &str, duration: u64,
+) -> (Vec<SearchCandidate>, ProviderSearchStats) {
+    search_qq_and_netease_inner(client, query, title, artist, album, duration, false).await
+}
+async fn search_qq_and_netease_inner(
+    client: &Client, query: &str, expected_title: &str, expected_artist: &str, expected_album: &str,
+    expected_duration_ms: u64, title_fallback: bool,
+) -> (Vec<SearchCandidate>, ProviderSearchStats) {
     let (qq_res, ncm_res) = tokio::join!(
-        qqmusic::search(
-            client,
-            query,
-            expected_title,
-            expected_artist,
-            expected_album,
-            expected_duration_ms,
-        ),
+        async {
+            if title_fallback {
+                qqmusic::search(client, query, expected_title, expected_artist, expected_album, expected_duration_ms).await
+            } else {
+                qqmusic::search_fallback(client, query, expected_title, expected_artist, expected_album, expected_duration_ms).await
+            }
+        },
         netease::search(
             client,
             query,
@@ -525,3 +553,11 @@ pub fn build_smart_queries(title: &str, artist: &str, album: &str) -> Vec<String
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn audit_cover_urls_are_catalog_only() {
+    assert!(safe_cover_url("http://127.0.0.1:445/a.png").is_none());
+    assert!(safe_cover_url("https://p1.music.126.net.evil.invalid/a.jpg").is_none());
+    assert_eq!(safe_cover_url("http://p1.music.126.net/a.jpg").as_deref(), Some("https://p1.music.126.net/a.jpg"));
+    assert!(safe_cover_url("https://y.gtimg.cn@evil.invalid/a.jpg").is_none());
+}

@@ -104,6 +104,8 @@ fn cover_album_dedup_key(source: &str, album: &str, artist: &str) -> Option<Stri
 }
 
 fn push_unique_url(urls: &mut Vec<String>, url: String) {
+    if allowed_cover_variants(&url).is_none() { return; }
+    let url = if let Some(tail) = url.strip_prefix("http://") { format!("https://{}", tail) } else { url };
     if url.is_empty() {
         return;
     }
@@ -270,7 +272,7 @@ async fn query_both_catalogs_for_covers(
     .into_iter()
     .take(3)
     {
-        has_strong_match = true;
+        if clean_album.is_empty() { has_strong_match = true; }
         push_unique_url(&mut ncm_urls, u);
     }
     for u in crate::matching::decision::track_cover_candidates_without_album(
@@ -283,7 +285,7 @@ async fn query_both_catalogs_for_covers(
     .into_iter()
     .take(3)
     {
-        has_strong_match = true;
+        if clean_album.is_empty() { has_strong_match = true; }
         push_unique_url(&mut qq_urls, u);
     }
 

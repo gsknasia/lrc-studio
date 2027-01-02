@@ -102,9 +102,9 @@ pub struct SearchCandidate {
     pub score: f64,
     #[serde(default)]
     pub cover_url: Option<String>,
-    #[serde(skip)]
+    #[serde(default)]
     pub title_aliases: Vec<String>,
-    #[serde(skip)]
+    #[serde(default)]
     pub artist_aliases: Vec<String>,
 }
 

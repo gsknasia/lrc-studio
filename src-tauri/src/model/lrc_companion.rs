@@ -63,7 +63,7 @@ where
                 out.push('[');
                 out.push_str(&format_timestamp_ms(line.start_ms));
                 out.push(']');
-                out.push_str(trimmed);
+                out.push_str(&trimmed.replace(['\r', '\n'], " "));
                 out.push('\n');
             }
         }

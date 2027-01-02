@@ -7,3 +7,6 @@ data/
 *.old
 .DS_Store
 Thumbs.db
+
+# Tauri generates capability schemas during builds.
+src-tauri/gen/schemas/capabilities.json

@@ -71,6 +71,9 @@ export function usePlayerSync({
     libraryPath.current = settings?.lyrics_dir;
   }, [settings?.lyrics_dir]);
 
+  useEffect(() => {
+    if (editingSong && playingSong && sameFolderPath(editingSong.folder_path, playingSong.folder_path)) setEditingSong(null);
+  }, [editingSong, playingSong]);
   const song = editingSong ?? playingSong;
   const isDetachedEditing = Boolean(
     editingSong &&
@@ -143,32 +146,35 @@ export function usePlayerSync({
             active_session_filter: init.player.active_session_filter,
           });
         }
-        if (lastTick || lastMeta) return;
-        const initKey = detectPlayerKeyClient(init.player.app_id);
+        if (lastTick) return;
+        const clockPlayer = lastMeta ?? init.player;
+        const initKey = detectPlayerKeyClient(clockPlayer.app_id);
         const effOff =
           getPlayerOffsetFromSettings(init.settings, initKey) +
           (init.current_song?.meta.offset_ms ?? 0);
         clockRef.current = {
-          basePosMs: init.player.position_ms,
+          basePosMs: clockPlayer.position_ms,
           basePerfMs: performance.now(),
-          isPlaying: init.player.is_playing,
-          effectiveOffsetMs: effOff,
-          durationMs: init.player.duration_ms,
+          isPlaying: clockPlayer.is_playing,
+          effectiveOffsetMs: sameTrack ? effOff : 0,
+          durationMs: clockPlayer.duration_ms,
         };
-        setDisplayPosMs(init.player.position_ms + effOff);
+        setDisplayPosMs(clockPlayer.position_ms + (sameTrack ? effOff : 0));
       })
       .catch((e) => { if (!disposed) showToast(fmt(t.toastLoadSongFailed, { err: String(e) })); });
 
+    let lastUiSec = -1;
+    let lastUiLineIdx = -2;
     const observeTrack = (track: PlayerSnapshot | PlayerTickPayload) => {
       const key = playerTrackKey(track);
       if (key !== lastMetaTrackRef.current) {
         if (lastMetaTrackRef.current) selectionId.current++;
         lastMetaTrackRef.current = key;
         setManualPlayingOverride(false);
+        lastUiSec = -1;
+        lastUiLineIdx = -2;
       }
     };
-    let lastUiSec = -1;
-    let lastUiLineIdx = -2;
     const uTick = listen<PlayerTickPayload>("player-tick", (ev) => {
       if (disposed) return;
       lastTick = ev.payload;

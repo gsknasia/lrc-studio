@@ -69,7 +69,10 @@ pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
                     if let Some((old, _)) = watched.take() {
                         let _ = watcher.unwatch(&old);
                     }
-                    let Some(created) = identity else { continue };
+                    let Some(created) = identity else {
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
+                    };
                     if let Err(err) = watcher.watch(&target, RecursiveMode::Recursive) {
                         eprintln!("Cannot watch {}: {err}", target.display());
                         std::thread::sleep(Duration::from_secs(2));
@@ -96,6 +99,10 @@ pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
                 while started.elapsed() < Duration::from_millis(500) {
                     match rx.recv_timeout(Duration::from_millis(120)) {
                         Ok(Ok(event)) => collect_changes(&target, event, &mut folders),
+                        Ok(Err(_)) => {
+                            if let Some((old, _)) = watched.take() { let _ = watcher.unwatch(&old); }
+                            break;
+                        }
                         _ => break,
                     }
                 }
@@ -125,13 +132,7 @@ pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
 
                 // Notify main window about any changed song folder so detached editing hot-reloads too
                 for parent in &folders {
-                    if parent.join("lyric.lrc").exists() {
-                        emit_main(
-                            &watch_handle,
-                            "local-song-file-changed",
-                            parent.to_string_lossy(),
-                        );
-                    }
+                    emit_main(&watch_handle, "local-song-file-changed", parent.to_string_lossy());
                 }
                 if let Some(folder) = current_folder {
                     let absolute = std::path::absolute(&folder).unwrap_or_else(|_| folder.clone());
@@ -148,6 +149,9 @@ pub fn start(watch_handle: tauri::AppHandle) -> std::io::Result<()> {
                                     && state.track_generation.load(Ordering::SeqCst) == before_gen
                                     && current.as_ref().is_some_and(|s| Path::new(&s.folder_path) == folder);
                                 if still_same {
+                                    if next.is_none() {
+                                        *state.fetch_status.lock().unwrap_or_else(|e| e.into_inner()) = "not_found".into();
+                                    }
                                     *current = next;
                                     state.song_broadcast.seq.fetch_add(1, Ordering::SeqCst);
                                     true

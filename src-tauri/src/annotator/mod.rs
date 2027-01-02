@@ -556,8 +556,8 @@ fn split_by_internal_kana(
                 let mut found = None;
                 for pos in (r_pos + 1)..=core_r.len().saturating_sub(anchor.len()) {
                     if core_r[pos..pos + anchor.len()] == anchor[..] {
+                        if found.is_some() { return None; }
                         found = Some(pos);
-                        break;
                     }
                 }
                 found?
@@ -613,7 +613,7 @@ pub fn generate_line_romaji(line: &str, rubies: &[RubySpan]) -> String {
         let adjacent_to_prev_kanji = prev_ruby_end == Some(r.char_start);
         if !adjacent_to_prev_kanji
             && !kana_line.is_empty()
-            && !kana_line.ends_with(|c: char| c.is_whitespace())
+            && !kana_line.ends_with(|c: char| c.is_whitespace() || matches!(c, 'っ' | 'ッ' | '「' | '『' | '（' | '('))
         {
             kana_line.push(' ');
         }

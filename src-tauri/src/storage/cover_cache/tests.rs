@@ -340,3 +340,10 @@ fn oversized_cache_index_is_rejected_without_destroying_original() {
     );
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn audit_cold_cache_is_a_miss_not_a_transient_failure() {
+    let base = std::env::temp_dir().join(format!("lrcstudio-cold-cache-{}", std::process::id()));
+    let id = cover_cache_id("qqmusic", "Test", "Artist", "", None);
+    assert!(read_cached_covers(&base, &[&id]).unwrap().is_none());
+}

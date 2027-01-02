@@ -203,10 +203,10 @@ fn parse_lrc_inner(input: &str, strict_limits: bool) -> Result<ParsedLrc, String
             let key = caps[1].to_ascii_lowercase();
             let val = caps[2].trim().to_string();
             match key.as_str() {
-                "ti" => result.title = Some(val),
-                "ar" => result.artist = Some(val),
-                "al" => result.album = Some(val),
-                "by" => result.by = Some(val),
+                "ti" => { if !val.is_empty() { result.title = Some(val); } },
+                "ar" => { if !val.is_empty() { result.artist = Some(val); } },
+                "al" => { if !val.is_empty() { result.album = Some(val); } },
+                "by" => { if !val.is_empty() { result.by = Some(val); } },
                 "offset" => {
                     if let Some(off) = parse_offset(&val) {
                         result.offset_ms = Some(off);
@@ -517,7 +517,7 @@ pub fn serialize_elrc(meta: &SongMeta, lines: &[LyricLine]) -> String {
 
     for line in lines {
         if meta.lyric_type == LyricType::Plain && line.start_ms == 0 && line.words.is_empty() {
-            out.push_str(&line.text);
+            out.push_str(&line.text.replace(['\r', '\n'], " "));
             out.push('\n');
             continue;
         }
@@ -536,7 +536,7 @@ pub fn serialize_elrc(meta: &SongMeta, lines: &[LyricLine]) -> String {
                 out.push('<');
                 out.push_str(&format_timestamp_ms(w.start_ms));
                 out.push('>');
-                out.push_str(&w.text);
+                out.push_str(&w.text.replace(['\r', '\n'], " "));
             }
             if let Some(last) = line.words.last() {
                 let end_ms = last.start_ms.saturating_add(last.duration_ms);
@@ -545,7 +545,7 @@ pub fn serialize_elrc(meta: &SongMeta, lines: &[LyricLine]) -> String {
                 out.push('>');
             }
         } else {
-            out.push_str(&line.text);
+            out.push_str(&line.text.replace(['\r', '\n'], " "));
         }
         out.push('\n');
     }
@@ -569,4 +569,11 @@ fn repeated_companions_and_elrc_boundaries() {
     assert_eq!(lines[2].words[0].text,"前");
     assert_eq!(lines[3].words[0].start_ms,7000);
     assert_eq!(lines[3].duration_ms,Some(3500));
+}
+
+#[test]
+fn audit_empty_metadata_never_overrides_nonempty_tags() {
+    let parsed = parse_lrc_checked("[ti:Title]\n[ti:]\n[ar: ]\n[00:01.000]test").unwrap();
+    assert_eq!(parsed.title.as_deref(), Some("Title"));
+    assert!(parsed.artist.is_none());
 }

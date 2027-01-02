@@ -48,7 +48,7 @@ fn folder_order_timestamp(path: &Path) -> u64 {
         }
     }
     if let Ok(Some(text)) = super::read_optional(&path.join(META_FILE)) {
-        if let Ok(meta) = serde_json::from_str::<SongMeta>(&text) {
+        if let Ok(meta) = serde_json::from_str::<SongMeta>(text.trim_start_matches('\u{feff}')) {
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&meta.updated_at) {
                 return dt.timestamp().max(0) as u64;
             }
@@ -125,7 +125,7 @@ pub fn ensure_numbered_folders(lyrics_dir: &Path) {
         let mut target_num = num;
         let mut new_name = format_numbered_folder(target_num);
         let mut new_path = lyrics_dir.join(&new_name);
-        while new_path.exists() && new_path != old_path {
+        while fs::symlink_metadata(&new_path).is_ok() && new_path != old_path {
             let Some(next) = max_num.checked_add(1) else {
                 return;
             };
@@ -149,7 +149,7 @@ pub fn ensure_numbered_folders(lyrics_dir: &Path) {
         next_num = next;
         let mut new_name = format_numbered_folder(next_num);
         let mut new_path = lyrics_dir.join(&new_name);
-        while new_path.exists() {
+        while fs::symlink_metadata(&new_path).is_ok() {
             let Some(next) = next_num.checked_add(1) else {
                 return;
             };
@@ -180,8 +180,8 @@ fn rename_and_update_meta(
         fs::symlink_metadata(new_path).is_ok() { return false; }
     let mut meta = match super::read_optional(&old_path.join(META_FILE)) {
         Ok(Some(text)) => {
-            if serde_json::from_str::<SongMeta>(&text).is_err() { return false; }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+            if serde_json::from_str::<SongMeta>(text.trim_start_matches('\u{feff}')).is_err() { return false; }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else { return false };
             value
         }
         Ok(None) => {
@@ -189,8 +189,8 @@ fn rename_and_update_meta(
             let Ok(parsed) = crate::model::lrc::parse_lrc_checked(&raw) else { return false; };
             let (artist, title) = parse_legacy_artist_title(old_name);
             let song = SongMeta {
-                title: parsed.title.unwrap_or(title),
-                artist: parsed.artist.unwrap_or(artist),
+                title: parsed.title.filter(|s| !s.trim().is_empty()).unwrap_or(title),
+                artist: parsed.artist.filter(|s| !s.trim().is_empty()).unwrap_or(artist),
                 album: parsed.album.unwrap_or_default(),
                 duration_ms: 0,
                 source: parsed.by.unwrap_or_else(|| "local".to_string()),

@@ -327,6 +327,11 @@ export function useAmbientBackdrop(
           fadeRaf = 0;
         }
       } else if (currentArtRef.current) {
+        if (prevArtRef.current) {
+          disposeArtwork(prevArtRef.current);
+          prevArtRef.current = null;
+          fadeStartRef.current = 0;
+        }
         paintComposite(performance.now(), motionRef.current, lastEnergyRef.current, false);
       }
     };

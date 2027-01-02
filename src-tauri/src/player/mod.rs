@@ -364,7 +364,17 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     } else {
                         g.base_position_ms
                     };
+                    let prev_local_pos = if g.duration_ms > 0 { prev_local_pos.min(g.duration_ms) } else { prev_local_pos };
                     let prev_updated_ticks = g.last_smtc_updated_ticks;
+                    let stale_updated_ticks = smtc_pos_ms != g.last_smtc_position_ms
+                        && updated_ticks == prev_updated_ticks;
+                    let extrapolate = || {
+                        if stale_updated_ticks {
+                            if end_ms > 0 { smtc_pos_ms.min(end_ms) } else { smtc_pos_ms }
+                        } else {
+                            extrapolate_from_ticks(smtc_pos_ms, updated_ticks, now_ticks, is_playing, end_ms)
+                        }
+                    };
                     let same_session = g.connected && g.app_id == app_id;
                     let track_changed = !same_session || g.title != title || g.artist != artist || g.app_id != app_id;
                     let play_state_changed = g.is_playing != is_playing;
@@ -387,13 +397,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                     g.smtc_sessions = session_ids;
 
                     if track_changed {
-                        let extrapolated = extrapolate_from_ticks(
-                            smtc_pos_ms,
-                            updated_ticks,
-                            now_ticks,
-                            is_playing,
-                            end_ms,
-                        );
+                        let extrapolated = extrapolate();
                         g.track_changed_at = now_inst;
                         g.prev_track_tail_pos_ms = prev_local_pos;
                         // Detect stale previous-track tail timestamp: if SMTC still shows a high
@@ -413,13 +417,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                         g.last_smtc_position_ms = smtc_pos_ms;
                         g.last_smtc_updated_ticks = updated_ticks;
                     } else if g.awaiting_zero_reset {
-                        let extrapolated = extrapolate_from_ticks(
-                            smtc_pos_ms,
-                            updated_ticks,
-                            now_ticks,
-                            is_playing,
-                            end_ms,
-                        );
+                        let extrapolated = extrapolate();
                         let reset_to_start = extrapolated <= 3_500;
                         let fresh_tick = updated_ticks > prev_updated_ticks && smtc_timeline_updated;
                         let timed_out = g.track_changed_at.elapsed() >= Duration::from_millis(2600);
@@ -446,23 +444,7 @@ fn smtc_worker_loop(anchor: Arc<Mutex<ClockAnchor>>) {
                         // Some players (notably NetEase Cloud Music 3.x) occasionally update
                         // `Position` after a seek without refreshing `LastUpdatedTime`; in that
                         // case extrapolating from the stale `updated_ticks` jumps far ahead.
-                        let stale_updated_ticks = smtc_pos_ms != g.last_smtc_position_ms
-                            && updated_ticks == prev_updated_ticks;
-                        let extrapolated = if stale_updated_ticks {
-                            if end_ms > 0 && smtc_pos_ms > end_ms {
-                                end_ms
-                            } else {
-                                smtc_pos_ms
-                            }
-                        } else {
-                            extrapolate_from_ticks(
-                                smtc_pos_ms,
-                                updated_ticks,
-                                now_ticks,
-                                is_playing,
-                                end_ms,
-                            )
-                        };
+                        let extrapolated = extrapolate();
                         // SMTC timeline smoothing:
                         // - Ignore micro-jitter <= 65ms so monotonic 120fps clock stays silky smooth
                         // - Gently blend small 65..450ms drift (35% step) to avoid visible stutter

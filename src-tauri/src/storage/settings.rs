@@ -220,11 +220,19 @@ fn load_readings_locked(lyrics_dir: &Path) -> BTreeMap<String, String> {
     }
 
     if let Ok(Some(content)) = super::read_optional(&path) {
-        if let Ok(parsed) = toml::from_str::<CustomReadingsFile>(&content) {
-            return parsed.readings;
+        if let Ok(parsed) = toml::from_str::<CustomReadingsFile>(content.trim_start_matches('\u{feff}')) {
+            return parsed.readings.into_iter()
+                .filter(|(surface, reading)| valid_reading(surface, reading))
+                .collect();
         }
     }
     BTreeMap::new()
+}
+
+fn valid_reading(surface: &str, reading: &str) -> bool {
+    !surface.trim().is_empty() && !reading.trim().is_empty()
+        && !surface.contains(['\r', '\n'])
+        && !reading.contains(['{', '}', '|', '\r', '\n'])
 }
 
 pub fn upsert_custom_reading(
@@ -232,12 +240,13 @@ pub fn upsert_custom_reading(
     surface: &str,
     reading: &str,
 ) -> Result<(), String> {
+    if !valid_reading(surface, reading) { return Err("Invalid custom reading".into()); }
     let _guard = transaction::WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let source = lyrics_dir.join(CUSTOM_READINGS_FILE);
     super::ensure_regular(&source)?;
     let mut map = match super::read_optional(&source)? {
         Some(text) => {
-            toml::from_str::<CustomReadingsFile>(&text)
+            toml::from_str::<CustomReadingsFile>(text.trim_start_matches('\u{feff}'))
                 .map_err(|e| e.to_string())?
                 .readings
         }

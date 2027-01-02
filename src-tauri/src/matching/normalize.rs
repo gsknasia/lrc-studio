@@ -4,7 +4,7 @@ use regex::Regex;
 pub fn clean_title_for_search(title: &str) -> String {
     static CREDIT_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(
-        r"(?i)\s*[\(\[（【]\s*(?:feat\.?|ft\.?|featuring|prod\.?|produced\s+by|cv\s*[:：]|with\s+)[^)\]）】]*[\)\]）】]",
+        r"(?i)\s*[\(\[（【]\s*(?:(?:feat(?:uring)?\.?|ft\.?|prod\.?|produced\s+by|with)(?:\s+|[:：]\s*)|cv\s*[:：])[^)\]）】]*[\)\]）】]",
     ).unwrap()
     });
     let mut s = title.trim().to_string();

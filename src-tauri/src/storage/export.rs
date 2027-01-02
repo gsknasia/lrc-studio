@@ -16,7 +16,7 @@ pub fn export_ai_translation_template(
          # 歌曲: {} - {}\n\
          # 任务: 请将每行 `# 原文:` 翻译为自然流畅的中文，直接写在紧随其后的 `[mm:ss.xxx]` 后面。\n\
          # 规则: 1) 严格保留所有 `[mm:ss.xxx]` 时间戳不变；2) 不要合并行、不要省略重复副歌；3) 直接输出完整 LRC 内容即可，无需额外解释。\n",
-        meta.title,
+        meta.title.replace(['\r', '\n'], " "),
         if meta.artist.is_empty() { "未知歌手" } else { &meta.artist }
     );
     for line in lines {
@@ -24,9 +24,9 @@ pub fn export_ai_translation_template(
             continue;
         }
         let ts = crate::model::lrc::format_timestamp_ms(line.start_ms);
-        out.push_str(&format!("# 原文: {}\n", line.text));
+        out.push_str(&format!("# 原文: {}\n", line.text.replace(['\r', '\n'], " ")));
         let existing = line.translation.as_deref().unwrap_or("").trim();
-        out.push_str(&format!("[{}]{}\n", ts, existing));
+        out.push_str(&format!("[{}]{}\n", ts, existing.replace(['\r', '\n'], " ")));
     }
     atomic_write(&path, &out).map_err(|e| format!("导出翻译模板失败: {e}"))?;
     Ok((path, out))

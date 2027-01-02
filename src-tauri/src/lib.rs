@@ -51,6 +51,8 @@ pub fn run() {
         settings_update: Default::default(),
         calibration: Default::default(),
         track_generation: AtomicU64::new(0),
+        cover_cache_epoch: AtomicU64::new(0),
+        cover_cache_mutation: Mutex::new(()),
         cover_probe_generation: tokio::sync::watch::channel(0).0,
         last_internal_write_at: Mutex::new(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)),
         main_zoom_override: Mutex::new(None),

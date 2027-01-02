@@ -19,9 +19,11 @@ test("CSP preserves Windows Tauri IPC, remote and SMTC artwork, and inline lyric
   for (const scheme of ["ipc:", "http://ipc.localhost", "https://ipc.localhost"]) {
     assert.ok(sources(csp, "connect-src").includes(scheme));
   }
-  for (const scheme of ["https:", "http:", "data:", "blob:"]) {
+  for (const scheme of ["https://y.gtimg.cn", "https://*.music.126.net", "data:", "blob:"]) {
     assert.ok(sources(csp, "img-src").includes(scheme));
   }
+  assert.ok(!sources(csp, "img-src").includes("http:"));
+  assert.ok(!sources(csp, "img-src").includes("https:"));
   assert.equal(csp["style-src-attr"], "'unsafe-inline'");
   assert.ok(sources(csp, "style-src").includes("'self'"));
   assert.ok(!sources(csp, "connect-src").includes("*"));
